@@ -11,6 +11,19 @@ import (
 	"strings"
 )
 
+func embeddedCacheLibraryCandidate() libraryCandidate {
+	return libraryCandidate{
+		key: "embedded:cache",
+		prepare: func() (preparedLibrary, error) {
+			path, err := embeddedLibraryPath()
+			if err != nil {
+				return preparedLibrary{}, err
+			}
+			return preparedLibrary{path: path}, nil
+		},
+	}
+}
+
 func embeddedLibraryPath() (string, error) {
 	library, filename, err := embeddedLibraryData()
 	if err != nil {

@@ -98,10 +98,10 @@ func Load(path string) (*Lib, error) {
 		}
 	}
 
-	candidates, prepareErr := buildCandidates(path)
+	candidates := buildCandidates(path)
 
 	for _, c := range candidates {
-		if lib, ok := libMap[c]; ok {
+		if lib, ok := libMap[c.key]; ok {
 			if path == "" {
 				libMap[""] = lib
 				autoLib.Store(lib)
@@ -111,21 +111,13 @@ func Load(path string) (*Lib, error) {
 	}
 
 	var errs []error
-	if prepareErr != nil {
-		errs = append(errs, prepareErr)
-	}
 	for _, c := range candidates {
-		h, err := openLibrary(c)
+		lib, err := loadLibraryCandidate(c)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("dlopen %q: %w", c, err))
+			errs = append(errs, err)
 			continue
 		}
-		lib := &Lib{handle: h}
-		if err := lib.registerSymbols(); err != nil {
-			errs = append(errs, fmt.Errorf("dlsym %q: %w", c, err))
-			continue
-		}
-		libMap[c] = lib
+		libMap[c.key] = lib
 		if path == "" {
 			libMap[""] = lib
 			autoLib.Store(lib)
@@ -134,25 +126,69 @@ func Load(path string) (*Lib, error) {
 	}
 	return nil, fmt.Errorf(
 		"chrometls: failed to load chrometls library: %w; "+
-			"if using embedded loading, verify the cache is not mounted noexec "+
-			"or set CHROMETLS_CACHE_DIR to an executable location",
+			"if using embedded loading on Linux, verify /proc is mounted and "+
+			"memfd execution is permitted; otherwise verify the cache is not "+
+			"mounted noexec or set CHROMETLS_CACHE_DIR to an executable location",
 		errors.Join(errs...),
 	)
 }
 
-func buildCandidates(explicit string) ([]string, error) {
-	if explicit != "" {
-		return []string{explicit}, nil
+type libraryCandidate struct {
+	key     string
+	prepare func() (preparedLibrary, error)
+}
+
+type preparedLibrary struct {
+	path  string
+	close func()
+}
+
+func (p *preparedLibrary) Close() {
+	if p.close != nil {
+		p.close()
 	}
-	var out []string
+}
+
+func fixedLibraryCandidate(path string) libraryCandidate {
+	return libraryCandidate{
+		key: "path:" + path,
+		prepare: func() (preparedLibrary, error) {
+			return preparedLibrary{path: path}, nil
+		},
+	}
+}
+
+func loadLibraryCandidate(candidate libraryCandidate) (*Lib, error) {
+	prepared, err := candidate.prepare()
+	if err != nil {
+		return nil, fmt.Errorf("prepare %q: %w", candidate.key, err)
+	}
+	defer prepared.Close()
+
+	handle, err := openLibrary(prepared.path)
+	if err != nil {
+		return nil, fmt.Errorf("dlopen %q (%s): %w", candidate.key, prepared.path, err)
+	}
+	lib := &Lib{handle: handle}
+	if err := lib.registerSymbols(); err != nil {
+		return nil, fmt.Errorf("dlsym %q (%s): %w", candidate.key, prepared.path, err)
+	}
+	return lib, nil
+}
+
+func buildCandidates(explicit string) []libraryCandidate {
+	if explicit != "" {
+		return []libraryCandidate{fixedLibraryCandidate(explicit)}
+	}
+	var out []libraryCandidate
 	if env := os.Getenv("CHROMETLS_LIB_PATH"); env != "" {
-		out = append(out, env)
+		out = append(out, fixedLibraryCandidate(env))
 	}
 	names := defaultLibNames()
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		for _, n := range names {
-			out = append(out, filepath.Join(dir, n))
+			out = append(out, fixedLibraryCandidate(filepath.Join(dir, n)))
 		}
 	}
 	if wd, err := os.Getwd(); err == nil {
@@ -167,19 +203,15 @@ func buildCandidates(explicit string) ([]string, error) {
 			".",
 		} {
 			for _, n := range names {
-				out = append(out, filepath.Join(wd, sub, n))
+				out = append(out, fixedLibraryCandidate(filepath.Join(wd, sub, n)))
 			}
 		}
 	}
-	embedded, err := embeddedLibraryPath()
-	if err == nil {
-		out = append(out, embedded)
-	} else {
-		out = append(out, names...)
-		return out, fmt.Errorf("prepare embedded chrometls library: %w", err)
+	out = append(out, embeddedLibraryCandidates()...)
+	for _, n := range names {
+		out = append(out, fixedLibraryCandidate(n))
 	}
-	out = append(out, names...)
-	return out, nil
+	return out
 }
 
 func (l *Lib) registerSymbols() error {

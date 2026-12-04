@@ -184,12 +184,14 @@ extension permutation, trust anchor IDs, and TLS 1.3-only mode.
 ## Native Library
 
 The matching native library is selected automatically for the current OS and
-architecture. On first use it is written to the user's cache directory and
-verified by SHA-256.
+architecture. On Linux it is loaded from a sealed `memfd` through
+`/proc/self/fd`, avoiding an executable file in the cache or `tmpfs`. If
+`memfd` loading is unavailable, it falls back to a file in the user's cache
+directory that is verified by SHA-256.
 
 For custom deployments, override the library with `Config.LibraryPath` or
-`CHROMETLS_LIB_PATH`. `CHROMETLS_CACHE_DIR` changes where the embedded library
-is cached.
+`CHROMETLS_LIB_PATH`. `CHROMETLS_CACHE_DIR` changes the fallback cache
+location.
 
 ## License
 

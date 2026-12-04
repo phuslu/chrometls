@@ -10,6 +10,8 @@ import (
 	"unsafe"
 )
 
+const embeddedMemfdHelperEnv = "CHROMETLS_EMBEDDED_MEMFD_HELPER"
+
 func TestEmbeddedLibraryPermissions(t *testing.T) {
 	t.Setenv("CHROMETLS_CACHE_DIR", t.TempDir())
 	path, err := embeddedLibraryPath()
@@ -22,6 +24,21 @@ func TestEmbeddedLibraryPermissions(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Fatalf("embedded library mode = %o, want 700", info.Mode().Perm())
+	}
+}
+
+func TestBuildCandidatesDoesNotPrepareEmbeddedLibrary(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Setenv("CHROMETLS_CACHE_DIR", cacheDir)
+
+	_ = buildCandidates("")
+
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("building candidates prepared embedded library: %v", entries)
 	}
 }
 
@@ -65,6 +82,7 @@ func cleanHelperEnv(env []string) []string {
 		case strings.HasPrefix(entry, "CHROMETLS_LIB_PATH="):
 		case strings.HasPrefix(entry, "CHROMETLS_CACHE_DIR="):
 		case strings.HasPrefix(entry, "CHROMETLS_EMBEDDED_HELPER="):
+		case strings.HasPrefix(entry, embeddedMemfdHelperEnv+"="):
 		default:
 			out = append(out, entry)
 		}
