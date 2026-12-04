@@ -524,6 +524,41 @@ int32_t chrome_tls_conn_read(uintptr_t conn_handle,
   return MapSSLError(conn, n);
 }
 
+uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
+                                 const uint8_t* wire_in,
+                                 int32_t wire_len,
+                                 uint8_t* plain_out,
+                                 int32_t plain_cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl || !conn->network_bio ||
+      (!wire_in && wire_len > 0) || wire_len < 0 || wire_len > 0xfffff ||
+      !plain_out || plain_cap <= 0) {
+    return static_cast<uint32_t>(CHROME_TLS_ERR);
+  }
+
+  uint32_t consumed = 0;
+  if (wire_len > 0) {
+    int fed = BIO_write(conn->network_bio.get(), wire_in, wire_len);
+    if (fed < 0 ||
+        (fed == 0 && !BIO_should_retry(conn->network_bio.get()))) {
+      CaptureLastError(conn, "failed to feed network BIO");
+      return static_cast<uint32_t>(CHROME_TLS_ERR);
+    }
+    consumed = static_cast<uint32_t>(fed);
+  }
+
+  ERR_clear_error();
+  int n = SSL_read(conn->ssl.get(), plain_out, plain_cap);
+  int32_t result = n > 0 ? n : MapSSLError(conn, n);
+
+  uint64_t packed = static_cast<uint32_t>(result);
+  packed |= static_cast<uint64_t>(consumed) << 32;
+  packed |= static_cast<uint64_t>(BIO_ctrl_pending(conn->network_bio.get()) > 0)
+            << 52;
+  packed |= static_cast<uint64_t>(!conn->pending_session.empty()) << 53;
+  return packed;
+}
+
 int32_t chrome_tls_conn_write(uintptr_t conn_handle,
                               const uint8_t* plain_in,
                               int32_t len) {
@@ -540,6 +575,44 @@ int32_t chrome_tls_conn_write(uintptr_t conn_handle,
     return n;
   }
   return MapSSLError(conn, n);
+}
+
+uint64_t chrome_tls_conn_write_bio(uintptr_t conn_handle,
+                                   const uint8_t* plain_in,
+                                   int32_t len,
+                                   uint8_t* wire_out,
+                                   int32_t wire_cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl || !conn->network_bio ||
+      (!plain_in && len > 0) || len < 0 || !wire_out || wire_cap <= 0) {
+    return static_cast<uint32_t>(CHROME_TLS_ERR);
+  }
+  if (len == 0) {
+    return 0;
+  }
+
+  ERR_clear_error();
+  int n = SSL_write(conn->ssl.get(), plain_in, len);
+  int32_t result = n > 0 ? n : MapSSLError(conn, n);
+
+  size_t pending = BIO_ctrl_pending(conn->network_bio.get());
+  if (pending > static_cast<size_t>(wire_cap)) {
+    CaptureLastError(conn, "network BIO output exceeds buffer");
+    return static_cast<uint32_t>(CHROME_TLS_ERR);
+  }
+
+  size_t total = 0;
+  while (total < pending) {
+    int written = BIO_read(conn->network_bio.get(), wire_out + total,
+                           static_cast<int>(pending - total));
+    if (written <= 0) {
+      CaptureLastError(conn, "failed to drain network BIO");
+      return static_cast<uint32_t>(CHROME_TLS_ERR);
+    }
+    total += static_cast<size_t>(written);
+  }
+  return static_cast<uint32_t>(result) |
+         (static_cast<uint64_t>(total) << 32);
 }
 
 int32_t chrome_tls_conn_shutdown(uintptr_t conn_handle) {

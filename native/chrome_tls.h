@@ -87,9 +87,27 @@ CHROME_TLS_EXPORT int32_t chrome_tls_conn_bio_pending(uintptr_t conn_handle);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_read(uintptr_t conn_handle,
                                                uint8_t* plain_out,
                                                int32_t cap);
+// Combined read path. The return value packs:
+//   bits 0-31: SSL_read result / CHROME_TLS_* status
+//   bits 32-51: ciphertext bytes consumed from wire_in
+//   bit 52: network BIO has pending output to drain
+//   bit 53: a serialized session is ready to take
+CHROME_TLS_EXPORT uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
+                                                   const uint8_t* wire_in,
+                                                   int32_t wire_len,
+                                                   uint8_t* plain_out,
+                                                   int32_t plain_cap);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_write(uintptr_t conn_handle,
                                                 const uint8_t* plain_in,
                                                 int32_t len);
+// Combined write path. The low 32 bits contain the SSL_write result / status
+// and the high 32 bits contain the number of ciphertext bytes written to
+// wire_out.
+CHROME_TLS_EXPORT uint64_t chrome_tls_conn_write_bio(uintptr_t conn_handle,
+                                                     const uint8_t* plain_in,
+                                                     int32_t len,
+                                                     uint8_t* wire_out,
+                                                     int32_t wire_cap);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_shutdown(uintptr_t conn_handle);
 
 // Connection inspection & session tickets.

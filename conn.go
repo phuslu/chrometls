@@ -465,10 +465,31 @@ func (c *Conn) Read(p []byte) (int, error) {
 			c.sslMu.Unlock()
 			return 0, net.ErrClosed
 		}
-		c.feedBufferedLocked()
-		n := c.lib.ConnRead(c.connHandle, p)
-		sess := c.harvestSessionLocked()
-		outBytes := c.drainBioLocked(nil)
+		var n int32
+		var sess []byte
+		var outBytes []byte
+		if c.lib.SupportsConnReadIO() {
+			wireIn := c.rawInBuf[c.rawInOff:]
+			var consumed int32
+			var drain, sessionReady bool
+			n, consumed, drain, sessionReady = c.lib.ConnReadIO(c.connHandle, wireIn, p)
+			c.rawInOff += int(consumed)
+			if c.rawInOff >= len(c.rawInBuf) {
+				c.rawInBuf = c.rawInBuf[:0]
+				c.rawInOff = 0
+			}
+			if sessionReady {
+				sess = c.harvestSessionLocked()
+			}
+			if drain {
+				outBytes = c.drainBioLocked(nil)
+			}
+		} else {
+			c.feedBufferedLocked()
+			n = c.lib.ConnRead(c.connHandle, p)
+			sess = c.harvestSessionLocked()
+			outBytes = c.drainBioLocked(nil)
+		}
 		var lastErr string
 		if n == bssl.ErrFatal {
 			lastErr = c.lib.ConnLastError(c.connHandle)
@@ -553,8 +574,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 			c.sslMu.Unlock()
 			return totalWritten, net.ErrClosed
 		}
-		n := c.lib.ConnWrite(c.connHandle, chunk)
-		outBytes := c.drainBioLocked(wireBufPtr[:])
+		var n int32
+		var outBytes []byte
+		if c.lib.SupportsConnWriteBio() {
+			n, outBytes = c.lib.ConnWriteBio(c.connHandle, chunk, wireBufPtr[:])
+		} else {
+			n = c.lib.ConnWrite(c.connHandle, chunk)
+			outBytes = c.drainBioLocked(wireBufPtr[:])
+		}
 		var lastErr string
 		if n == bssl.ErrFatal {
 			lastErr = c.lib.ConnLastError(c.connHandle)

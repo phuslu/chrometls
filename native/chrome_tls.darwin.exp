@@ -12,7 +12,9 @@ _chrome_tls_conn_bio_write
 _chrome_tls_conn_bio_read
 _chrome_tls_conn_bio_pending
 _chrome_tls_conn_read
+_chrome_tls_conn_read_io
 _chrome_tls_conn_write
+_chrome_tls_conn_write_bio
 _chrome_tls_conn_shutdown
 _chrome_tls_conn_version
 _chrome_tls_conn_cipher_id

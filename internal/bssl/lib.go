@@ -22,6 +22,14 @@ const (
 	ErrFatal   int32 = -4
 )
 
+const (
+	connReadIOConsumedShift = 32
+	connReadIOConsumedMask  = 0xfffff
+	connReadIODrainFlag     = uint64(1) << 52
+	connReadIOSessionFlag   = uint64(1) << 53
+	connWriteBIOWireShift   = 32
+)
+
 // Flags mirroring native/chrome_tls.h.
 const (
 	FlagNoPostQuantum uint32 = 1 << 0
@@ -61,6 +69,8 @@ type Lib struct {
 	connBioPendingAddr  uintptr
 	connReadAddr        uintptr
 	connWriteAddr       uintptr
+	connReadIOAddr      uintptr
+	connWriteBioAddr    uintptr
 	connTakeSessionAddr uintptr
 }
 
@@ -215,6 +225,12 @@ func (l *Lib) registerSymbols() error {
 			return err
 		}
 	}
+	if sym, err := purego.Dlsym(l.handle, "chrome_tls_conn_read_io"); err == nil {
+		l.connReadIOAddr = sym
+	}
+	if sym, err := purego.Dlsym(l.handle, "chrome_tls_conn_write_bio"); err == nil {
+		l.connWriteBioAddr = sym
+	}
 	return nil
 }
 
@@ -337,6 +353,35 @@ func (l *Lib) ConnRead(conn uintptr, plainOut []byte) int32 {
 	return int32(uint32(r))
 }
 
+func (l *Lib) ConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool) {
+	if len(plainOut) == 0 {
+		return 0, 0, false, false
+	}
+	r, _, _ := purego.SyscallN(
+		l.connReadIOAddr,
+		conn,
+		slicePtr(wireIn),
+		uintptr(len(wireIn)),
+		slicePtr(plainOut),
+		uintptr(len(plainOut)),
+	)
+	runtime.KeepAlive(wireIn)
+	runtime.KeepAlive(plainOut)
+
+	packed := uint64(r)
+	consumed := int32((packed >> connReadIOConsumedShift) & connReadIOConsumedMask)
+	if int(consumed) > len(wireIn) {
+		return ErrFatal, 0, false, false
+	}
+	return int32(uint32(r)), consumed,
+		packed&connReadIODrainFlag != 0,
+		packed&connReadIOSessionFlag != 0
+}
+
+func (l *Lib) SupportsConnReadIO() bool {
+	return l.connReadIOAddr != 0
+}
+
 func (l *Lib) ConnWrite(conn uintptr, plainIn []byte) int32 {
 	if len(plainIn) == 0 {
 		return 0
@@ -344,6 +389,33 @@ func (l *Lib) ConnWrite(conn uintptr, plainIn []byte) int32 {
 	r, _, _ := purego.SyscallN(l.connWriteAddr, conn, slicePtr(plainIn), uintptr(len(plainIn)))
 	runtime.KeepAlive(plainIn)
 	return int32(uint32(r))
+}
+
+func (l *Lib) ConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte) {
+	if len(plainIn) == 0 || len(wireOut) == 0 {
+		return 0, nil
+	}
+	r, _, _ := purego.SyscallN(
+		l.connWriteBioAddr,
+		conn,
+		slicePtr(plainIn),
+		uintptr(len(plainIn)),
+		slicePtr(wireOut),
+		uintptr(len(wireOut)),
+	)
+	runtime.KeepAlive(plainIn)
+	runtime.KeepAlive(wireOut)
+
+	packed := uint64(r)
+	wireLen := int32(uint32(packed >> connWriteBIOWireShift))
+	if wireLen < 0 || int(wireLen) > len(wireOut) {
+		return ErrFatal, nil
+	}
+	return int32(uint32(r)), wireOut[:wireLen]
+}
+
+func (l *Lib) SupportsConnWriteBio() bool {
+	return l.connWriteBioAddr != 0
 }
 
 func (l *Lib) ConnShutdown(conn uintptr) int32 {

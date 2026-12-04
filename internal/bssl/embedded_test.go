@@ -17,6 +17,9 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 		if lib.handle == 0 {
 			t.Fatal("embedded library was not loaded")
 		}
+		if !lib.SupportsConnReadIO() || !lib.SupportsConnWriteBio() {
+			t.Fatal("embedded library is missing combined I/O symbols")
+		}
 		return
 	}
 
