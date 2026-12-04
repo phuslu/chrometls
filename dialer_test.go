@@ -119,6 +119,51 @@ func startEchoTLSServer(t testing.TB, pki *testPKI, nextProtos []string) (string
 	}
 }
 
+func startPipeTLSClient(t testing.TB, pki *testPKI) (*Conn, net.Conn, func()) {
+	t.Helper()
+
+	clientRaw, serverRaw := net.Pipe()
+	server := tls.Server(serverRaw, &tls.Config{
+		Certificates:           []tls.Certificate{pki.serverCert},
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		NextProtos:             []string{"http/1.1"},
+		SessionTicketsDisabled: true,
+	})
+	dialer := &Dialer{}
+	client, err := dialer.Client(clientRaw, &Config{
+		ServerName: "pipe.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		_ = clientRaw.Close()
+		_ = serverRaw.Close()
+		t.Fatal(err)
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- server.Handshake()
+	}()
+	if err := client.Handshake(); err != nil {
+		_ = clientRaw.Close()
+		_ = serverRaw.Close()
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		_ = clientRaw.Close()
+		_ = serverRaw.Close()
+		t.Fatal(err)
+	}
+
+	return client, serverRaw, func() {
+		_ = serverRaw.Close()
+		_ = client.Close()
+		_ = dialer.Close()
+	}
+}
+
 func TestDialTLS13FullDuplexIO(t *testing.T) {
 	pki := newTestPKI(t, "example.test")
 	addr, cleanup := startEchoTLSServer(t, pki, []string{"h2", "http/1.1"})
@@ -194,6 +239,106 @@ func TestPackageDial(t *testing.T) {
 	if got := conn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
 		t.Fatalf("expected ALPN http/1.1, got %q", got)
 	}
+}
+
+func TestPackageDialReusesSharedDialer(t *testing.T) {
+	first := sharedDialerFor(&Config{LibraryPath: "/tmp/libchrometls-a.so"})
+	second := sharedDialerFor(&Config{LibraryPath: "/tmp/libchrometls-a.so"})
+	other := sharedDialerFor(&Config{LibraryPath: "/tmp/libchrometls-b.so"})
+	if first != second {
+		t.Fatal("same library path did not reuse the shared dialer")
+	}
+	if first == other {
+		t.Fatal("different library paths unexpectedly shared a dialer")
+	}
+}
+
+func TestReadAbruptEOFReturnsUnexpectedEOF(t *testing.T) {
+	pki := newTestPKI(t, "pipe.example")
+	conn, serverRaw, cleanup := startPipeTLSClient(t, pki)
+	defer cleanup()
+
+	if err := serverRaw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := conn.Read(make([]byte, 1))
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
+	}
+}
+
+func TestCloseDuringBlockedWrite(t *testing.T) {
+	pki := newTestPKI(t, "pipe.example")
+	conn, _, cleanup := startPipeTLSClient(t, pki)
+	defer cleanup()
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(make([]byte, 1024*1024))
+		writeDone <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for conn.writeMu.TryLock() {
+		conn.writeMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("Write did not block on the underlying connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	start := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("Close waited for blocked Write: %v", elapsed)
+	}
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("blocked Write unexpectedly succeeded after Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Write remained blocked after Close")
+	}
+}
+
+func TestWriteBioPartiallyDrainsWhenOutputSmall(t *testing.T) {
+	pki := newTestPKI(t, "pipe.example")
+	conn, serverRaw, cleanup := startPipeTLSClient(t, pki)
+	defer cleanup()
+
+	plain := bytes.Repeat([]byte{0x5a}, 32*1024)
+	wire := make([]byte, 1)
+	conn.sslMu.Lock()
+	n, out := conn.lib.ConnWriteBio(conn.connHandle, plain, wire)
+	pending := conn.lib.ConnBioPending(conn.connHandle)
+	lastErr := conn.lib.ConnLastError(conn.connHandle)
+	conn.sslMu.Unlock()
+
+	if n <= 0 {
+		t.Fatalf("ConnWriteBio failed: %d (%s)", n, lastErr)
+	}
+	if len(out) != len(wire) {
+		t.Fatalf("ConnWriteBio drained %d bytes, want %d", len(out), len(wire))
+	}
+	if pending <= 0 {
+		t.Fatal("expected additional ciphertext to remain pending")
+	}
+
+	drain := make([]byte, 4096)
+	for pending > 0 {
+		conn.sslMu.Lock()
+		got := conn.lib.ConnBioRead(conn.connHandle, drain)
+		conn.sslMu.Unlock()
+		if got <= 0 {
+			t.Fatalf("ConnBioRead failed while draining %d pending bytes", pending)
+		}
+		pending -= got
+	}
+	_ = serverRaw.Close()
 }
 
 func TestDialerClose(t *testing.T) {

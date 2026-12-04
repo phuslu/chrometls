@@ -595,16 +595,18 @@ uint64_t chrome_tls_conn_write_bio(uintptr_t conn_handle,
   int n = SSL_write(conn->ssl.get(), plain_in, len);
   int32_t result = n > 0 ? n : MapSSLError(conn, n);
 
+  // A single SSL_write may leave more output than the caller's buffer can
+  // hold, particularly when control records were already pending. Drain what
+  // fits and let Go drain the remainder before issuing the next SSL_write.
   size_t pending = BIO_ctrl_pending(conn->network_bio.get());
-  if (pending > static_cast<size_t>(wire_cap)) {
-    CaptureLastError(conn, "network BIO output exceeds buffer");
-    return static_cast<uint32_t>(CHROME_TLS_ERR);
-  }
+  size_t to_drain = pending < static_cast<size_t>(wire_cap)
+                        ? pending
+                        : static_cast<size_t>(wire_cap);
 
   size_t total = 0;
-  while (total < pending) {
+  while (total < to_drain) {
     int written = BIO_read(conn->network_bio.get(), wire_out + total,
-                           static_cast<int>(pending - total));
+                           static_cast<int>(to_drain - total));
     if (written <= 0) {
       CaptureLastError(conn, "failed to drain network BIO");
       return static_cast<uint32_t>(CHROME_TLS_ERR);

@@ -28,6 +28,7 @@ func embeddedLibraryPath() (string, error) {
 		strings.TrimSuffix(filename, ext)+"-"+hex.EncodeToString(digest[:16])+ext,
 	)
 	if fileHasDigest(target, digest) {
+		_ = os.Chmod(target, 0o700)
 		return target, nil
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
@@ -41,7 +42,7 @@ func embeddedLibraryPath() (string, error) {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(0o700); err != nil {
 		tmp.Close()
 		return "", fmt.Errorf("set embedded library cache permissions: %w", err)
 	}

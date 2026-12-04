@@ -10,6 +10,8 @@ import (
 	"github.com/phuslu/chrometls/internal/bssl"
 )
 
+var sharedDialers sync.Map
+
 // Dialer dials network connections and establishes a Chrome-fingerprinted TLS
 // session using BoringSSL (via purego) while keeping all network I/O in Go.
 // Its shape matches crypto/tls.Dialer. The zero value is ready to use.
@@ -36,12 +38,25 @@ func Dial(network, addr string, config *Config) (*Conn, error) {
 // DialWithDialer connects using dialer and performs a Chrome TLS handshake.
 // A nil dialer is equivalent to the zero-value net.Dialer.
 func DialWithDialer(dialer *net.Dialer, network, addr string, config *Config) (*Conn, error) {
-	d := Dialer{NetDialer: dialer, Config: config}
-	conn, err := d.DialContext(context.Background(), network, addr)
+	d := sharedDialerFor(config)
+	conn, err := d.dialContext(
+		context.Background(), dialer, network, addr, config,
+	)
 	if err != nil {
 		return nil, err
 	}
 	return conn.(*Conn), nil
+}
+
+func sharedDialerFor(config *Config) *Dialer {
+	libPath := ""
+	if config != nil {
+		libPath = config.LibraryPath
+	}
+	d, _ := sharedDialers.LoadOrStore(libPath, &Dialer{
+		Config: &Config{LibraryPath: libPath},
+	})
+	return d.(*Dialer)
 }
 
 func (d *Dialer) ensureInit() error {
@@ -106,11 +121,14 @@ func (d *Dialer) Dial(network, addr string) (net.Conn, error) {
 
 // DialContext connects to the given network address using ctx and performs a Chrome TLS handshake.
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.dialContext(ctx, d.NetDialer, network, addr, d.Config)
+}
+
+func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr string, config *Config) (net.Conn, error) {
 	if err := d.ensureInit(); err != nil {
 		return nil, err
 	}
 
-	nd := d.NetDialer
 	if nd == nil {
 		nd = &net.Dialer{}
 	}
@@ -119,7 +137,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, err
 	}
 
-	cfg := d.Config.Clone()
+	cfg := config.Clone()
 	host, _, splitErr := net.SplitHostPort(addr)
 	if cfg.ServerName == "" && splitErr == nil {
 		cfg.ServerName = host

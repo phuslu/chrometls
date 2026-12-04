@@ -140,7 +140,10 @@ fn buildChromeTLSLib(
     const is_windows = target.result.os.tag == .windows;
     const is_macos = target.result.os.tag == .macos;
     const is_linux = target.result.os.tag == .linux;
-    const use_no_asm = no_asm or is_windows;
+    // BoringSSL's Windows x86_64 assembly uses NASM syntax. The Zig build does
+    // not invoke NASM, but Windows ARM64 uses GNU assembly and supports ASM.
+    const use_no_asm = no_asm or
+        (is_windows and target.result.cpu.arch == .x86_64);
 
     const lib = if (@hasDecl(std.Build, "addLibrary")) blk: {
         const mod = b.createModule(.{

@@ -132,7 +132,12 @@ func Load(path string) (*Lib, error) {
 		}
 		return lib, nil
 	}
-	return nil, fmt.Errorf("chrometls: failed to load chrometls library: %w", errors.Join(errs...))
+	return nil, fmt.Errorf(
+		"chrometls: failed to load chrometls library: %w; "+
+			"if using embedded loading, verify the cache is not mounted noexec "+
+			"or set CHROMETLS_CACHE_DIR to an executable location",
+		errors.Join(errs...),
+	)
 }
 
 func buildCandidates(explicit string) ([]string, error) {
@@ -362,6 +367,9 @@ func (l *Lib) ConnRead(conn uintptr, plainOut []byte) int32 {
 func (l *Lib) ConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool) {
 	if len(plainOut) == 0 {
 		return 0, 0, false, false
+	}
+	if len(wireIn) > int(connReadIOConsumedMask) {
+		wireIn = wireIn[:connReadIOConsumedMask]
 	}
 	r, _, _ := purego.SyscallN(
 		l.connReadIOAddr,

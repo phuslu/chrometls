@@ -520,7 +520,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 				continue
 			}
 			if c.rawEOF {
-				return 0, io.EOF
+				return 0, io.ErrUnexpectedEOF
 			}
 			rn, rerr := c.rawConn.Read(netBuf)
 			if rn > 0 {
@@ -532,7 +532,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 					if rn > 0 {
 						continue
 					}
-					return 0, io.EOF
+					return 0, io.ErrUnexpectedEOF
 				}
 				return 0, rerr
 			}
@@ -593,6 +593,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 				return totalWritten, err
 			}
 		}
+		if err := c.drainPendingWire(wireBufPtr[:]); err != nil {
+			return totalWritten, err
+		}
 
 		if n > 0 {
 			totalWritten += int(n)
@@ -613,6 +616,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 // Close sends a best-effort TLS close_notify alert, closes the underlying net.Conn,
 // and releases native BoringSSL resources.
 func (c *Conn) Close() error {
+	// TryLock preserves Close's non-blocking contract. If a Write is already
+	// using rawConn, skip close_notify and close rawConn to unblock that Write
+	// instead of issuing a concurrent ciphertext write.
+	writeLocked := c.writeMu.TryLock()
+	if writeLocked {
+		defer c.writeMu.Unlock()
+	}
+
 	var outBytes []byte
 
 	c.sslMu.Lock()
@@ -620,7 +631,7 @@ func (c *Conn) Close() error {
 	if !c.closed {
 		c.closed = true
 		if c.connHandle != 0 {
-			if c.handshakeDone.Load() && c.handshakeErr == nil {
+			if writeLocked && c.handshakeDone.Load() && c.handshakeErr == nil {
 				_ = c.lib.ConnShutdown(c.connHandle)
 				wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
 				outBytes = c.drainBioLocked(wireBufPtr[:])
@@ -632,16 +643,47 @@ func (c *Conn) Close() error {
 	}
 	c.sslMu.Unlock()
 
-	if alreadyClosed {
-		return nil
+	if alreadyClosed || !writeLocked {
+		if alreadyClosed {
+			return nil
+		}
+		return c.rawConn.Close()
 	}
 
 	if len(outBytes) > 0 {
 		// Best-effort close_notify with a short deadline so Close never hangs.
 		_ = c.rawConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-		_, _ = c.rawConn.Write(outBytes)
+		_ = writeFull(c.rawConn, outBytes)
 	}
 	return c.rawConn.Close()
+}
+
+// drainPendingWire flushes ciphertext left in the network BIO after the native
+// write path filled its output buffer. The caller must hold writeMu.
+func (c *Conn) drainPendingWire(wireBuf []byte) error {
+	for {
+		c.sslMu.Lock()
+		if c.closed || c.connHandle == 0 {
+			c.sslMu.Unlock()
+			return net.ErrClosed
+		}
+		pending := c.lib.ConnBioPending(c.connHandle)
+		if pending <= 0 {
+			c.sslMu.Unlock()
+			return nil
+		}
+		if int(pending) > len(wireBuf) {
+			pending = int32(len(wireBuf))
+		}
+		n := c.lib.ConnBioRead(c.connHandle, wireBuf[:pending])
+		c.sslMu.Unlock()
+		if n <= 0 {
+			return errors.New("chrometls: failed to drain pending TLS output")
+		}
+		if err := writeFull(c.rawConn, wireBuf[:n]); err != nil {
+			return err
+		}
+	}
 }
 
 func (c *Conn) freeHandle() {

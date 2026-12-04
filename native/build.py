@@ -137,6 +137,22 @@ def detect_target_os(zig_target: str | None) -> str:
     return "linux"
 
 
+def detect_target_arch(zig_target: str | None) -> str:
+    if zig_target:
+        arch = zig_target.split("-", 1)[0].lower()
+        if arch in ("x86_64", "amd64"):
+            return "amd64"
+        if arch in ("aarch64", "arm64"):
+            return "arm64"
+        return arch
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "amd64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    return machine
+
+
 def default_filename_for_os(target_os: str) -> str:
     if target_os == "darwin":
         return "libchrometls.dylib"
@@ -169,9 +185,12 @@ def build_target(
 ):
     cc, cxx, using_zig = detect_toolchain(zig_target, force_system)
     target_os = detect_target_os(zig_target)
+    target_arch = detect_target_arch(zig_target)
     is_windows = target_os == "windows"
     is_macos = target_os == "darwin"
-    use_no_asm = no_asm or is_windows
+    # Windows x86_64 uses NASM sources, which this portable build does not run.
+    # Windows ARM64 has GNU assembly and can use BoringSSL's optimized paths.
+    use_no_asm = no_asm or (is_windows and target_arch == "amd64")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tc_key = hashlib.sha256(

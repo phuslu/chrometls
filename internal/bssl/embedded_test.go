@@ -4,10 +4,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
 )
+
+func TestEmbeddedLibraryPermissions(t *testing.T) {
+	t.Setenv("CHROMETLS_CACHE_DIR", t.TempDir())
+	path, err := embeddedLibraryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("embedded library mode = %o, want 700", info.Mode().Perm())
+	}
+}
 
 func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	if os.Getenv("CHROMETLS_EMBEDDED_HELPER") == "1" {
