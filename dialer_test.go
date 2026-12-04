@@ -27,7 +27,7 @@ type testPKI struct {
 	serverCert tls.Certificate
 }
 
-func newTestPKI(t *testing.T, dnsName string) *testPKI {
+func newTestPKI(t testing.TB, dnsName string) *testPKI {
 	t.Helper()
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -82,7 +82,7 @@ func newTestPKI(t *testing.T, dnsName string) *testPKI {
 	}
 }
 
-func startEchoTLSServer(t *testing.T, pki *testPKI, nextProtos []string) (string, func()) {
+func startEchoTLSServer(t testing.TB, pki *testPKI, nextProtos []string) (string, func()) {
 	t.Helper()
 	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{pki.serverCert},

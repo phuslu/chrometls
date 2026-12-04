@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -44,37 +45,57 @@ type Lib struct {
 	connSetECHConfig    func(conn uintptr, ech uintptr, echLen int32) int32
 	connSetSession      func(conn uintptr, data uintptr, length int32) int32
 	connSetTrustAnchors func(conn uintptr, data uintptr, length int32) int32
-	connHandshake       func(conn uintptr) int32
 	connSetVerifyResult func(conn uintptr, ok int32, alertCode uint32)
 	connGetPeerCerts    func(conn uintptr, outBuf uintptr, outCap int32) int32
-	connBioWrite        func(conn uintptr, wireIn uintptr, length int32) int32
-	connBioRead         func(conn uintptr, wireOut uintptr, cap int32) int32
-	connBioPending      func(conn uintptr) int32
-	connRead            func(conn uintptr, plainOut uintptr, cap int32) int32
-	connWrite           func(conn uintptr, plainIn uintptr, length int32) int32
 	connShutdown        func(conn uintptr) int32
 	connVersion         func(conn uintptr) uint32
 	connCipherID        func(conn uintptr) uint32
 	connGetALPN         func(conn uintptr, outBuf uintptr, cap int32) int32
 	connDidResume       func(conn uintptr) int32
-	connTakeSession     func(conn uintptr, outBuf uintptr, cap int32) int32
 	connLastError       func(conn uintptr, outBuf uintptr, cap int32) int32
+
+	// Hot single-connection operations use the lower-overhead SyscallN path.
+	connHandshakeAddr   uintptr
+	connBioWriteAddr    uintptr
+	connBioReadAddr     uintptr
+	connBioPendingAddr  uintptr
+	connReadAddr        uintptr
+	connWriteAddr       uintptr
+	connTakeSessionAddr uintptr
 }
 
 var (
 	cacheMu sync.Mutex
 	libMap  = map[string]*Lib{}
+	autoLib atomic.Pointer[Lib]
 )
 
 // Load opens libchrometls at the given path (or auto-discovers it when path is empty).
+// Successful auto-discovery is cached for the life of the process.
 func Load(path string) (*Lib, error) {
-	candidates, prepareErr := buildCandidates(path)
+	if path == "" {
+		if lib := autoLib.Load(); lib != nil {
+			return lib, nil
+		}
+	}
 
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
 
+	if path == "" {
+		if lib := autoLib.Load(); lib != nil {
+			return lib, nil
+		}
+	}
+
+	candidates, prepareErr := buildCandidates(path)
+
 	for _, c := range candidates {
 		if lib, ok := libMap[c]; ok {
+			if path == "" {
+				libMap[""] = lib
+				autoLib.Store(lib)
+			}
 			return lib, nil
 		}
 	}
@@ -97,6 +118,7 @@ func Load(path string) (*Lib, error) {
 		libMap[c] = lib
 		if path == "" {
 			libMap[""] = lib
+			autoLib.Store(lib)
 		}
 		return lib, nil
 	}
@@ -146,44 +168,50 @@ func buildCandidates(explicit string) ([]string, error) {
 }
 
 func (l *Lib) registerSymbols() error {
-	register := func(fptr any, name string) error {
+	register := func(fptr any, name string, addr *uintptr) error {
 		sym, err := purego.Dlsym(l.handle, name)
 		if err != nil {
 			return err
 		}
-		purego.RegisterFunc(fptr, sym)
+		if fptr != nil {
+			purego.RegisterFunc(fptr, sym)
+		}
+		if addr != nil {
+			*addr = sym
+		}
 		return nil
 	}
 
 	syms := []struct {
 		fn   any
 		name string
+		addr *uintptr
 	}{
-		{&l.ctxNew, "chrome_tls_ctx_new"},
-		{&l.ctxFree, "chrome_tls_ctx_free"},
-		{&l.connNew, "chrome_tls_conn_new"},
-		{&l.connFree, "chrome_tls_conn_free"},
-		{&l.connSetECHConfig, "chrome_tls_conn_set_ech_config"},
-		{&l.connSetSession, "chrome_tls_conn_set_session"},
-		{&l.connSetTrustAnchors, "chrome_tls_conn_set_trust_anchors"},
-		{&l.connHandshake, "chrome_tls_conn_handshake"},
-		{&l.connSetVerifyResult, "chrome_tls_conn_set_verify_result"},
-		{&l.connGetPeerCerts, "chrome_tls_conn_get_peer_certs"},
-		{&l.connBioWrite, "chrome_tls_conn_bio_write"},
-		{&l.connBioRead, "chrome_tls_conn_bio_read"},
-		{&l.connBioPending, "chrome_tls_conn_bio_pending"},
-		{&l.connRead, "chrome_tls_conn_read"},
-		{&l.connWrite, "chrome_tls_conn_write"},
-		{&l.connShutdown, "chrome_tls_conn_shutdown"},
-		{&l.connVersion, "chrome_tls_conn_version"},
-		{&l.connCipherID, "chrome_tls_conn_cipher_id"},
-		{&l.connGetALPN, "chrome_tls_conn_get_alpn"},
-		{&l.connDidResume, "chrome_tls_conn_did_resume"},
-		{&l.connTakeSession, "chrome_tls_conn_take_session"},
-		{&l.connLastError, "chrome_tls_conn_last_error"},
+		{&l.ctxNew, "chrome_tls_ctx_new", nil},
+		{&l.ctxFree, "chrome_tls_ctx_free", nil},
+		{&l.connNew, "chrome_tls_conn_new", nil},
+		{&l.connFree, "chrome_tls_conn_free", nil},
+		{&l.connSetECHConfig, "chrome_tls_conn_set_ech_config", nil},
+		{&l.connSetSession, "chrome_tls_conn_set_session", nil},
+		{&l.connSetTrustAnchors, "chrome_tls_conn_set_trust_anchors", nil},
+		{nil, "chrome_tls_conn_handshake", &l.connHandshakeAddr},
+		{&l.connSetVerifyResult, "chrome_tls_conn_set_verify_result", nil},
+		{&l.connGetPeerCerts, "chrome_tls_conn_get_peer_certs", nil},
+		{nil, "chrome_tls_conn_bio_write", &l.connBioWriteAddr},
+		{nil, "chrome_tls_conn_bio_read", &l.connBioReadAddr},
+		{nil, "chrome_tls_conn_bio_pending", &l.connBioPendingAddr},
+		{nil, "chrome_tls_conn_read", &l.connReadAddr},
+		{nil, "chrome_tls_conn_write", &l.connWriteAddr},
+		{&l.connShutdown, "chrome_tls_conn_shutdown", nil},
+		{&l.connVersion, "chrome_tls_conn_version", nil},
+		{&l.connCipherID, "chrome_tls_conn_cipher_id", nil},
+		{&l.connGetALPN, "chrome_tls_conn_get_alpn", nil},
+		{&l.connDidResume, "chrome_tls_conn_did_resume", nil},
+		{nil, "chrome_tls_conn_take_session", &l.connTakeSessionAddr},
+		{&l.connLastError, "chrome_tls_conn_last_error", nil},
 	}
 	for _, s := range syms {
-		if err := register(s.fn, s.name); err != nil {
+		if err := register(s.fn, s.name, s.addr); err != nil {
 			return err
 		}
 	}
@@ -232,7 +260,8 @@ func (l *Lib) ConnSetTrustAnchors(conn uintptr, data []byte) int32 {
 }
 
 func (l *Lib) ConnHandshake(conn uintptr) int32 {
-	return l.connHandshake(conn)
+	r, _, _ := purego.SyscallN(l.connHandshakeAddr, conn)
+	return int32(uint32(r))
 }
 
 func (l *Lib) ConnSetVerifyResult(conn uintptr, ok bool, alertCode uint8) {
@@ -280,40 +309,41 @@ func (l *Lib) ConnBioWrite(conn uintptr, wireIn []byte) int32 {
 	if len(wireIn) == 0 {
 		return 0
 	}
-	r := l.connBioWrite(conn, slicePtr(wireIn), int32(len(wireIn)))
+	r, _, _ := purego.SyscallN(l.connBioWriteAddr, conn, slicePtr(wireIn), uintptr(len(wireIn)))
 	runtime.KeepAlive(wireIn)
-	return r
+	return int32(uint32(r))
 }
 
 func (l *Lib) ConnBioRead(conn uintptr, wireOut []byte) int32 {
 	if len(wireOut) == 0 {
 		return 0
 	}
-	r := l.connBioRead(conn, slicePtr(wireOut), int32(len(wireOut)))
+	r, _, _ := purego.SyscallN(l.connBioReadAddr, conn, slicePtr(wireOut), uintptr(len(wireOut)))
 	runtime.KeepAlive(wireOut)
-	return r
+	return int32(uint32(r))
 }
 
 func (l *Lib) ConnBioPending(conn uintptr) int32 {
-	return l.connBioPending(conn)
+	r, _, _ := purego.SyscallN(l.connBioPendingAddr, conn)
+	return int32(uint32(r))
 }
 
 func (l *Lib) ConnRead(conn uintptr, plainOut []byte) int32 {
 	if len(plainOut) == 0 {
 		return 0
 	}
-	r := l.connRead(conn, slicePtr(plainOut), int32(len(plainOut)))
+	r, _, _ := purego.SyscallN(l.connReadAddr, conn, slicePtr(plainOut), uintptr(len(plainOut)))
 	runtime.KeepAlive(plainOut)
-	return r
+	return int32(uint32(r))
 }
 
 func (l *Lib) ConnWrite(conn uintptr, plainIn []byte) int32 {
 	if len(plainIn) == 0 {
 		return 0
 	}
-	r := l.connWrite(conn, slicePtr(plainIn), int32(len(plainIn)))
+	r, _, _ := purego.SyscallN(l.connWriteAddr, conn, slicePtr(plainIn), uintptr(len(plainIn)))
 	runtime.KeepAlive(plainIn)
-	return r
+	return int32(uint32(r))
 }
 
 func (l *Lib) ConnShutdown(conn uintptr) int32 {
@@ -352,12 +382,14 @@ func (l *Lib) ConnDidResume(conn uintptr) bool {
 }
 
 func (l *Lib) ConnTakeSession(conn uintptr) []byte {
-	need := l.connTakeSession(conn, 0, 0)
+	r, _, _ := purego.SyscallN(l.connTakeSessionAddr, conn, 0, 0)
+	need := int32(uint32(r))
 	if need <= 0 {
 		return nil
 	}
 	buf := make([]byte, need)
-	got := l.connTakeSession(conn, slicePtr(buf), int32(len(buf)))
+	r, _, _ = purego.SyscallN(l.connTakeSessionAddr, conn, slicePtr(buf), uintptr(len(buf)))
+	got := int32(uint32(r))
 	runtime.KeepAlive(buf)
 	if got <= 0 {
 		return nil

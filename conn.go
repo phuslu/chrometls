@@ -19,10 +19,22 @@ const (
 	alertBadCertificate     uint8 = 42
 	alertCertificateExpired uint8 = 45
 	alertUnknownCA          uint8 = 48
+
+	// Batch enough network input for several TLS records and mirror the native
+	// BIO pair capacity so ciphertext can be drained without reallocating.
+	networkReadBufSize = 64 * 1024
+	wireBufSize        = 64 * 1024
 )
 
 var (
 	errConnClosed = errors.New("chrometls: connection closed")
+
+	networkReadBufPool = sync.Pool{
+		New: func() any { return new([networkReadBufSize]byte) },
+	}
+	wireBufPool = sync.Pool{
+		New: func() any { return new([wireBufSize]byte) },
+	}
 )
 
 // Conn represents a TLS connection whose handshake and record crypto are backed
@@ -231,7 +243,11 @@ func (c *Conn) doHandshakeLocked() error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	netBuf := make([]byte, 16*1024)
+	netBufPtr := networkReadBufPool.Get().(*[networkReadBufSize]byte)
+	defer networkReadBufPool.Put(netBufPtr)
+	wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
+	defer wireBufPool.Put(wireBufPtr)
+	netBuf := netBufPtr[:]
 	var verifyErr error
 
 	for {
@@ -242,7 +258,7 @@ func (c *Conn) doHandshakeLocked() error {
 		}
 		c.feedBufferedLocked()
 		ret := c.lib.ConnHandshake(c.connHandle)
-		outBytes := c.drainBioLocked()
+		outBytes := c.drainBioLocked(wireBufPtr[:])
 		var lastErr string
 		if ret == bssl.ErrFatal {
 			lastErr = c.lib.ConnLastError(c.connHandle)
@@ -375,8 +391,8 @@ func x509AlertCode(err error) uint8 {
 
 func (c *Conn) captureStateAfterHandshake() {
 	c.sslMu.Lock()
-	defer c.sslMu.Unlock()
 	if c.closed || c.connHandle == 0 {
+		c.sslMu.Unlock()
 		return
 	}
 	ver := c.lib.ConnVersion(c.connHandle)
@@ -409,17 +425,20 @@ func (c *Conn) captureStateAfterHandshake() {
 		c.state.PeerCertificates = certs
 	}
 	c.stateMu.Unlock()
+	c.sslMu.Unlock()
 
-	if len(sess) > 0 && c.cfg.ClientSessionCache != nil && c.sessionKey != "" {
-		c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
-	}
+	c.storeSession(sess)
 }
 
-func (c *Conn) harvestSessionLocked() {
+func (c *Conn) harvestSessionLocked() []byte {
 	if c.cfg.ClientSessionCache == nil || c.sessionKey == "" || c.connHandle == 0 {
-		return
+		return nil
 	}
-	if sess := c.lib.ConnTakeSession(c.connHandle); len(sess) > 0 {
+	return c.lib.ConnTakeSession(c.connHandle)
+}
+
+func (c *Conn) storeSession(sess []byte) {
+	if len(sess) > 0 && c.cfg.ClientSessionCache != nil && c.sessionKey != "" {
 		c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
 	}
 }
@@ -436,7 +455,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	netBuf := make([]byte, 16*1024)
+	netBufPtr := networkReadBufPool.Get().(*[networkReadBufSize]byte)
+	defer networkReadBufPool.Put(netBufPtr)
+	netBuf := netBufPtr[:]
 
 	for {
 		c.sslMu.Lock()
@@ -446,8 +467,8 @@ func (c *Conn) Read(p []byte) (int, error) {
 		}
 		c.feedBufferedLocked()
 		n := c.lib.ConnRead(c.connHandle, p)
-		c.harvestSessionLocked()
-		outBytes := c.drainBioLocked()
+		sess := c.harvestSessionLocked()
+		outBytes := c.drainBioLocked(nil)
 		var lastErr string
 		if n == bssl.ErrFatal {
 			lastErr = c.lib.ConnLastError(c.connHandle)
@@ -463,6 +484,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 				return 0, werr
 			}
 		}
+		c.storeSession(sess)
 
 		if n > 0 {
 			return int(n), nil
@@ -515,12 +537,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
+	defer wireBufPool.Put(wireBufPtr)
+
 	totalWritten := 0
 	for totalWritten < len(p) {
 		chunk := p[totalWritten:]
-		// Cap per-call chunk to 16 KiB (max TLS record size) so network_bio never overflows.
-		if len(chunk) > 16*1024 {
-			chunk = chunk[:16*1024]
+		// Keep three maximum-size TLS records within the 64 KiB network BIO.
+		if len(chunk) > 48*1024 {
+			chunk = chunk[:48*1024]
 		}
 
 		c.sslMu.Lock()
@@ -529,7 +554,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 			return totalWritten, net.ErrClosed
 		}
 		n := c.lib.ConnWrite(c.connHandle, chunk)
-		outBytes := c.drainBioLocked()
+		outBytes := c.drainBioLocked(wireBufPtr[:])
 		var lastErr string
 		if n == bssl.ErrFatal {
 			lastErr = c.lib.ConnLastError(c.connHandle)
@@ -570,7 +595,9 @@ func (c *Conn) Close() error {
 		if c.connHandle != 0 {
 			if c.handshakeDone.Load() && c.handshakeErr == nil {
 				_ = c.lib.ConnShutdown(c.connHandle)
-				outBytes = c.drainBioLocked()
+				wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
+				outBytes = c.drainBioLocked(wireBufPtr[:])
+				defer wireBufPool.Put(wireBufPtr)
 			}
 			c.lib.ConnFree(c.connHandle)
 			c.connHandle = 0
@@ -633,21 +660,25 @@ func (c *Conn) feedBufferedLocked() {
 	}
 }
 
-func (c *Conn) drainBioLocked() []byte {
+func (c *Conn) drainBioLocked(out []byte) []byte {
 	pending := c.lib.ConnBioPending(c.connHandle)
 	if pending <= 0 {
 		return nil
 	}
-	out := make([]byte, 0, pending)
-	var tmp [16 * 1024]byte
-	for {
-		n := c.lib.ConnBioRead(c.connHandle, tmp[:])
+	if int(pending) > cap(out) {
+		out = make([]byte, pending)
+	} else {
+		out = out[:pending]
+	}
+	var off int
+	for off < len(out) {
+		n := c.lib.ConnBioRead(c.connHandle, out[off:])
 		if n <= 0 {
 			break
 		}
-		out = append(out, tmp[:n]...)
+		off += int(n)
 	}
-	return out
+	return out[:off]
 }
 
 func writeFull(w io.Writer, b []byte) error {
