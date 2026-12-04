@@ -124,15 +124,13 @@ func TestDialTLS13FullDuplexIO(t *testing.T) {
 	addr, cleanup := startEchoTLSServer(t, pki, []string{"h2", "http/1.1"})
 	defer cleanup()
 
-	dialer, err := NewDialer(&Config{
-		ServerName: "example.test",
-		RootCAs:    pki.caPool,
-		NextProtos: []string{"h2", "http/1.1"},
-	})
-	if err != nil {
-		t.Fatal(err)
+	dialer := Dialer{
+		Config: &Config{
+			ServerName: "example.test",
+			RootCAs:    pki.caPool,
+			NextProtos: []string{"h2", "http/1.1"},
+		},
 	}
-	defer dialer.Close()
 
 	raw, err := dialer.Dial("tcp", addr)
 	if err != nil {
@@ -174,6 +172,26 @@ func TestDialTLS13FullDuplexIO(t *testing.T) {
 	}
 	if !bytes.Equal(payload, got) {
 		t.Fatalf("echoed payload mismatch")
+	}
+}
+
+func TestPackageDial(t *testing.T) {
+	pki := newTestPKI(t, "dial.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	conn, err := Dial("tcp", addr, &Config{
+		ServerName: "dial.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if got := conn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
+		t.Fatalf("expected ALPN http/1.1, got %q", got)
 	}
 }
 
@@ -222,11 +240,7 @@ func captureClientHello(t *testing.T, cfg *Config) *parsedClientHello {
 		helloCh <- body
 	}()
 
-	dialer, err := NewDialer(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dialer.Close()
+	dialer := Dialer{Config: cfg}
 
 	// Dial will fail when the capture listener closes after reading ClientHello.
 	_, _ = dialer.Dial("tcp", ln.Addr().String())
@@ -413,14 +427,12 @@ func TestCertificateVerification(t *testing.T) {
 	defer cleanup()
 
 	// 1. Untrusted root CA must fail with UnknownAuthorityError.
-	dUntrusted, err := NewDialer(&Config{
-		ServerName: "secure.example",
-		RootCAs:    x509.NewCertPool(), // empty pool
-	})
-	if err != nil {
-		t.Fatal(err)
+	dUntrusted := Dialer{
+		Config: &Config{
+			ServerName: "secure.example",
+			RootCAs:    x509.NewCertPool(), // empty pool
+		},
 	}
-	defer dUntrusted.Close()
 	if c, err := dUntrusted.Dial("tcp", addr); err == nil {
 		c.Close()
 		t.Fatal("expected unknown authority error, got nil")
@@ -432,14 +444,12 @@ func TestCertificateVerification(t *testing.T) {
 	}
 
 	// 2. Hostname mismatch must fail with HostnameError.
-	dWrongHost, err := NewDialer(&Config{
-		ServerName: "wrong.example",
-		RootCAs:    pki.caPool,
-	})
-	if err != nil {
-		t.Fatal(err)
+	dWrongHost := Dialer{
+		Config: &Config{
+			ServerName: "wrong.example",
+			RootCAs:    pki.caPool,
+		},
 	}
-	defer dWrongHost.Close()
 	if c, err := dWrongHost.Dial("tcp", addr); err == nil {
 		c.Close()
 		t.Fatal("expected hostname mismatch error, got nil")
@@ -452,20 +462,18 @@ func TestCertificateVerification(t *testing.T) {
 
 	// 3. Custom VerifyPeerCertificate callback can reject even with valid CA.
 	customErr := errors.New("custom pin mismatch")
-	dCustom, err := NewDialer(&Config{
-		ServerName: "secure.example",
-		RootCAs:    pki.caPool,
-		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 || len(verifiedChains) == 0 {
-				t.Errorf("expected certs and verifiedChains in callback")
-			}
-			return customErr
+	dCustom := Dialer{
+		Config: &Config{
+			ServerName: "secure.example",
+			RootCAs:    pki.caPool,
+			VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 || len(verifiedChains) == 0 {
+					t.Errorf("expected certs and verifiedChains in callback")
+				}
+				return customErr
+			},
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer dCustom.Close()
 	if c, err := dCustom.Dial("tcp", addr); !errors.Is(err, customErr) {
 		if c != nil {
 			c.Close()
@@ -480,16 +488,14 @@ func TestSessionResumption(t *testing.T) {
 	defer cleanup()
 
 	cache := NewLRUClientSessionCache(16)
-	dialer, err := NewDialer(&Config{
-		ServerName:         "resume.example",
-		RootCAs:            pki.caPool,
-		NextProtos:         []string{"http/1.1"},
-		ClientSessionCache: cache,
-	})
-	if err != nil {
-		t.Fatal(err)
+	dialer := Dialer{
+		Config: &Config{
+			ServerName:         "resume.example",
+			RootCAs:            pki.caPool,
+			NextProtos:         []string{"http/1.1"},
+			ClientSessionCache: cache,
+		},
 	}
-	defer dialer.Close()
 
 	// First connection: full handshake + receive TLS 1.3 NewSessionTicket during Read.
 	c1, err := dialer.Dial("tcp", addr)
@@ -524,14 +530,12 @@ func TestReadDeadlineAndContextCancel(t *testing.T) {
 	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
 	defer cleanup()
 
-	dialer, err := NewDialer(&Config{
-		ServerName: "deadline.example",
-		RootCAs:    pki.caPool,
-	})
-	if err != nil {
-		t.Fatal(err)
+	dialer := Dialer{
+		Config: &Config{
+			ServerName: "deadline.example",
+			RootCAs:    pki.caPool,
+		},
 	}
-	defer dialer.Close()
 
 	c, err := dialer.Dial("tcp", addr)
 	if err != nil {
@@ -579,14 +583,12 @@ func TestStdlibHTTPTransportIntegration(t *testing.T) {
 	certPool := x509.NewCertPool()
 	certPool.AddCert(ts.Certificate())
 
-	dialer, err := NewDialer(&Config{
-		RootCAs:    certPool,
-		NextProtos: []string{"http/1.1"},
-	})
-	if err != nil {
-		t.Fatal(err)
+	dialer := Dialer{
+		Config: &Config{
+			RootCAs:    certPool,
+			NextProtos: []string{"http/1.1"},
+		},
 	}
-	defer dialer.Close()
 
 	client := &http.Client{
 		Transport: &http.Transport{

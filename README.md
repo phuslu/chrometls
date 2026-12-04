@@ -95,15 +95,13 @@ import (
 )
 
 func main() {
-	dialer, err := chrometls.NewDialer(&chrometls.Config{
-		// Defaults to []string{"h2", "http/1.1"} with Chrome 154 TLS fingerprint.
-		NextProtos:         []string{"http/1.1"},
-		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
-	})
-	if err != nil {
-		log.Fatal(err)
+	dialer := chrometls.Dialer{
+		Config: &chrometls.Config{
+			// Defaults to []string{"h2", "http/1.1"} with Chrome 154 TLS fingerprint.
+			NextProtos:         []string{"http/1.1"},
+			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
+		},
 	}
-	defer dialer.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -125,6 +123,14 @@ func main() {
 }
 ```
 
+For one-off connections, the package-level API follows `crypto/tls`:
+
+```go
+conn, err := chrometls.Dial("tcp", "example.com:443", &chrometls.Config{
+	NextProtos: []string{"http/1.1"},
+})
+```
+
 You can also wrap any existing `net.Conn` (e.g., over a SOCKS5/HTTP proxy or custom transport) via `dialer.Client`:
 
 ```go
@@ -144,14 +150,12 @@ if err := tlsConn.HandshakeContext(ctx); err != nil {
 > **Note:** Go's standard `net/http.Transport` only auto-upgrades to HTTP/2 when `DialTLSContext` returns `*crypto/tls.Conn`. For a custom `net.Conn` such as `*chrometls.Conn`, `http.Transport` speaks **HTTP/1.1**, so set `NextProtos: []string{"http/1.1"}` to avoid an ALPN mismatch.
 
 ```go
-dialer, err := chrometls.NewDialer(&chrometls.Config{
-	NextProtos:         []string{"http/1.1"},
-	ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
-})
-if err != nil {
-	log.Fatal(err)
+dialer := chrometls.Dialer{
+	Config: &chrometls.Config{
+		NextProtos:         []string{"http/1.1"},
+		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
+	},
 }
-defer dialer.Close()
 
 client := &http.Client{
 	Transport: &http.Transport{
@@ -183,15 +187,13 @@ import (
 )
 
 func main() {
-	dialer, err := chrometls.NewDialer(&chrometls.Config{
-		// Keep default Chrome ALPN ("h2", "http/1.1") + ALPS for "h2".
-		NextProtos:         []string{"h2"},
-		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
-	})
-	if err != nil {
-		log.Fatal(err)
+	dialer := chrometls.Dialer{
+		Config: &chrometls.Config{
+			// Keep default Chrome ALPN ("h2", "http/1.1") + ALPS for "h2".
+			NextProtos:         []string{"h2"},
+			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
+		},
 	}
-	defer dialer.Close()
 
 	client := &http.Client{
 		Transport: &http2.Transport{

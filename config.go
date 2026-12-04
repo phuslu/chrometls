@@ -65,8 +65,8 @@ type Config struct {
 	ClientSessionCache SessionCache
 
 	// LibraryPath explicitly specifies the path to libchrometls.so/.dylib/.dll.
-	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir, ./build,
-	// the platform-specific embedded library, and OS paths.
+	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir,
+	// ./internal/bssl/lib, the platform-specific embedded library, and OS paths.
 	LibraryPath string
 }
 
