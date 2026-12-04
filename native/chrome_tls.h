@@ -1,5 +1,5 @@
-#ifndef NAIVECONN_CHROME_TLS_H_
-#define NAIVECONN_CHROME_TLS_H_
+#ifndef CHROMETLS_CHROME_TLS_H_
+#define CHROMETLS_CHROME_TLS_H_
 
 #include <stdint.h>
 
@@ -110,4 +110,4 @@ CHROME_TLS_EXPORT int32_t chrome_tls_conn_last_error(uintptr_t conn_handle,
 }  // extern "C"
 #endif
 
-#endif  // NAIVECONN_CHROME_TLS_H_
+#endif  // CHROMETLS_CHROME_TLS_H_

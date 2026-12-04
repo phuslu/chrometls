@@ -1,4 +1,4 @@
-package naiveconn
+package chrometls
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/phuslu/naiveconn/internal/bssl"
+	"github.com/phuslu/chrometls/internal/bssl"
 )
 
 const (
@@ -22,7 +22,7 @@ const (
 )
 
 var (
-	errConnClosed = errors.New("naiveconn: connection closed")
+	errConnClosed = errors.New("chrometls: connection closed")
 )
 
 // Conn represents a TLS connection whose handshake and record crypto are backed
@@ -62,7 +62,7 @@ var _ net.Conn = (*Conn)(nil)
 
 func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, sessionKey string) (*Conn, error) {
 	if rawConn == nil {
-		return nil, errors.New("naiveconn: nil underlying net.Conn")
+		return nil, errors.New("chrometls: nil underlying net.Conn")
 	}
 	cfgCopy := cfg.Clone()
 
@@ -110,21 +110,21 @@ func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, se
 
 	handle := lib.ConnNew(ctxHandle, sni, alpnWire, flags)
 	if handle == 0 {
-		return nil, errors.New("naiveconn: chrome_tls_conn_new failed")
+		return nil, errors.New("chrometls: chrome_tls_conn_new failed")
 	}
 
 	if len(cfgCopy.ECHConfigList) > 0 {
 		if lib.ConnSetECHConfig(handle, cfgCopy.ECHConfigList) != bssl.OK {
 			errMsg := lib.ConnLastError(handle)
 			lib.ConnFree(handle)
-			return nil, fmt.Errorf("naiveconn: set ECH config: %s", errMsg)
+			return nil, fmt.Errorf("chrometls: set ECH config: %s", errMsg)
 		}
 	}
 	if len(cfgCopy.TrustAnchorIDs) > 0 {
 		if lib.ConnSetTrustAnchors(handle, cfgCopy.TrustAnchorIDs) != bssl.OK {
 			errMsg := lib.ConnLastError(handle)
 			lib.ConnFree(handle)
-			return nil, fmt.Errorf("naiveconn: set trust anchors: %s", errMsg)
+			return nil, fmt.Errorf("chrometls: set trust anchors: %s", errMsg)
 		}
 	}
 	if cfgCopy.ClientSessionCache != nil && sessionKey != "" {
@@ -153,7 +153,7 @@ func encodeALPN(protos []string) ([]byte, error) {
 	var total int
 	for _, p := range protos {
 		if len(p) == 0 || len(p) > 255 {
-			return nil, fmt.Errorf("naiveconn: invalid ALPN protocol %q", p)
+			return nil, fmt.Errorf("chrometls: invalid ALPN protocol %q", p)
 		}
 		total += 1 + len(p)
 	}
@@ -307,7 +307,7 @@ func (c *Conn) doHandshakeLocked() error {
 			if verifyErr != nil {
 				return verifyErr
 			}
-			return fmt.Errorf("naiveconn: tls handshake failed: %s", lastErr)
+			return fmt.Errorf("chrometls: tls handshake failed: %s", lastErr)
 		}
 	}
 }
@@ -324,14 +324,14 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 		return nil, nil, alertBadCertificate, err
 	}
 	if len(rawCerts) == 0 {
-		return nil, nil, alertBadCertificate, errors.New("naiveconn: server sent no certificates")
+		return nil, nil, alertBadCertificate, errors.New("chrometls: server sent no certificates")
 	}
 
 	certs := make([]*x509.Certificate, len(rawCerts))
 	for i, der := range rawCerts {
 		cert, parseErr := x509.ParseCertificate(der)
 		if parseErr != nil {
-			return nil, nil, alertBadCertificate, fmt.Errorf("naiveconn: parse peer certificate %d: %w", i, parseErr)
+			return nil, nil, alertBadCertificate, fmt.Errorf("chrometls: parse peer certificate %d: %w", i, parseErr)
 		}
 		certs[i] = cert
 	}
@@ -498,7 +498,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			// Already drained and flushed above; continue loop.
 
 		default:
-			return 0, fmt.Errorf("naiveconn: tls read failed: %s", lastErr)
+			return 0, fmt.Errorf("chrometls: tls read failed: %s", lastErr)
 		}
 	}
 }
@@ -551,9 +551,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 		}
 		if n == bssl.WantRead {
 			// Rare during write unless renegotiation occurs; yield error rather than deadlock.
-			return totalWritten, errors.New("naiveconn: unexpected WANT_READ during write")
+			return totalWritten, errors.New("chrometls: unexpected WANT_READ during write")
 		}
-		return totalWritten, fmt.Errorf("naiveconn: tls write failed: %s", lastErr)
+		return totalWritten, fmt.Errorf("chrometls: tls write failed: %s", lastErr)
 	}
 	return totalWritten, nil
 }

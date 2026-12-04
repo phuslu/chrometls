@@ -80,14 +80,14 @@ func embeddedLibraryPath() (string, error) {
 }
 
 func embeddedCacheDir() (string, error) {
-	if dir := os.Getenv("NAIVECONN_CACHE_DIR"); dir != "" {
+	if dir := os.Getenv("CHROMETLS_CACHE_DIR"); dir != "" {
 		return dir, nil
 	}
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return "", fmt.Errorf("find user cache directory: %w", err)
 	}
-	return filepath.Join(dir, "naiveconn", "chrometls"), nil
+	return filepath.Join(dir, "chrometls"), nil
 }
 
 func fileHasDigest(path string, want [sha256.Size]byte) bool {

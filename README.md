@@ -1,4 +1,4 @@
-# naiveconn
+# chrometls
 
 Go `net.Dialer` / `net.Conn` wrapper that borrows **Chrome / NaiveProxy's authentic BoringSSL TLS 1.3 handshake fingerprint** (X25519MLKEM768 PQ, GREASE, extension permutation, ALPS, ECH GREASE, Brotli cert compression, ML-DSA sigalgs) via **`purego` (`CGO_ENABLED=0`)**, while keeping **100% of network I/O and application data-plane control in Go**.
 
@@ -15,10 +15,10 @@ Go `net.Dialer` / `net.Conn` wrapper that borrows **Chrome / NaiveProxy's authen
 Import the package normally; no separate native library download or build step is required:
 
 ```go
-import "github.com/phuslu/naiveconn"
+import "github.com/phuslu/chrometls"
 ```
 
-The embedded library is selected by `GOOS`/`GOARCH`, so a Go binary only contains its own platform's native library. The extracted file is cached at `os.UserCacheDir()/naiveconn/chrometls/` (or `NAIVECONN_CACHE_DIR` when set). Explicit `Config.LibraryPath` and `NAIVECONN_LIB_PATH` still take precedence for development and custom deployments.
+The embedded library is selected by `GOOS`/`GOARCH`, so a Go binary only contains its own platform's native library. The extracted file is cached at `os.UserCacheDir()/chrometls/` (or `CHROMETLS_CACHE_DIR` when set). Explicit `Config.LibraryPath` and `CHROMETLS_LIB_PATH` still take precedence for development and custom deployments.
 
 ## Build
 
@@ -67,9 +67,9 @@ make embed
 
 ### Library Discovery
 
-By default `naiveconn` looks for `libchrometls.so` / `libchrometls.dylib` / `chrometls.dll` in order:
+By default `chrometls` looks for `libchrometls.so` / `libchrometls.dylib` / `chrometls.dll` in order:
 1. `Config.LibraryPath` (if set)
-2. `NAIVECONN_LIB_PATH` environment variable
+2. `CHROMETLS_LIB_PATH` environment variable
 3. Executable directory, `./build/<os>_<arch>/`, `./build/`, `./zig-out/lib/<os>_<arch>/`, `./zig-out/lib/`, current working directory
 4. Platform-specific embedded library extracted into the cache directory
 5. System dynamic library search path
@@ -88,14 +88,14 @@ import (
 	"log"
 	"time"
 
-	"github.com/phuslu/naiveconn"
+	"github.com/phuslu/chrometls"
 )
 
 func main() {
-	dialer, err := naiveconn.NewDialer(&naiveconn.Config{
+	dialer, err := chrometls.NewDialer(&chrometls.Config{
 		// Defaults to []string{"h2", "http/1.1"} with Chrome 154 TLS fingerprint.
 		NextProtos:         []string{"http/1.1"},
-		ClientSessionCache: naiveconn.NewLRUClientSessionCache(64),
+		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -112,7 +112,7 @@ func main() {
 	}
 	defer conn.Close()
 
-	st := conn.(*naiveconn.Conn).ConnectionState()
+	st := conn.(*chrometls.Conn).ConnectionState()
 	fmt.Printf("TLS=0x%04x Cipher=0x%04x ALPN=%s Resumed=%v\n",
 		st.Version, st.CipherSuite, st.NegotiatedProtocol, st.DidResume)
 
@@ -125,7 +125,7 @@ func main() {
 You can also wrap any existing `net.Conn` (e.g., over a SOCKS5/HTTP proxy or custom transport) via `dialer.Client`:
 
 ```go
-tlsConn, err := dialer.Client(rawConn, &naiveconn.Config{
+tlsConn, err := dialer.Client(rawConn, &chrometls.Config{
 	ServerName: "example.com",
 })
 if err != nil {
@@ -138,12 +138,12 @@ if err := tlsConn.HandshakeContext(ctx); err != nil {
 
 ### 2. Standard `net/http` (HTTP/1.1)
 
-> **Note:** Go's standard `net/http.Transport` only auto-upgrades to HTTP/2 when `DialTLSContext` returns `*crypto/tls.Conn`. For a custom `net.Conn` such as `*naiveconn.Conn`, `http.Transport` speaks **HTTP/1.1**, so set `NextProtos: []string{"http/1.1"}` to avoid an ALPN mismatch.
+> **Note:** Go's standard `net/http.Transport` only auto-upgrades to HTTP/2 when `DialTLSContext` returns `*crypto/tls.Conn`. For a custom `net.Conn` such as `*chrometls.Conn`, `http.Transport` speaks **HTTP/1.1**, so set `NextProtos: []string{"http/1.1"}` to avoid an ALPN mismatch.
 
 ```go
-dialer, err := naiveconn.NewDialer(&naiveconn.Config{
+dialer, err := chrometls.NewDialer(&chrometls.Config{
 	NextProtos:         []string{"http/1.1"},
-	ClientSessionCache: naiveconn.NewLRUClientSessionCache(64),
+	ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 })
 if err != nil {
 	log.Fatal(err)
@@ -175,15 +175,15 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/phuslu/naiveconn"
+	"github.com/phuslu/chrometls"
 	"golang.org/x/net/http2"
 )
 
 func main() {
-	dialer, err := naiveconn.NewDialer(&naiveconn.Config{
+	dialer, err := chrometls.NewDialer(&chrometls.Config{
 		// Keep default Chrome ALPN ("h2", "http/1.1") + ALPS for "h2".
 		NextProtos:         []string{"h2"},
-		ClientSessionCache: naiveconn.NewLRUClientSessionCache(64),
+		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -220,7 +220,7 @@ if err != nil {
 	return nil, err
 }
 
-nc := conn.(*naiveconn.Conn)
+nc := conn.(*chrometls.Conn)
 if nc.ConnectionState().NegotiatedProtocol == "h2" {
 	// Hand nc to an http2.Transport (e.g. via NewClientConn).
 	cc, err := h2Transport.NewClientConn(nc)
@@ -234,4 +234,4 @@ if nc.ConnectionState().NegotiatedProtocol == "h2" {
 // Otherwise fall back to HTTP/1.1 on nc (e.g. via http.Transport with a single-use dialer).
 ```
 
-> **HTTP/2 Fingerprint Note:** `golang.org/x/net/http2` sends Go's default HTTP/2 `SETTINGS` and `WINDOW_UPDATE` frames. If you also need Chrome-like L7 HTTP/2 framing, pair `naiveconn`'s `DialContext` with a customizable Go HTTP/2 client library.
+> **HTTP/2 Fingerprint Note:** `golang.org/x/net/http2` sends Go's default HTTP/2 `SETTINGS` and `WINDOW_UPDATE` frames. If you also need Chrome-like L7 HTTP/2 framing, pair `chrometls`'s `DialContext` with a customizable Go HTTP/2 client library.

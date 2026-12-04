@@ -1,4 +1,4 @@
-package naiveconn
+package chrometls
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/phuslu/naiveconn/internal/bssl"
+	"github.com/phuslu/chrometls/internal/bssl"
 )
 
 // Dialer dials network connections and establishes a Chrome-fingerprinted TLS
@@ -41,7 +41,7 @@ func (d *Dialer) ensureInit() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return errors.New("naiveconn: dialer closed")
+		return errors.New("chrometls: dialer closed")
 	}
 	if d.ctxHandle != 0 {
 		return nil
@@ -56,7 +56,7 @@ func (d *Dialer) ensureInit() error {
 	}
 	ctx := lib.CtxNew()
 	if ctx == 0 {
-		return errors.New("naiveconn: chrome_tls_ctx_new failed")
+		return errors.New("chrometls: chrome_tls_ctx_new failed")
 	}
 	d.lib = lib
 	d.ctxHandle = ctx
@@ -147,7 +147,7 @@ func (d *Dialer) wrap(rawConn net.Conn, cfg *Config, sessionKey string) (*Conn, 
 	closed := d.closed
 	d.mu.Unlock()
 	if closed || ctxHandle == 0 {
-		return nil, errors.New("naiveconn: dialer closed")
+		return nil, errors.New("chrometls: dialer closed")
 	}
 	return newConn(rawConn, lib, ctxHandle, cfg, sessionKey)
 }

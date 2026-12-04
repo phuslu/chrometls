@@ -100,7 +100,7 @@ func Load(path string) (*Lib, error) {
 		}
 		return lib, nil
 	}
-	return nil, fmt.Errorf("naiveconn: failed to load chrometls library: %w", errors.Join(errs...))
+	return nil, fmt.Errorf("chrometls: failed to load chrometls library: %w", errors.Join(errs...))
 }
 
 func buildCandidates(explicit string) ([]string, error) {
@@ -108,7 +108,7 @@ func buildCandidates(explicit string) ([]string, error) {
 		return []string{explicit}, nil
 	}
 	var out []string
-	if env := os.Getenv("NAIVECONN_LIB_PATH"); env != "" {
+	if env := os.Getenv("CHROMETLS_LIB_PATH"); env != "" {
 		out = append(out, env)
 	}
 	names := defaultLibNames()

@@ -39,7 +39,7 @@ zig-darwin-arm64:
 	zig build darwin_arm64 -Doptimize=ReleaseFast $(ZIG_FLAGS)
 
 test: lib
-	CGO_ENABLED=0 NAIVECONN_LIB_PATH=$(CURDIR)/build/libchrometls.so go test -v -race=false ./...
+	CGO_ENABLED=0 CHROMETLS_LIB_PATH=$(CURDIR)/build/libchrometls.so go test -v -race=false ./...
 
 clean:
 	rm -rf build zig-out .zig-cache

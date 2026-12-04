@@ -1,4 +1,4 @@
-package naiveconn
+package chrometls
 
 import (
 	"bytes"
@@ -36,7 +36,7 @@ func newTestPKI(t *testing.T, dnsName string) *testPKI {
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "NaiveConn Test Root CA"},
+		Subject:               pkix.Name{CommonName: "ChromeTLS Test Root CA"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(24 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -596,7 +596,7 @@ func TestStdlibHTTPTransportIntegration(t *testing.T) {
 
 	resp, err := client.Get(ts.URL)
 	if err != nil {
-		t.Fatalf("http.Get over naiveconn failed: %v", err)
+		t.Fatalf("http.Get over chrometls failed: %v", err)
 	}
 	defer resp.Body.Close()
 

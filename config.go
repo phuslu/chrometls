@@ -1,4 +1,4 @@
-package naiveconn
+package chrometls
 
 import (
 	"container/list"
@@ -65,7 +65,7 @@ type Config struct {
 	ClientSessionCache SessionCache
 
 	// LibraryPath explicitly specifies the path to libchrometls.so/.dylib/.dll.
-	// If empty, auto-discovery checks NAIVECONN_LIB_PATH, executable dir, ./build,
+	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir, ./build,
 	// the platform-specific embedded library, and OS paths.
 	LibraryPath string
 }

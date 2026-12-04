@@ -1,4 +1,4 @@
-module github.com/phuslu/naiveconn
+module github.com/phuslu/chrometls
 
 go 1.25.0
 

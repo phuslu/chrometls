@@ -9,7 +9,7 @@ import (
 )
 
 func TestEmbeddedLibraryZeroConfig(t *testing.T) {
-	if os.Getenv("NAIVECONN_EMBEDDED_HELPER") == "1" {
+	if os.Getenv("CHROMETLS_EMBEDDED_HELPER") == "1" {
 		lib, err := Load("")
 		if err != nil {
 			t.Fatal(err)
@@ -28,8 +28,8 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	cmd.Dir = t.TempDir()
 	cmd.Env = cleanHelperEnv(os.Environ())
 	cmd.Env = append(cmd.Env,
-		"NAIVECONN_EMBEDDED_HELPER=1",
-		"NAIVECONN_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"),
+		"CHROMETLS_EMBEDDED_HELPER=1",
+		"CHROMETLS_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"),
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -41,9 +41,9 @@ func cleanHelperEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		switch {
-		case strings.HasPrefix(entry, "NAIVECONN_LIB_PATH="):
-		case strings.HasPrefix(entry, "NAIVECONN_CACHE_DIR="):
-		case strings.HasPrefix(entry, "NAIVECONN_EMBEDDED_HELPER="):
+		case strings.HasPrefix(entry, "CHROMETLS_LIB_PATH="):
+		case strings.HasPrefix(entry, "CHROMETLS_CACHE_DIR="):
+		case strings.HasPrefix(entry, "CHROMETLS_EMBEDDED_HELPER="):
 		default:
 			out = append(out, entry)
 		}
