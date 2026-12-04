@@ -3,7 +3,7 @@ NATIVE_DIR := $(CURDIR)
 BSSL_DIR := $(ROOT_DIR)/internal/bssl
 LIB_DIR := $(BSSL_DIR)/lib
 OBJ_DIR := $(NATIVE_DIR)/.build
-ASSETS_DIR := $(BSSL_DIR)/assets
+ASSETS_DIR := $(BSSL_DIR)
 PYTHON ?= python3
 
 .PHONY: all lib cross embed zig-lib zig-all zig-linux-amd64 zig-linux-arm64 zig-darwin-amd64 zig-darwin-arm64 test clean
