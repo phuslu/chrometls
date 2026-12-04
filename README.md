@@ -243,3 +243,7 @@ if nc.ConnectionState().NegotiatedProtocol == "h2" {
 ```
 
 > **HTTP/2 Fingerprint Note:** `golang.org/x/net/http2` sends Go's default HTTP/2 `SETTINGS` and `WINDOW_UPDATE` frames. If you also need Chrome-like L7 HTTP/2 framing, pair `chrometls`'s `DialContext` with a customizable Go HTTP/2 client library.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
