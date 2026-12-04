@@ -102,6 +102,7 @@ func main() {
 			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 		},
 	}
+	defer dialer.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -156,6 +157,7 @@ dialer := chrometls.Dialer{
 		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 	},
 }
+defer dialer.Close()
 
 client := &http.Client{
 	Transport: &http.Transport{
@@ -194,6 +196,7 @@ func main() {
 			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 		},
 	}
+	defer dialer.Close()
 
 	client := &http.Client{
 		Transport: &http2.Transport{

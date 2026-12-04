@@ -131,6 +131,7 @@ func TestDialTLS13FullDuplexIO(t *testing.T) {
 			NextProtos: []string{"h2", "http/1.1"},
 		},
 	}
+	defer dialer.Close()
 
 	raw, err := dialer.Dial("tcp", addr)
 	if err != nil {
@@ -192,6 +193,38 @@ func TestPackageDial(t *testing.T) {
 
 	if got := conn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
 		t.Fatalf("expected ALPN http/1.1, got %q", got)
+	}
+}
+
+func TestDialerClose(t *testing.T) {
+	pki := newTestPKI(t, "close.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	dialer := Dialer{
+		Config: &Config{
+			ServerName: "close.example",
+			RootCAs:    pki.caPool,
+			NextProtos: []string{"http/1.1"},
+		},
+	}
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if err := dialer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialer.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if _, err := dialer.Dial("tcp", addr); err == nil {
+		t.Fatal("expected Dial after Close to fail")
+	}
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("existing connection was invalidated by Close: %v", err)
 	}
 }
 

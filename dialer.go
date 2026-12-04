@@ -25,6 +25,7 @@ type Dialer struct {
 	mu        sync.Mutex
 	lib       *bssl.Lib
 	ctxHandle uintptr
+	closed    bool
 }
 
 // Dial connects to the given network address and performs a Chrome TLS handshake.
@@ -46,6 +47,9 @@ func DialWithDialer(dialer *net.Dialer, network, addr string, config *Config) (*
 func (d *Dialer) ensureInit() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("chrometls: dialer closed")
+	}
 	if d.ctxHandle != 0 {
 		return nil
 	}
@@ -67,11 +71,28 @@ func (d *Dialer) ensureInit() error {
 	return nil
 }
 
+// Close releases the shared native SSL_CTX and prevents further use of the Dialer.
+// Existing *Conn instances remain valid because BoringSSL reference-counts SSL_CTX.
+func (d *Dialer) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	d.closed = true
+	d.releaseLocked()
+	return nil
+}
+
 // release frees the shared native SSL_CTX held by the Dialer.
 // Existing *Conn instances remain valid because BoringSSL reference-counts SSL_CTX.
 func (d *Dialer) release() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.releaseLocked()
+}
+
+func (d *Dialer) releaseLocked() {
 	if d.ctxHandle != 0 && d.lib != nil {
 		d.lib.CtxFree(d.ctxHandle)
 		d.ctxHandle = 0
@@ -140,7 +161,11 @@ func (d *Dialer) wrap(rawConn net.Conn, cfg *Config, sessionKey string) (*Conn, 
 	d.mu.Lock()
 	lib := d.lib
 	ctxHandle := d.ctxHandle
+	closed := d.closed
 	d.mu.Unlock()
+	if closed {
+		return nil, errors.New("chrometls: dialer closed")
+	}
 	if ctxHandle == 0 {
 		return nil, errors.New("chrometls: dialer not initialized")
 	}
