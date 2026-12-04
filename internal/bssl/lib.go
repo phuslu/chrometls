@@ -116,7 +116,14 @@ func buildCandidates(explicit string) []string {
 		}
 	}
 	if wd, err := os.Getwd(); err == nil {
-		for _, sub := range []string{"build", filepath.Join("zig-out", "lib"), "."} {
+		plat := runtime.GOOS + "_" + runtime.GOARCH
+		for _, sub := range []string{
+			filepath.Join("build", plat),
+			"build",
+			filepath.Join("zig-out", "lib", plat),
+			filepath.Join("zig-out", "lib"),
+			".",
+		} {
 			for _, n := range names {
 				out = append(out, filepath.Join(wd, sub, n))
 			}

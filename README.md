@@ -11,17 +11,42 @@ Go `net.Dialer` / `net.Conn` wrapper that borrows **Chrome / NaiveProxy's authen
 
 ## Build
 
-With Zig (recommended for cross-compilation and glibc version pinning):
+Initialize the `naiveproxy` submodule first:
 
 ```sh
-zig build -Doptimize=ReleaseFast
-# Cross-compile example:
-zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.17
+git submodule update --init --depth=1
 ```
 
-Or via `Makefile` / `native/build.py` (automatically uses `zig cc`/`zig c++` if `zig` is on `PATH`, otherwise falls back to system `cc`/`c++`):
+### Cross-Compile All 4 Platforms with Zig
+
+Supported platforms:
+- `linux_amd64` (`x86_64-linux-gnu.2.17` -> `libchrometls.so`)
+- `linux_arm64` (`aarch64-linux-gnu.2.17` -> `libchrometls.so`)
+- `darwin_amd64` (`x86_64-macos.11` -> `libchrometls.dylib`)
+- `darwin_arm64` (`aarch64-macos.11`, `apple_m1` -> `libchrometls.dylib`)
+
+Using `build.zig` (outputs to `zig-out/lib/<os>_<arch>/`):
 
 ```sh
+# Build all 4 platforms at once
+zig build all -Doptimize=ReleaseFast
+
+# Or build a single platform
+zig build linux_amd64  -Doptimize=ReleaseFast
+zig build linux_arm64  -Doptimize=ReleaseFast
+zig build darwin_amd64 -Doptimize=ReleaseFast
+zig build darwin_arm64 -Doptimize=ReleaseFast
+```
+
+Or via `Makefile` / `native/build.py` (uses `zig cc` / `zig c++`, works across Zig 0.11+ versions; outputs to `build/<os>_<arch>/`):
+
+```sh
+# Cross-compile all 4 platforms via zig cc/c++
+make cross
+# Or selected platforms:
+python3 native/build.py --platform linux_amd64,darwin_arm64
+
+# Host build (auto-uses zig if on PATH, otherwise system cc/c++) & test
 make lib
 make test
 ```
@@ -31,7 +56,7 @@ make test
 By default `naiveconn` looks for `libchrometls.so` / `libchrometls.dylib` / `chrometls.dll` in order:
 1. `Config.LibraryPath` (if set)
 2. `NAIVECONN_LIB_PATH` environment variable
-3. Executable directory, `./build/`, `./zig-out/lib/`, current working directory
+3. Executable directory, `./build/<os>_<arch>/`, `./build/`, `./zig-out/lib/<os>_<arch>/`, `./zig-out/lib/`, current working directory
 4. System dynamic library search path
 
 ## Usage

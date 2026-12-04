@@ -11,6 +11,51 @@ const TargetSources = struct {
     @"asm": []const []const u8 = &.{},
 };
 
+const CrossTarget = struct {
+    name: []const u8,
+    query: std.Target.Query,
+};
+
+const cross_targets = [_]CrossTarget{
+    .{
+        .name = "linux_amd64",
+        .query = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .gnu,
+            .glibc_version = .{ .major = 2, .minor = 17, .patch = 0 },
+        },
+    },
+    .{
+        .name = "linux_arm64",
+        .query = .{
+            .cpu_arch = .aarch64,
+            .os_tag = .linux,
+            .abi = .gnu,
+            .glibc_version = .{ .major = 2, .minor = 17, .patch = 0 },
+        },
+    },
+    .{
+        .name = "darwin_amd64",
+        .query = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .macos,
+            .os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } },
+        },
+    },
+    .{
+        .name = "darwin_arm64",
+        .query = .{
+            .cpu_arch = .aarch64,
+            .os_tag = .macos,
+            // Apple Silicon guarantees NEON + AES + SHA2, which BoringSSL's
+            // crypto/cpu_aarch64_apple.cc checks statically at compile time.
+            .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_m1 },
+            .os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } },
+        },
+    },
+};
+
 const brotli_srcs = [_][]const u8{
     "common/constants.c",
     "common/context.c",
@@ -26,45 +71,51 @@ const brotli_srcs = [_][]const u8{
     "dec/static_init.c",
 };
 
-pub fn build(b: *std.Build) !void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
-    const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
+const bssl_root = "naiveproxy/src/third_party/boringssl/src";
+const brotli_root = "naiveproxy/src/third_party/brotli";
 
-    const bssl_root = "naiveproxy/src/third_party/boringssl/src";
-    const brotli_root = "naiveproxy/src/third_party/brotli";
-
-    // Parse BoringSSL's official gen/sources.json directly from naiveproxy checkout.
-    const sources_bytes = try std.fs.cwd().readFileAlloc(
-        b.allocator,
-        bssl_root ++ "/gen/sources.json",
-        4 * 1024 * 1024,
-    );
-    const parsed = try std.json.parseFromSlice(SourcesJson, b.allocator, sources_bytes, .{
-        .ignore_unknown_fields = true,
-    });
-    const srcs = parsed.value;
-
-    const mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .link_libcpp = true,
-    });
-
-    const lib = b.addLibrary(.{
-        .name = "chrometls",
-        .linkage = .dynamic,
-        .root_module = mod,
-    });
-
-    mod.addIncludePath(b.path("native"));
-    mod.addIncludePath(b.path(bssl_root ++ "/include"));
-    mod.addIncludePath(b.path(bssl_root));
-    mod.addIncludePath(b.path(brotli_root ++ "/include"));
-
+fn buildChromeTLSLib(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    srcs: SourcesJson,
+    no_asm: bool,
+    strip: bool,
+) !*std.Build.Step.Compile {
     const is_windows = target.result.os.tag == .windows;
+    const is_macos = target.result.os.tag == .macos;
+    const is_linux = target.result.os.tag == .linux;
     const use_no_asm = no_asm or is_windows;
+
+    const lib = if (@hasDecl(std.Build, "addLibrary")) blk: {
+        const mod = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .strip = strip,
+        });
+        break :blk b.addLibrary(.{
+            .name = "chrometls",
+            .linkage = .dynamic,
+            .root_module = mod,
+        });
+    } else blk: {
+        const l = b.addSharedLibrary(.{
+            .name = "chrometls",
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        });
+        l.linkLibC();
+        l.linkLibCpp();
+        break :blk l;
+    };
+
+    lib.root_module.addIncludePath(b.path("native"));
+    lib.root_module.addIncludePath(b.path(bssl_root ++ "/include"));
+    lib.root_module.addIncludePath(b.path(bssl_root));
+    lib.root_module.addIncludePath(b.path(brotli_root ++ "/include"));
 
     var cxx_flags: std.ArrayListUnmanaged([]const u8) = .{};
     try cxx_flags.appendSlice(b.allocator, &.{
@@ -75,6 +126,12 @@ pub fn build(b: *std.Build) !void {
         "-fvisibility-inlines-hidden",
         "-DOPENSSL_SMALL",
     });
+    if (is_macos) {
+        try cxx_flags.appendSlice(b.allocator, &.{
+            "-DTARGET_OS_OSX=1",
+            "-DOPENSSL_MACOS",
+        });
+    }
     if (use_no_asm) {
         try cxx_flags.append(b.allocator, "-DOPENSSL_NO_ASM");
     }
@@ -89,9 +146,15 @@ pub fn build(b: *std.Build) !void {
     try asm_flags.appendSlice(b.allocator, &.{
         "-fvisibility=hidden",
     });
+    if (is_macos) {
+        try asm_flags.appendSlice(b.allocator, &.{
+            "-DTARGET_OS_OSX=1",
+            "-DOPENSSL_MACOS",
+        });
+    }
 
     // Wrapper
-    mod.addCSourceFile(.{
+    lib.root_module.addCSourceFile(.{
         .file = b.path("native/chrome_tls.cc"),
         .flags = cxx_flags.items,
     });
@@ -99,7 +162,7 @@ pub fn build(b: *std.Build) !void {
     // Brotli decoder
     for (brotli_srcs) |rel| {
         const full = b.fmt("{s}/{s}", .{ brotli_root, rel });
-        mod.addCSourceFile(.{
+        lib.root_module.addCSourceFile(.{
             .file = b.path(full),
             .flags = c_flags.items,
         });
@@ -110,7 +173,7 @@ pub fn build(b: *std.Build) !void {
     for (groups) |grp| {
         for (grp.srcs) |rel| {
             const full = b.fmt("{s}/{s}", .{ bssl_root, rel });
-            mod.addCSourceFile(.{
+            lib.root_module.addCSourceFile(.{
                 .file = b.path(full),
                 .flags = cxx_flags.items,
             });
@@ -118,7 +181,7 @@ pub fn build(b: *std.Build) !void {
         if (!use_no_asm) {
             for (grp.@"asm") |rel| {
                 const full = b.fmt("{s}/{s}", .{ bssl_root, rel });
-                mod.addCSourceFile(.{
+                lib.root_module.addCSourceFile(.{
                     .file = b.path(full),
                     .flags = asm_flags.items,
                 });
@@ -126,12 +189,60 @@ pub fn build(b: *std.Build) !void {
         }
     }
 
-    if (target.result.os.tag == .linux) {
-        mod.linkSystemLibrary("pthread", .{});
+    if (is_linux) {
+        lib.root_module.linkSystemLibrary("pthread", .{});
+        if (@hasField(std.Build.Step.Compile, "link_gc_sections")) {
+            lib.link_gc_sections = true;
+        }
+        if (@hasField(std.Build.Step.Compile, "version_script")) {
+            lib.version_script = b.path("native/chrome_tls.map");
+        } else if (@hasDecl(std.Build.Step.Compile, "setVersionScript")) {
+            lib.setVersionScript(b.path("native/chrome_tls.map"));
+        }
+    } else if (is_macos) {
+        lib.install_name = "@rpath/libchrometls.dylib";
     } else if (is_windows) {
-        mod.linkSystemLibrary("ws2_32", .{});
-        mod.linkSystemLibrary("advapi32", .{});
+        lib.root_module.linkSystemLibrary("ws2_32", .{});
+        lib.root_module.linkSystemLibrary("advapi32", .{});
     }
 
-    b.installArtifact(lib);
+    return lib;
+}
+
+pub fn build(b: *std.Build) !void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
+    const strip = b.option(bool, "strip", "Strip debug symbols from output library") orelse (optimize != .Debug);
+
+    // Parse BoringSSL's official gen/sources.json directly from naiveproxy submodule.
+    const sources_bytes = try std.fs.cwd().readFileAlloc(
+        b.allocator,
+        bssl_root ++ "/gen/sources.json",
+        4 * 1024 * 1024,
+    );
+    const parsed = try std.json.parseFromSlice(SourcesJson, b.allocator, sources_bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    const srcs = parsed.value;
+
+    // Default step: build for host or user-specified -Dtarget.
+    const default_lib = try buildChromeTLSLib(b, target, optimize, srcs, no_asm, strip);
+    b.installArtifact(default_lib);
+
+    // Cross-compilation steps for linux_amd64, linux_arm64, darwin_amd64, darwin_arm64.
+    const all_step = b.step("all", "Cross-compile libchrometls for linux_amd64, linux_arm64, darwin_amd64, darwin_arm64");
+
+    for (cross_targets) |ct| {
+        const resolved = b.resolveTargetQuery(ct.query);
+        const cross_lib = try buildChromeTLSLib(b, resolved, optimize, srcs, no_asm, strip);
+        const sub_dir = b.fmt("lib/{s}", .{ct.name});
+        const install = b.addInstallArtifact(cross_lib, .{
+            .dest_dir = .{ .override = .{ .custom = sub_dir } },
+        });
+
+        const plat_step = b.step(ct.name, b.fmt("Cross-compile libchrometls for {s}", .{ct.name}));
+        plat_step.dependOn(&install.step);
+        all_step.dependOn(&install.step);
+    }
 }
