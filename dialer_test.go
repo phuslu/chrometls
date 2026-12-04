@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -371,6 +372,48 @@ func TestDialerClose(t *testing.T) {
 	if _, err := conn.Write([]byte("ping")); err != nil {
 		t.Fatalf("existing connection was invalidated by Close: %v", err)
 	}
+}
+
+func TestDialerEmbeddedInStruct(t *testing.T) {
+	type embeddedDialer struct {
+		padding [16]byte
+		Dialer
+	}
+
+	d := &embeddedDialer{}
+	if err := d.Dialer.ensureInit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Dialer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDialerCleanupRuns(t *testing.T) {
+	state := newUnreferencedDialerState(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		runtime.GC()
+		state.mu.Lock()
+		closed := state.ctxHandle == 0
+		state.mu.Unlock()
+		if closed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("dialer cleanup did not release the native context")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func newUnreferencedDialerState(t *testing.T) *dialerState {
+	t.Helper()
+	d := &Dialer{}
+	if err := d.ensureInit(); err != nil {
+		t.Fatal(err)
+	}
+	return d.state
 }
 
 // parsedClientHello holds raw fields extracted directly from the TLS wire ClientHello.

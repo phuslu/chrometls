@@ -24,10 +24,25 @@ type Dialer struct {
 	// parameters are used.
 	Config *Config
 
+	mu      sync.Mutex
+	state   *dialerState
+	closed  bool
+	cleanup runtime.Cleanup
+}
+
+type dialerState struct {
 	mu        sync.Mutex
 	lib       *bssl.Lib
 	ctxHandle uintptr
-	closed    bool
+}
+
+func (s *dialerState) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctxHandle != 0 && s.lib != nil {
+		s.lib.CtxFree(s.ctxHandle)
+		s.ctxHandle = 0
+	}
 }
 
 // Dial connects to the given network address and performs a Chrome TLS handshake.
@@ -65,7 +80,7 @@ func (d *Dialer) ensureInit() error {
 	if d.closed {
 		return errors.New("chrometls: dialer closed")
 	}
-	if d.ctxHandle != 0 {
+	if d.state != nil {
 		return nil
 	}
 	var libPath string
@@ -80,9 +95,8 @@ func (d *Dialer) ensureInit() error {
 	if ctx == 0 {
 		return errors.New("chrometls: chrome_tls_ctx_new failed")
 	}
-	d.lib = lib
-	d.ctxHandle = ctx
-	runtime.SetFinalizer(d, (*Dialer).release)
+	d.state = &dialerState{lib: lib, ctxHandle: ctx}
+	d.cleanup = runtime.AddCleanup(d, (*dialerState).close, d.state)
 	return nil
 }
 
@@ -90,28 +104,20 @@ func (d *Dialer) ensureInit() error {
 // Existing *Conn instances remain valid because BoringSSL reference-counts SSL_CTX.
 func (d *Dialer) Close() error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closed {
+		d.mu.Unlock()
 		return nil
 	}
 	d.closed = true
-	d.releaseLocked()
-	return nil
-}
-
-// release frees the shared native SSL_CTX held by the Dialer.
-// Existing *Conn instances remain valid because BoringSSL reference-counts SSL_CTX.
-func (d *Dialer) release() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseLocked()
-}
-
-func (d *Dialer) releaseLocked() {
-	if d.ctxHandle != 0 && d.lib != nil {
-		d.lib.CtxFree(d.ctxHandle)
-		d.ctxHandle = 0
+	d.cleanup.Stop()
+	d.cleanup = runtime.Cleanup{}
+	state := d.state
+	d.state = nil
+	d.mu.Unlock()
+	if state != nil {
+		state.close()
 	}
+	return nil
 }
 
 // Dial connects to the given network address and performs a Chrome TLS handshake.
@@ -177,15 +183,22 @@ func (d *Dialer) Client(rawConn net.Conn, cfg *Config) (*Conn, error) {
 
 func (d *Dialer) wrap(rawConn net.Conn, cfg *Config, sessionKey string) (*Conn, error) {
 	d.mu.Lock()
-	lib := d.lib
-	ctxHandle := d.ctxHandle
+	state := d.state
 	closed := d.closed
 	d.mu.Unlock()
 	if closed {
 		return nil, errors.New("chrometls: dialer closed")
 	}
-	if ctxHandle == 0 {
+	if state == nil {
 		return nil, errors.New("chrometls: dialer not initialized")
 	}
-	return newConn(rawConn, lib, ctxHandle, cfg, sessionKey)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.ctxHandle == 0 {
+		return nil, errors.New("chrometls: dialer closed")
+	}
+	conn, err := newConn(rawConn, state.lib, state.ctxHandle, cfg, sessionKey)
+	runtime.KeepAlive(d)
+	return conn, err
 }
