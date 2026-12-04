@@ -8,7 +8,7 @@ Go `net.Dialer` / `net.Conn` wrapper that borrows **Chrome / NaiveProxy's authen
 - **In-memory BIO (`BIO_new_bio_pair`)**: C code never touches sockets, threads, or blocking syscalls. Go owns `net.Conn`, `netpoller`, `DialContext`, deadlines, and full-duplex I/O.
 - **Pre-Finished Go X.509 verification**: uses BoringSSL's `SSL_ERROR_WANT_CERTIFICATE_VERIFY` pause so Go verifies certificates via standard `crypto/x509` *before* `Client Finished` is sent (and lets BoringSSL emit the exact TLS alert on failure).
 - **TLS vs L7 scope**: BoringSSL provides authentic Chrome **TLS** handshake and record-layer behavior; application protocols above TLS (HTTP/1.1, HTTP/2, custom protocols) run in Go.
-- **Zero-config library loading**: compressed native libraries are embedded in the Go package with platform build tags. The first use extracts the matching library into the user's cache directory and verifies it by SHA-256.
+- **Zero-config library loading**: native libraries with their original `.so` / `.dylib` extensions are embedded in the Go package with platform build tags. The first use writes the matching library into the user's cache directory and verifies it by SHA-256.
 
 ## Zero-Config Usage
 
@@ -36,33 +36,36 @@ Supported platforms:
 - `darwin_amd64` (`x86_64-macos.11.0` -> `libchrometls.dylib`)
 - `darwin_arm64` (`aarch64-macos.11.0`, `apple_m1` -> `libchrometls.dylib`)
 
-Using `build.zig` (outputs to `zig-out/lib/<os>_<arch>/`):
+Using `build.zig` through `native/Makefile` (outputs to `internal/bssl/lib/<os>_<arch>/`):
 
 ```sh
 # Build all 4 platforms at once
-zig build all -Doptimize=ReleaseFast
+make -C native zig-all
 
 # Or build a single platform
-zig build linux_amd64  -Doptimize=ReleaseFast
-zig build linux_arm64  -Doptimize=ReleaseFast
-zig build darwin_amd64 -Doptimize=ReleaseFast
-zig build darwin_arm64 -Doptimize=ReleaseFast
+make -C native zig-linux-amd64
+make -C native zig-linux-arm64
+make -C native zig-darwin-amd64
+make -C native zig-darwin-arm64
+
+# Or invoke Zig directly with the same install prefix
+cd native && zig build all -Doptimize=ReleaseFast -p ../internal/bssl
 ```
 
-Or via `Makefile` / `native/build.py` (uses `zig cc` / `zig c++`, works across Zig 0.11+ versions; outputs to `build/<os>_<arch>/`):
+Or via `native/Makefile` / `native/build.py` (uses `zig cc` / `zig c++`, works across Zig 0.11+ versions; outputs to `internal/bssl/lib/<os>_<arch>/`):
 
 ```sh
 # Cross-compile all 4 platforms via zig cc/c++
-make cross
+make -C native cross
 # Or selected platforms:
 python3 native/build.py --platform linux_amd64,darwin_arm64
 
 # Host build (auto-uses zig if on PATH, otherwise system cc/c++) & test
-make lib
-make test
+make -C native lib
+make -C native test
 
 # Rebuild all four libraries and refresh the embedded assets
-make embed
+make -C native embed
 ```
 
 ### Library Discovery
@@ -70,8 +73,8 @@ make embed
 By default `chrometls` looks for `libchrometls.so` / `libchrometls.dylib` / `chrometls.dll` in order:
 1. `Config.LibraryPath` (if set)
 2. `CHROMETLS_LIB_PATH` environment variable
-3. Executable directory, `./build/<os>_<arch>/`, `./build/`, `./zig-out/lib/<os>_<arch>/`, `./zig-out/lib/`, current working directory
-4. Platform-specific embedded library extracted into the cache directory
+3. Executable directory, `./internal/bssl/lib/<os>_<arch>/`, `./internal/bssl/lib/`, legacy `./build/` and `./zig-out/lib/` locations, current working directory
+4. Platform-specific embedded library written into the cache directory
 5. System dynamic library search path
 
 ## Usage

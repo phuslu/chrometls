@@ -71,8 +71,25 @@ const brotli_srcs = [_][]const u8{
     "dec/static_init.c",
 };
 
-const bssl_root = "naiveproxy/src/third_party/boringssl/src";
-const brotli_root = "naiveproxy/src/third_party/brotli";
+const bssl_root = "../naiveproxy/src/third_party/boringssl/src";
+const brotli_root = "../naiveproxy/src/third_party/brotli";
+
+fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
+    const builtin = @import("builtin");
+    const has_new_io = comptime std.SemanticVersion.order(
+        builtin.zig_version,
+        .{ .major = 0, .minor = 17, .patch = 0 },
+    ) != .lt;
+    if (has_new_io) {
+        return std.Io.Dir.cwd().readFileAlloc(
+            b.graph.io,
+            path,
+            b.allocator,
+            .limited(4 * 1024 * 1024),
+        );
+    }
+    return std.fs.cwd().readFileAlloc(b.allocator, path, 4 * 1024 * 1024);
+}
 
 fn emptyStringList() std.ArrayListUnmanaged([]const u8) {
     const List = std.ArrayListUnmanaged([]const u8);
@@ -118,7 +135,6 @@ fn buildChromeTLSLib(
         break :blk l;
     };
 
-    lib.root_module.addIncludePath(b.path("native"));
     lib.root_module.addIncludePath(b.path(bssl_root ++ "/include"));
     lib.root_module.addIncludePath(b.path(bssl_root));
     lib.root_module.addIncludePath(b.path(brotli_root ++ "/include"));
@@ -161,7 +177,7 @@ fn buildChromeTLSLib(
 
     // Wrapper
     lib.root_module.addCSourceFile(.{
-        .file = b.path("native/chrome_tls.cc"),
+        .file = b.path("chrome_tls.cc"),
         .flags = cxx_flags.items,
     });
 
@@ -201,9 +217,9 @@ fn buildChromeTLSLib(
             lib.link_gc_sections = true;
         }
         if (@hasField(std.Build.Step.Compile, "version_script")) {
-            lib.version_script = b.path("native/chrome_tls.map");
+            lib.version_script = b.path("chrome_tls.map");
         } else if (@hasDecl(std.Build.Step.Compile, "setVersionScript")) {
-            lib.setVersionScript(b.path("native/chrome_tls.map"));
+            lib.setVersionScript(b.path("chrome_tls.map"));
         }
     } else if (is_macos) {
         lib.install_name = "@rpath/libchrometls.dylib";
@@ -226,7 +242,7 @@ pub fn build(b: *std.Build) !void {
     const strip = b.option(bool, "strip", "Strip debug symbols from output library") orelse !is_debug;
 
     // Parse BoringSSL's official gen/sources.json directly from naiveproxy submodule.
-    const sources_bytes = @embedFile(bssl_root ++ "/gen/sources.json");
+    const sources_bytes = try readSourcesJson(b, bssl_root ++ "/gen/sources.json");
     const parsed = try std.json.parseFromSlice(SourcesJson, b.allocator, sources_bytes, .{
         .ignore_unknown_fields = true,
     });

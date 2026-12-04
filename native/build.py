@@ -26,6 +26,9 @@ ROOT = Path(__file__).resolve().parent.parent
 BSSL_ROOT = ROOT / "naiveproxy" / "src" / "third_party" / "boringssl" / "src"
 BROTLI_ROOT = ROOT / "naiveproxy" / "src" / "third_party" / "brotli"
 NATIVE_DIR = ROOT / "native"
+BSSL_DIR = ROOT / "internal" / "bssl"
+LIB_DIR = BSSL_DIR / "lib"
+OBJ_DIR = NATIVE_DIR / ".build"
 
 PLATFORMS = {
     "linux_amd64": {
@@ -129,7 +132,7 @@ def build_target(
     zig_target: str | None,
     extra_flags: list[str],
     out_path: Path,
-    build_dir: Path,
+    obj_dir_root: Path,
     no_asm: bool,
     force_system: bool,
     jobs_count: int,
@@ -145,7 +148,7 @@ def build_target(
     tc_key = hashlib.sha256(
         json.dumps([cc, cxx, zig_target, extra_flags, use_no_asm]).encode()
     ).hexdigest()[:12]
-    obj_dir = build_dir / f"obj-{label}-{tc_key}"
+    obj_dir = obj_dir_root / f"obj-{label}-{tc_key}"
 
     includes = [
         f"-I{NATIVE_DIR}",
@@ -266,7 +269,8 @@ def main():
     parser.add_argument("--no-asm", action="store_true", help="Disable BoringSSL assembly")
     parser.add_argument("--system-cc", action="store_true", help="Use system CC/CXX instead of zig")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
-    parser.add_argument("--build-dir", default=str(ROOT / "build"))
+    parser.add_argument("--build-dir", default=str(LIB_DIR), help="Shared library output directory")
+    parser.add_argument("--obj-dir", default=str(OBJ_DIR), help="Object cache directory")
     args = parser.parse_args()
 
     sources_json = BSSL_ROOT / "gen" / "sources.json"
@@ -275,6 +279,7 @@ def main():
 
     sources_data = json.loads(sources_json.read_text())
     build_dir = Path(args.build_dir)
+    obj_dir = Path(args.obj_dir)
 
     if args.platform:
         if args.platform == "all":
@@ -301,7 +306,7 @@ def main():
                 zig_target=spec["zig_target"],
                 extra_flags=list(spec["extra_flags"]),
                 out_path=out_path,
-                build_dir=build_dir,
+                obj_dir_root=obj_dir,
                 no_asm=args.no_asm,
                 force_system=False,
                 jobs_count=args.jobs,
@@ -326,7 +331,7 @@ def main():
         zig_target=args.target,
         extra_flags=extra_flags,
         out_path=out_path,
-        build_dir=build_dir,
+        obj_dir_root=obj_dir,
         no_asm=args.no_asm,
         force_system=args.system_cc,
         jobs_count=args.jobs,

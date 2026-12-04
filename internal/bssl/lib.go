@@ -121,6 +121,8 @@ func buildCandidates(explicit string) ([]string, error) {
 	if wd, err := os.Getwd(); err == nil {
 		plat := runtime.GOOS + "_" + runtime.GOARCH
 		for _, sub := range []string{
+			filepath.Join("internal", "bssl", "lib", plat),
+			filepath.Join("internal", "bssl", "lib"),
 			filepath.Join("build", plat),
 			"build",
 			filepath.Join("zig-out", "lib", plat),

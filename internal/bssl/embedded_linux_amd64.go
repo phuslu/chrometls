@@ -4,9 +4,9 @@ package bssl
 
 import _ "embed"
 
-//go:embed assets/libchrometls_linux_amd64.gz
-var embeddedCompressedLibrary []byte
+//go:embed assets/libchrometls_linux_amd64.so
+var embeddedLibrary []byte
 
 func embeddedLibraryData() ([]byte, string, error) {
-	return embeddedCompressedLibrary, "libchrometls.so", nil
+	return embeddedLibrary, "libchrometls.so", nil
 }

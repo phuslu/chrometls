@@ -2,7 +2,6 @@ package bssl
 
 import (
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -13,22 +12,9 @@ import (
 )
 
 func embeddedLibraryPath() (string, error) {
-	compressed, filename, err := embeddedLibraryData()
+	library, filename, err := embeddedLibraryData()
 	if err != nil {
 		return "", err
-	}
-
-	zr, err := gzip.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return "", fmt.Errorf("open embedded gzip resource: %w", err)
-	}
-	library, err := io.ReadAll(zr)
-	closeErr := zr.Close()
-	if err != nil {
-		return "", fmt.Errorf("decompress embedded library: %w", err)
-	}
-	if closeErr != nil {
-		return "", fmt.Errorf("close embedded gzip resource: %w", closeErr)
 	}
 
 	digest := sha256.Sum256(library)
