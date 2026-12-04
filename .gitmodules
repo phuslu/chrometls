@@ -1,0 +1,3 @@
+[submodule "naiveproxy"]
+	path = naiveproxy
+	url = https://github.com/klzgrad/naiveproxy
