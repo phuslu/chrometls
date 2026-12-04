@@ -13,8 +13,11 @@ It exposes a `net.Dialer` / `crypto/tls` style API:
 The native TLS library is embedded in the Go module and loaded automatically.
 Supported platforms are:
 
-- Linux amd64 / arm64
+- Linux amd64 / arm64 / arm (GOARM=7)
 - macOS amd64 / arm64
+- Windows amd64 / arm64
+
+For Linux ARM builds, set `GOOS=linux GOARCH=arm GOARM=7`.
 
 ## Install
 

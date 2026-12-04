@@ -9,6 +9,10 @@ func openLibrary(path string) (uintptr, error) {
 	return uintptr(h), err
 }
 
+func loadSymbol(handle uintptr, name string) (uintptr, error) {
+	return syscall.GetProcAddress(syscall.Handle(handle), name)
+}
+
 func defaultLibNames() []string {
 	return []string{"chrometls.dll"}
 }

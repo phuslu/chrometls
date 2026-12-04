@@ -8,6 +8,10 @@ func openLibrary(path string) (uintptr, error) {
 	return purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 }
 
+func loadSymbol(handle uintptr, name string) (uintptr, error) {
+	return purego.Dlsym(handle, name)
+}
+
 func defaultLibNames() []string {
 	return []string{"libchrometls.so", "libchrometls.dylib"}
 }

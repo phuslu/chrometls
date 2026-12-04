@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestEmbeddedLibraryZeroConfig(t *testing.T) {
@@ -17,8 +18,9 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 		if lib.handle == 0 {
 			t.Fatal("embedded library was not loaded")
 		}
-		if !lib.SupportsConnReadIO() || !lib.SupportsConnWriteBio() {
-			t.Fatal("embedded library is missing combined I/O symbols")
+		if unsafe.Sizeof(uintptr(0)) == 8 &&
+			(!lib.SupportsConnReadIO() || !lib.SupportsConnWriteBio()) {
+			t.Fatal("64-bit embedded library is missing combined I/O symbols")
 		}
 		return
 	}

@@ -179,7 +179,7 @@ func buildCandidates(explicit string) ([]string, error) {
 
 func (l *Lib) registerSymbols() error {
 	register := func(fptr any, name string, addr *uintptr) error {
-		sym, err := purego.Dlsym(l.handle, name)
+		sym, err := loadSymbol(l.handle, name)
 		if err != nil {
 			return err
 		}
@@ -225,11 +225,17 @@ func (l *Lib) registerSymbols() error {
 			return err
 		}
 	}
-	if sym, err := purego.Dlsym(l.handle, "chrome_tls_conn_read_io"); err == nil {
-		l.connReadIOAddr = sym
-	}
-	if sym, err := purego.Dlsym(l.handle, "chrome_tls_conn_write_bio"); err == nil {
-		l.connWriteBioAddr = sym
+	// The combined I/O functions return uint64_t. On 32-bit platforms the
+	// result spans two registers, while the direct SyscallN call below only
+	// consumes the first, so leave these addresses unset and use the separate
+	// I/O calls there.
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if sym, err := loadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
+			l.connReadIOAddr = sym
+		}
+		if sym, err := loadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
+			l.connWriteBioAddr = sym
+		}
 	}
 	return nil
 }

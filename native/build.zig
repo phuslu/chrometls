@@ -36,6 +36,22 @@ const cross_targets = [_]CrossTarget{
         },
     },
     .{
+        .name = "linux_arm",
+        .query = .{
+            .cpu_arch = .arm,
+            .os_tag = .linux,
+            .abi = .gnueabihf,
+            .glibc_version = .{ .major = 2, .minor = 17, .patch = 0 },
+            // GOARM=7 requires ARMv7-A, but not NEON. Keep a conservative
+            // VFPv3-D16 baseline so the library also runs on non-NEON systems.
+            .cpu_features_add = std.Target.arm.featureSet(&.{
+                .aclass,
+                .has_v7,
+                .vfp3d16,
+            }),
+        },
+    },
+    .{
         .name = "darwin_amd64",
         .query = .{
             .cpu_arch = .x86_64,
@@ -52,6 +68,22 @@ const cross_targets = [_]CrossTarget{
             // crypto/cpu_aarch64_apple.cc checks statically at compile time.
             .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_m1 },
             .os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } },
+        },
+    },
+    .{
+        .name = "windows_amd64",
+        .query = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .windows,
+            .abi = .gnu,
+        },
+    },
+    .{
+        .name = "windows_arm64",
+        .query = .{
+            .cpu_arch = .aarch64,
+            .os_tag = .windows,
+            .abi = .gnu,
         },
     },
 };
@@ -154,6 +186,13 @@ fn buildChromeTLSLib(
             "-DOPENSSL_MACOS",
         });
     }
+    if (is_windows) {
+        try cxx_flags.appendSlice(b.allocator, &.{
+            "-DWIN32_LEAN_AND_MEAN",
+            "-DNOMINMAX",
+            "-D_CRT_SECURE_NO_WARNINGS",
+        });
+    }
     if (use_no_asm) {
         try cxx_flags.append(b.allocator, "-DOPENSSL_NO_ASM");
     }
@@ -163,6 +202,13 @@ fn buildChromeTLSLib(
         "-std=c11",
         "-fvisibility=hidden",
     });
+    if (is_windows) {
+        try c_flags.appendSlice(b.allocator, &.{
+            "-DWIN32_LEAN_AND_MEAN",
+            "-DNOMINMAX",
+            "-D_CRT_SECURE_NO_WARNINGS",
+        });
+    }
 
     var asm_flags = emptyStringList();
     try asm_flags.appendSlice(b.allocator, &.{
@@ -252,8 +298,8 @@ pub fn build(b: *std.Build) !void {
     const default_lib = try buildChromeTLSLib(b, target, optimize, srcs, no_asm, strip);
     b.installArtifact(default_lib);
 
-    // Cross-compilation steps for linux_amd64, linux_arm64, darwin_amd64, darwin_arm64.
-    const all_step = b.step("all", "Cross-compile libchrometls for linux_amd64, linux_arm64, darwin_amd64, darwin_arm64");
+    // Cross-compilation steps for all bundled native library targets.
+    const all_step = b.step("all", "Cross-compile libchrometls for all bundled platforms");
 
     for (cross_targets) |ct| {
         const resolved = b.resolveTargetQuery(ct.query);

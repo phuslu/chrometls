@@ -4,8 +4,11 @@
 Supports cross-compilation via `zig cc` / `zig c++` for:
   - linux_amd64  (x86_64-linux-gnu.2.17  -> libchrometls.so)
   - linux_arm64  (aarch64-linux-gnu.2.17 -> libchrometls.so)
+  - linux_arm    (arm-linux.2.17-gnueabihf, GOARM=7 -> libchrometls.so)
   - darwin_amd64 (x86_64-macos.11.0      -> libchrometls.dylib)
   - darwin_arm64 (aarch64-macos.11.0     -> libchrometls.dylib)
+  - windows_amd64 (x86_64-windows-gnu    -> chrometls.dll)
+  - windows_arm64 (aarch64-windows-gnu   -> chrometls.dll)
 
 Falls back to system `cc` / `c++` for native host builds when `zig` is absent.
 """
@@ -43,6 +46,12 @@ PLATFORMS = {
         "os": "linux",
         "filename": "libchrometls.so",
     },
+    "linux_arm": {
+        "zig_target": "arm-linux.2.17-gnueabihf",
+        "extra_flags": [],
+        "os": "linux",
+        "filename": "libchrometls.so",
+    },
     "darwin_amd64": {
         "zig_target": "x86_64-macos.11.0",
         "extra_flags": ["-DTARGET_OS_OSX=1", "-DOPENSSL_MACOS"],
@@ -54,6 +63,26 @@ PLATFORMS = {
         "extra_flags": ["-mcpu=apple_m1", "-DTARGET_OS_OSX=1", "-DOPENSSL_MACOS"],
         "os": "darwin",
         "filename": "libchrometls.dylib",
+    },
+    "windows_amd64": {
+        "zig_target": "x86_64-windows-gnu",
+        "extra_flags": [
+            "-DWIN32_LEAN_AND_MEAN",
+            "-DNOMINMAX",
+            "-D_CRT_SECURE_NO_WARNINGS",
+        ],
+        "os": "windows",
+        "filename": "chrometls.dll",
+    },
+    "windows_arm64": {
+        "zig_target": "aarch64-windows-gnu",
+        "extra_flags": [
+            "-DWIN32_LEAN_AND_MEAN",
+            "-DNOMINMAX",
+            "-D_CRT_SECURE_NO_WARNINGS",
+        ],
+        "os": "windows",
+        "filename": "chrometls.dll",
     },
 }
 
