@@ -50,6 +50,7 @@ type Conn struct {
 	// It is NEVER held while performing network I/O on rawConn.
 	sslMu      sync.Mutex
 	connHandle uintptr
+	cleanup    runtime.Cleanup
 	closed     bool
 
 	// readMu and writeMu serialize concurrent Read/Write operations on rawConn
@@ -155,9 +156,7 @@ func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, se
 			ServerName: cfgCopy.ServerName,
 		},
 	}
-	runtime.SetFinalizer(c, func(conn *Conn) {
-		conn.freeHandle()
-	})
+	c.cleanup = runtime.AddCleanup(c, lib.ConnFree, handle)
 	return c, nil
 }
 
@@ -593,8 +592,10 @@ func (c *Conn) Write(p []byte) (int, error) {
 				return totalWritten, err
 			}
 		}
-		if err := c.drainPendingWire(wireBufPtr[:]); err != nil {
-			return totalWritten, err
+		if len(outBytes) == len(wireBufPtr) {
+			if err := c.drainPendingWire(wireBufPtr[:]); err != nil {
+				return totalWritten, err
+			}
 		}
 
 		if n > 0 {
@@ -637,6 +638,8 @@ func (c *Conn) Close() error {
 				outBytes = c.drainBioLocked(wireBufPtr[:])
 				defer wireBufPool.Put(wireBufPtr)
 			}
+			c.cleanup.Stop()
+			c.cleanup = runtime.Cleanup{}
 			c.lib.ConnFree(c.connHandle)
 			c.connHandle = 0
 		}
@@ -684,16 +687,6 @@ func (c *Conn) drainPendingWire(wireBuf []byte) error {
 			return err
 		}
 	}
-}
-
-func (c *Conn) freeHandle() {
-	c.sslMu.Lock()
-	defer c.sslMu.Unlock()
-	if c.connHandle != 0 {
-		c.lib.ConnFree(c.connHandle)
-		c.connHandle = 0
-	}
-	c.closed = true
 }
 
 func (c *Conn) LocalAddr() net.Addr                { return c.rawConn.LocalAddr() }
