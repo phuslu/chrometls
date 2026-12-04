@@ -74,6 +74,12 @@ const brotli_srcs = [_][]const u8{
 const bssl_root = "naiveproxy/src/third_party/boringssl/src";
 const brotli_root = "naiveproxy/src/third_party/brotli";
 
+fn emptyStringList() std.ArrayListUnmanaged([]const u8) {
+    const List = std.ArrayListUnmanaged([]const u8);
+    // Zig 0.17 requires the explicit `.empty` initializer.
+    return if (@hasDecl(List, "empty")) List.empty else .{};
+}
+
 fn buildChromeTLSLib(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -117,7 +123,7 @@ fn buildChromeTLSLib(
     lib.root_module.addIncludePath(b.path(bssl_root));
     lib.root_module.addIncludePath(b.path(brotli_root ++ "/include"));
 
-    var cxx_flags: std.ArrayListUnmanaged([]const u8) = .{};
+    var cxx_flags = emptyStringList();
     try cxx_flags.appendSlice(b.allocator, &.{
         "-std=c++17",
         "-fno-exceptions",
@@ -136,13 +142,13 @@ fn buildChromeTLSLib(
         try cxx_flags.append(b.allocator, "-DOPENSSL_NO_ASM");
     }
 
-    var c_flags: std.ArrayListUnmanaged([]const u8) = .{};
+    var c_flags = emptyStringList();
     try c_flags.appendSlice(b.allocator, &.{
         "-std=c11",
         "-fvisibility=hidden",
     });
 
-    var asm_flags: std.ArrayListUnmanaged([]const u8) = .{};
+    var asm_flags = emptyStringList();
     try asm_flags.appendSlice(b.allocator, &.{
         "-fvisibility=hidden",
     });
@@ -211,16 +217,16 @@ fn buildChromeTLSLib(
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    const optimize = b.standardOptimizeOption(.{});
     const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
-    const strip = b.option(bool, "strip", "Strip debug symbols from output library") orelse (optimize != .Debug);
+    // Zig 0.17 renamed optimize enum tags to lowercase; compare by tag name so
+    // this file continues to work with both old and new std.Build APIs.
+    const optimize_tag = @tagName(optimize);
+    const is_debug = std.mem.eql(u8, optimize_tag, "Debug") or std.mem.eql(u8, optimize_tag, "debug");
+    const strip = b.option(bool, "strip", "Strip debug symbols from output library") orelse !is_debug;
 
     // Parse BoringSSL's official gen/sources.json directly from naiveproxy submodule.
-    const sources_bytes = try std.fs.cwd().readFileAlloc(
-        b.allocator,
-        bssl_root ++ "/gen/sources.json",
-        4 * 1024 * 1024,
-    );
+    const sources_bytes = @embedFile(bssl_root ++ "/gen/sources.json");
     const parsed = try std.json.parseFromSlice(SourcesJson, b.allocator, sources_bytes, .{
         .ignore_unknown_fields = true,
     });

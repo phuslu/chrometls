@@ -8,6 +8,17 @@ Go `net.Dialer` / `net.Conn` wrapper that borrows **Chrome / NaiveProxy's authen
 - **In-memory BIO (`BIO_new_bio_pair`)**: C code never touches sockets, threads, or blocking syscalls. Go owns `net.Conn`, `netpoller`, `DialContext`, deadlines, and full-duplex I/O.
 - **Pre-Finished Go X.509 verification**: uses BoringSSL's `SSL_ERROR_WANT_CERTIFICATE_VERIFY` pause so Go verifies certificates via standard `crypto/x509` *before* `Client Finished` is sent (and lets BoringSSL emit the exact TLS alert on failure).
 - **TLS vs L7 scope**: BoringSSL provides authentic Chrome **TLS** handshake and record-layer behavior; application protocols above TLS (HTTP/1.1, HTTP/2, custom protocols) run in Go.
+- **Zero-config library loading**: compressed native libraries are embedded in the Go package with platform build tags. The first use extracts the matching library into the user's cache directory and verifies it by SHA-256.
+
+## Zero-Config Usage
+
+Import the package normally; no separate native library download or build step is required:
+
+```go
+import "github.com/phuslu/naiveconn"
+```
+
+The embedded library is selected by `GOOS`/`GOARCH`, so a Go binary only contains its own platform's native library. The extracted file is cached at `os.UserCacheDir()/naiveconn/chrometls/` (or `NAIVECONN_CACHE_DIR` when set). Explicit `Config.LibraryPath` and `NAIVECONN_LIB_PATH` still take precedence for development and custom deployments.
 
 ## Build
 
@@ -22,8 +33,8 @@ git submodule update --init --depth=1
 Supported platforms:
 - `linux_amd64` (`x86_64-linux-gnu.2.17` -> `libchrometls.so`)
 - `linux_arm64` (`aarch64-linux-gnu.2.17` -> `libchrometls.so`)
-- `darwin_amd64` (`x86_64-macos.11` -> `libchrometls.dylib`)
-- `darwin_arm64` (`aarch64-macos.11`, `apple_m1` -> `libchrometls.dylib`)
+- `darwin_amd64` (`x86_64-macos.11.0` -> `libchrometls.dylib`)
+- `darwin_arm64` (`aarch64-macos.11.0`, `apple_m1` -> `libchrometls.dylib`)
 
 Using `build.zig` (outputs to `zig-out/lib/<os>_<arch>/`):
 
@@ -49,6 +60,9 @@ python3 native/build.py --platform linux_amd64,darwin_arm64
 # Host build (auto-uses zig if on PATH, otherwise system cc/c++) & test
 make lib
 make test
+
+# Rebuild all four libraries and refresh the embedded assets
+make embed
 ```
 
 ### Library Discovery
@@ -57,7 +71,8 @@ By default `naiveconn` looks for `libchrometls.so` / `libchrometls.dylib` / `chr
 1. `Config.LibraryPath` (if set)
 2. `NAIVECONN_LIB_PATH` environment variable
 3. Executable directory, `./build/<os>_<arch>/`, `./build/`, `./zig-out/lib/<os>_<arch>/`, `./zig-out/lib/`, current working directory
-4. System dynamic library search path
+4. Platform-specific embedded library extracted into the cache directory
+5. System dynamic library search path
 
 ## Usage
 

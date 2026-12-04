@@ -4,8 +4,8 @@
 Supports cross-compilation via `zig cc` / `zig c++` for:
   - linux_amd64  (x86_64-linux-gnu.2.17  -> libchrometls.so)
   - linux_arm64  (aarch64-linux-gnu.2.17 -> libchrometls.so)
-  - darwin_amd64 (x86_64-macos.11        -> libchrometls.dylib)
-  - darwin_arm64 (aarch64-macos.11       -> libchrometls.dylib)
+  - darwin_amd64 (x86_64-macos.11.0      -> libchrometls.dylib)
+  - darwin_arm64 (aarch64-macos.11.0     -> libchrometls.dylib)
 
 Falls back to system `cc` / `c++` for native host builds when `zig` is absent.
 """
@@ -41,13 +41,13 @@ PLATFORMS = {
         "filename": "libchrometls.so",
     },
     "darwin_amd64": {
-        "zig_target": "x86_64-macos.11",
+        "zig_target": "x86_64-macos.11.0",
         "extra_flags": ["-DTARGET_OS_OSX=1", "-DOPENSSL_MACOS"],
         "os": "darwin",
         "filename": "libchrometls.dylib",
     },
     "darwin_arm64": {
-        "zig_target": "aarch64-macos.11",
+        "zig_target": "aarch64-macos.11.0",
         "extra_flags": ["-mcpu=apple_m1", "-DTARGET_OS_OSX=1", "-DOPENSSL_MACOS"],
         "os": "darwin",
         "filename": "libchrometls.dylib",
@@ -231,13 +231,18 @@ def build_target(
         link_cmd += [
             "-lpthread",
             "-Wl,--gc-sections",
-            "-Wl,--exclude-libs,ALL",
             f"-Wl,--version-script={version_script}",
             "-Wl,-s",
         ]
         if not using_zig:
             # Prefer static libstdc++/libgcc so the .so has minimal runtime deps.
-            link_cmd += ["-static-libstdc++", "-static-libgcc"]
+            # Zig's linker rejects --exclude-libs; the version script already
+            # restricts the exported ABI to chrome_tls_*.
+            link_cmd += [
+                "-Wl,--exclude-libs,ALL",
+                "-static-libstdc++",
+                "-static-libgcc",
+            ]
 
     print(f"[{label}] Linking {out_path}...")
     res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

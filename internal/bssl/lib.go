@@ -39,26 +39,26 @@ type Lib struct {
 	ctxNew  func() uintptr
 	ctxFree func(ctx uintptr)
 
-	connNew              func(ctx uintptr, sni uintptr, alpn uintptr, alpnLen int32, flags uint32) uintptr
-	connFree             func(conn uintptr)
-	connSetECHConfig     func(conn uintptr, ech uintptr, echLen int32) int32
-	connSetSession       func(conn uintptr, data uintptr, length int32) int32
-	connSetTrustAnchors  func(conn uintptr, data uintptr, length int32) int32
-	connHandshake        func(conn uintptr) int32
-	connSetVerifyResult  func(conn uintptr, ok int32, alertCode uint32)
-	connGetPeerCerts     func(conn uintptr, outBuf uintptr, outCap int32) int32
-	connBioWrite         func(conn uintptr, wireIn uintptr, length int32) int32
-	connBioRead          func(conn uintptr, wireOut uintptr, cap int32) int32
-	connBioPending       func(conn uintptr) int32
-	connRead             func(conn uintptr, plainOut uintptr, cap int32) int32
-	connWrite            func(conn uintptr, plainIn uintptr, length int32) int32
-	connShutdown         func(conn uintptr) int32
-	connVersion          func(conn uintptr) uint32
-	connCipherID         func(conn uintptr) uint32
-	connGetALPN          func(conn uintptr, outBuf uintptr, cap int32) int32
-	connDidResume        func(conn uintptr) int32
-	connTakeSession      func(conn uintptr, outBuf uintptr, cap int32) int32
-	connLastError        func(conn uintptr, outBuf uintptr, cap int32) int32
+	connNew             func(ctx uintptr, sni uintptr, alpn uintptr, alpnLen int32, flags uint32) uintptr
+	connFree            func(conn uintptr)
+	connSetECHConfig    func(conn uintptr, ech uintptr, echLen int32) int32
+	connSetSession      func(conn uintptr, data uintptr, length int32) int32
+	connSetTrustAnchors func(conn uintptr, data uintptr, length int32) int32
+	connHandshake       func(conn uintptr) int32
+	connSetVerifyResult func(conn uintptr, ok int32, alertCode uint32)
+	connGetPeerCerts    func(conn uintptr, outBuf uintptr, outCap int32) int32
+	connBioWrite        func(conn uintptr, wireIn uintptr, length int32) int32
+	connBioRead         func(conn uintptr, wireOut uintptr, cap int32) int32
+	connBioPending      func(conn uintptr) int32
+	connRead            func(conn uintptr, plainOut uintptr, cap int32) int32
+	connWrite           func(conn uintptr, plainIn uintptr, length int32) int32
+	connShutdown        func(conn uintptr) int32
+	connVersion         func(conn uintptr) uint32
+	connCipherID        func(conn uintptr) uint32
+	connGetALPN         func(conn uintptr, outBuf uintptr, cap int32) int32
+	connDidResume       func(conn uintptr) int32
+	connTakeSession     func(conn uintptr, outBuf uintptr, cap int32) int32
+	connLastError       func(conn uintptr, outBuf uintptr, cap int32) int32
 }
 
 var (
@@ -68,7 +68,7 @@ var (
 
 // Load opens libchrometls at the given path (or auto-discovers it when path is empty).
 func Load(path string) (*Lib, error) {
-	candidates := buildCandidates(path)
+	candidates, prepareErr := buildCandidates(path)
 
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
@@ -80,6 +80,9 @@ func Load(path string) (*Lib, error) {
 	}
 
 	var errs []error
+	if prepareErr != nil {
+		errs = append(errs, prepareErr)
+	}
 	for _, c := range candidates {
 		h, err := openLibrary(c)
 		if err != nil {
@@ -100,9 +103,9 @@ func Load(path string) (*Lib, error) {
 	return nil, fmt.Errorf("naiveconn: failed to load chrometls library: %w", errors.Join(errs...))
 }
 
-func buildCandidates(explicit string) []string {
+func buildCandidates(explicit string) ([]string, error) {
 	if explicit != "" {
-		return []string{explicit}
+		return []string{explicit}, nil
 	}
 	var out []string
 	if env := os.Getenv("NAIVECONN_LIB_PATH"); env != "" {
@@ -129,8 +132,15 @@ func buildCandidates(explicit string) []string {
 			}
 		}
 	}
+	embedded, err := embeddedLibraryPath()
+	if err == nil {
+		out = append(out, embedded)
+	} else {
+		out = append(out, names...)
+		return out, fmt.Errorf("prepare embedded chrometls library: %w", err)
+	}
 	out = append(out, names...)
-	return out
+	return out, nil
 }
 
 func (l *Lib) registerSymbols() error {
@@ -185,9 +195,9 @@ func slicePtr(b []byte) uintptr {
 	return uintptr(unsafe.Pointer(&b[0]))
 }
 
-func (l *Lib) CtxNew() uintptr        { return l.ctxNew() }
-func (l *Lib) CtxFree(ctx uintptr)    { l.ctxFree(ctx) }
-func (l *Lib) ConnFree(conn uintptr)  { l.connFree(conn) }
+func (l *Lib) CtxNew() uintptr       { return l.ctxNew() }
+func (l *Lib) CtxFree(ctx uintptr)   { l.ctxFree(ctx) }
+func (l *Lib) ConnFree(conn uintptr) { l.connFree(conn) }
 
 func (l *Lib) ConnNew(ctx uintptr, sni string, alpnWire []byte, flags uint32) uintptr {
 	var sniBuf []byte

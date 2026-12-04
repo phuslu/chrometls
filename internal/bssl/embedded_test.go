@@ -1,0 +1,52 @@
+package bssl
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestEmbeddedLibraryZeroConfig(t *testing.T) {
+	if os.Getenv("NAIVECONN_EMBEDDED_HELPER") == "1" {
+		lib, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lib.handle == 0 {
+			t.Fatal("embedded library was not loaded")
+		}
+		return
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestEmbeddedLibraryZeroConfig$")
+	cmd.Dir = t.TempDir()
+	cmd.Env = cleanHelperEnv(os.Environ())
+	cmd.Env = append(cmd.Env,
+		"NAIVECONN_EMBEDDED_HELPER=1",
+		"NAIVECONN_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"),
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("zero-config embedded load failed: %v\n%s", err, out)
+	}
+}
+
+func cleanHelperEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		switch {
+		case strings.HasPrefix(entry, "NAIVECONN_LIB_PATH="):
+		case strings.HasPrefix(entry, "NAIVECONN_CACHE_DIR="):
+		case strings.HasPrefix(entry, "NAIVECONN_EMBEDDED_HELPER="):
+		default:
+			out = append(out, entry)
+		}
+	}
+	return out
+}

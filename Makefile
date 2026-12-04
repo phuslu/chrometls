@@ -1,4 +1,4 @@
-.PHONY: all lib cross zig-lib zig-all zig-linux-amd64 zig-linux-arm64 zig-darwin-amd64 zig-darwin-arm64 test clean
+.PHONY: all lib cross embed zig-lib zig-all zig-linux-amd64 zig-linux-arm64 zig-darwin-amd64 zig-darwin-arm64 test clean
 
 all: lib
 
@@ -9,6 +9,14 @@ lib:
 # Cross-compile all 4 platforms via `zig cc/c++` into build/<os>_<arch>/.
 cross:
 	python3 native/build.py --platform all
+
+# Refresh the per-platform libraries embedded by internal/bssl.
+embed: cross
+	mkdir -p internal/bssl/assets
+	gzip -n -9 -c build/linux_amd64/libchrometls.so > internal/bssl/assets/libchrometls_linux_amd64.gz
+	gzip -n -9 -c build/linux_arm64/libchrometls.so > internal/bssl/assets/libchrometls_linux_arm64.gz
+	gzip -n -9 -c build/darwin_amd64/libchrometls.dylib > internal/bssl/assets/libchrometls_darwin_amd64.gz
+	gzip -n -9 -c build/darwin_arm64/libchrometls.dylib > internal/bssl/assets/libchrometls_darwin_arm64.gz
 
 # Pure Zig build (requires zig on PATH).
 zig-lib:
