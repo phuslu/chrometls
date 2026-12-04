@@ -1,0 +1,667 @@
+package naiveconn
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/phuslu/naiveconn/internal/bssl"
+)
+
+const (
+	alertBadCertificate     uint8 = 42
+	alertCertificateExpired uint8 = 45
+	alertUnknownCA          uint8 = 48
+)
+
+var (
+	errConnClosed = errors.New("naiveconn: connection closed")
+)
+
+// Conn represents a TLS connection whose handshake and record crypto are backed
+// by Chrome's BoringSSL (via purego memory BIO) while all network I/O runs natively
+// on the underlying Go net.Conn.
+type Conn struct {
+	rawConn    net.Conn
+	lib        *bssl.Lib
+	cfg        *Config
+	sessionKey string
+
+	// sslMu serializes short, non-blocking in-memory BoringSSL BIO calls.
+	// It is NEVER held while performing network I/O on rawConn.
+	sslMu      sync.Mutex
+	connHandle uintptr
+	closed     bool
+
+	// readMu and writeMu serialize concurrent Read/Write operations on rawConn
+	// while allowing full-duplex simultaneous Read and Write.
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+
+	// Buffered ciphertext read from rawConn that has not yet fit in network_bio.
+	rawInBuf []byte
+	rawInOff int
+	rawEOF   bool
+
+	handshakeMu   sync.Mutex
+	handshakeDone atomic.Bool
+	handshakeErr  error
+
+	stateMu sync.RWMutex
+	state   ConnectionState
+}
+
+var _ net.Conn = (*Conn)(nil)
+
+func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, sessionKey string) (*Conn, error) {
+	if rawConn == nil {
+		return nil, errors.New("naiveconn: nil underlying net.Conn")
+	}
+	cfgCopy := cfg.Clone()
+
+	var alpnWire []byte
+	nextProtos := cfgCopy.NextProtos
+	if nextProtos == nil {
+		nextProtos = []string{"h2", "http/1.1"}
+	}
+	if len(nextProtos) > 0 {
+		var err error
+		alpnWire, err = encodeALPN(nextProtos)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var flags uint32
+	if cfgCopy.NoPostQuantum {
+		flags |= bssl.FlagNoPostQuantum
+	}
+	if cfgCopy.DisableALPS {
+		flags |= bssl.FlagNoALPS
+	}
+	if cfgCopy.UseOldALPSCodepoint {
+		flags |= bssl.FlagUseOldALPS
+	}
+	if cfgCopy.DisableECHGrease {
+		flags |= bssl.FlagNoECHGrease
+	}
+	if cfgCopy.DisableExtensionPermutation {
+		flags |= bssl.FlagNoPermuteExt
+	}
+	if cfgCopy.InsecureSkipVerify && cfgCopy.VerifyPeerCertificate == nil {
+		flags |= bssl.FlagSkipVerify
+	}
+	if cfgCopy.TLS13Only {
+		flags |= bssl.FlagTLS13Only
+	}
+
+	sni := cfgCopy.ServerName
+	if ip := net.ParseIP(sni); ip != nil {
+		// RFC 6066 §3: literal IP addresses must not be sent in SNI.
+		sni = ""
+	}
+
+	handle := lib.ConnNew(ctxHandle, sni, alpnWire, flags)
+	if handle == 0 {
+		return nil, errors.New("naiveconn: chrome_tls_conn_new failed")
+	}
+
+	if len(cfgCopy.ECHConfigList) > 0 {
+		if lib.ConnSetECHConfig(handle, cfgCopy.ECHConfigList) != bssl.OK {
+			errMsg := lib.ConnLastError(handle)
+			lib.ConnFree(handle)
+			return nil, fmt.Errorf("naiveconn: set ECH config: %s", errMsg)
+		}
+	}
+	if len(cfgCopy.TrustAnchorIDs) > 0 {
+		if lib.ConnSetTrustAnchors(handle, cfgCopy.TrustAnchorIDs) != bssl.OK {
+			errMsg := lib.ConnLastError(handle)
+			lib.ConnFree(handle)
+			return nil, fmt.Errorf("naiveconn: set trust anchors: %s", errMsg)
+		}
+	}
+	if cfgCopy.ClientSessionCache != nil && sessionKey != "" {
+		if sess, ok := cfgCopy.ClientSessionCache.Get(sessionKey); ok && len(sess) > 0 {
+			_ = lib.ConnSetSession(handle, sess)
+		}
+	}
+
+	c := &Conn{
+		rawConn:    rawConn,
+		lib:        lib,
+		cfg:        cfgCopy,
+		sessionKey: sessionKey,
+		connHandle: handle,
+		state: ConnectionState{
+			ServerName: cfgCopy.ServerName,
+		},
+	}
+	runtime.SetFinalizer(c, func(conn *Conn) {
+		conn.freeHandle()
+	})
+	return c, nil
+}
+
+func encodeALPN(protos []string) ([]byte, error) {
+	var total int
+	for _, p := range protos {
+		if len(p) == 0 || len(p) > 255 {
+			return nil, fmt.Errorf("naiveconn: invalid ALPN protocol %q", p)
+		}
+		total += 1 + len(p)
+	}
+	out := make([]byte, 0, total)
+	for _, p := range protos {
+		out = append(out, byte(len(p)))
+		out = append(out, p...)
+	}
+	return out, nil
+}
+
+// NetConn returns the underlying network connection.
+func (c *Conn) NetConn() net.Conn {
+	return c.rawConn
+}
+
+// ConnectionState returns TLS connection details after the handshake completes.
+func (c *Conn) ConnectionState() ConnectionState {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.state
+}
+
+// Handshake runs the Chrome TLS handshake if it has not yet run.
+func (c *Conn) Handshake() error {
+	return c.HandshakeContext(context.Background())
+}
+
+// HandshakeContext runs the Chrome TLS handshake, honoring ctx cancellation/deadline.
+func (c *Conn) HandshakeContext(ctx context.Context) error {
+	if c.handshakeDone.Load() {
+		return c.handshakeErr
+	}
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+	if c.handshakeDone.Load() {
+		return c.handshakeErr
+	}
+
+	var cancelErr atomic.Value
+	var stopCancel func() bool
+	var doneCh chan struct{}
+	if ctx.Done() != nil {
+		doneCh = make(chan struct{})
+		stopCancel = context.AfterFunc(ctx, func() {
+			cancelErr.Store(ctx.Err())
+			_ = c.rawConn.SetDeadline(time.Now())
+			close(doneCh)
+		})
+	}
+
+	err := c.doHandshakeLocked()
+
+	if stopCancel != nil {
+		if !stopCancel() {
+			<-doneCh
+			if ce, ok := cancelErr.Load().(error); ok && ce != nil && err != nil {
+				err = ce
+			}
+		}
+		// Reset deadline only if handshake succeeded; on error caller closes conn.
+		if err == nil {
+			_ = c.rawConn.SetDeadline(time.Time{})
+		}
+	}
+
+	c.handshakeErr = err
+	c.handshakeDone.Store(true)
+	return err
+}
+
+func (c *Conn) doHandshakeLocked() error {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	netBuf := make([]byte, 16*1024)
+	var verifyErr error
+
+	for {
+		c.sslMu.Lock()
+		if c.closed || c.connHandle == 0 {
+			c.sslMu.Unlock()
+			return errConnClosed
+		}
+		c.feedBufferedLocked()
+		ret := c.lib.ConnHandshake(c.connHandle)
+		outBytes := c.drainBioLocked()
+		var lastErr string
+		if ret == bssl.ErrFatal {
+			lastErr = c.lib.ConnLastError(c.connHandle)
+		}
+		c.sslMu.Unlock()
+
+		if len(outBytes) > 0 {
+			if err := writeFull(c.rawConn, outBytes); err != nil {
+				if verifyErr != nil {
+					return verifyErr
+				}
+				return err
+			}
+		}
+
+		switch ret {
+		case 1:
+			c.captureStateAfterHandshake()
+			return nil
+
+		case bssl.WantVerify:
+			certs, verified, alert, err := c.verifyPeerCertificates()
+			c.sslMu.Lock()
+			if !c.closed && c.connHandle != 0 {
+				c.lib.ConnSetVerifyResult(c.connHandle, err == nil, alert)
+			}
+			c.sslMu.Unlock()
+			if err != nil {
+				// Let BoringSSL emit the TLS alert on the next loop iteration,
+				// then return the Go x509 verification error.
+				verifyErr = err
+			} else {
+				c.stateMu.Lock()
+				c.state.PeerCertificates = certs
+				c.state.VerifiedChains = verified
+				c.stateMu.Unlock()
+			}
+
+		case bssl.WantRead:
+			if c.hasBufferedInput() {
+				continue
+			}
+			n, err := c.rawConn.Read(netBuf)
+			if n > 0 {
+				c.appendRawInput(netBuf[:n])
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					c.rawEOF = true
+					if n > 0 {
+						continue
+					}
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+
+		case bssl.WantWrite:
+			// Already drained and flushed outBytes above; loop again.
+
+		default:
+			if verifyErr != nil {
+				return verifyErr
+			}
+			return fmt.Errorf("naiveconn: tls handshake failed: %s", lastErr)
+		}
+	}
+}
+
+func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certificate, uint8, error) {
+	c.sslMu.Lock()
+	if c.closed || c.connHandle == 0 {
+		c.sslMu.Unlock()
+		return nil, nil, alertBadCertificate, errConnClosed
+	}
+	rawCerts, err := c.lib.ConnGetPeerCerts(c.connHandle)
+	c.sslMu.Unlock()
+	if err != nil {
+		return nil, nil, alertBadCertificate, err
+	}
+	if len(rawCerts) == 0 {
+		return nil, nil, alertBadCertificate, errors.New("naiveconn: server sent no certificates")
+	}
+
+	certs := make([]*x509.Certificate, len(rawCerts))
+	for i, der := range rawCerts {
+		cert, parseErr := x509.ParseCertificate(der)
+		if parseErr != nil {
+			return nil, nil, alertBadCertificate, fmt.Errorf("naiveconn: parse peer certificate %d: %w", i, parseErr)
+		}
+		certs[i] = cert
+	}
+
+	var verifiedChains [][]*x509.Certificate
+	if !c.cfg.InsecureSkipVerify {
+		opts := x509.VerifyOptions{
+			Roots:         c.cfg.RootCAs,
+			DNSName:       c.cfg.ServerName,
+			Intermediates: x509.NewCertPool(),
+		}
+		for _, ic := range certs[1:] {
+			opts.Intermediates.AddCert(ic)
+		}
+		verifiedChains, err = certs[0].Verify(opts)
+		if err != nil {
+			return certs, nil, x509AlertCode(err), err
+		}
+	}
+
+	if c.cfg.VerifyPeerCertificate != nil {
+		if err := c.cfg.VerifyPeerCertificate(rawCerts, verifiedChains); err != nil {
+			return certs, verifiedChains, alertBadCertificate, err
+		}
+	}
+
+	return certs, verifiedChains, 0, nil
+}
+
+func x509AlertCode(err error) uint8 {
+	var unknownAuth x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuth) {
+		return alertUnknownCA
+	}
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &certInvalid) && certInvalid.Reason == x509.Expired {
+		return alertCertificateExpired
+	}
+	return alertBadCertificate
+}
+
+func (c *Conn) captureStateAfterHandshake() {
+	c.sslMu.Lock()
+	defer c.sslMu.Unlock()
+	if c.closed || c.connHandle == 0 {
+		return
+	}
+	ver := c.lib.ConnVersion(c.connHandle)
+	cipher := c.lib.ConnCipherID(c.connHandle)
+	alpn := c.lib.ConnGetALPN(c.connHandle)
+	resumed := c.lib.ConnDidResume(c.connHandle)
+	sess := c.lib.ConnTakeSession(c.connHandle)
+
+	// Populate PeerCertificates even if InsecureSkipVerify skipped WANT_VERIFY.
+	var certs []*x509.Certificate
+	c.stateMu.RLock()
+	needCerts := len(c.state.PeerCertificates) == 0
+	c.stateMu.RUnlock()
+	if needCerts {
+		if rawCerts, err := c.lib.ConnGetPeerCerts(c.connHandle); err == nil {
+			for _, der := range rawCerts {
+				if parsed, perr := x509.ParseCertificate(der); perr == nil {
+					certs = append(certs, parsed)
+				}
+			}
+		}
+	}
+
+	c.stateMu.Lock()
+	c.state.Version = ver
+	c.state.CipherSuite = cipher
+	c.state.NegotiatedProtocol = alpn
+	c.state.DidResume = resumed
+	if len(certs) > 0 {
+		c.state.PeerCertificates = certs
+	}
+	c.stateMu.Unlock()
+
+	if len(sess) > 0 && c.cfg.ClientSessionCache != nil && c.sessionKey != "" {
+		c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
+	}
+}
+
+func (c *Conn) harvestSessionLocked() {
+	if c.cfg.ClientSessionCache == nil || c.sessionKey == "" || c.connHandle == 0 {
+		return
+	}
+	if sess := c.lib.ConnTakeSession(c.connHandle); len(sess) > 0 {
+		c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
+	}
+}
+
+// Read reads decrypted application data from the TLS connection.
+func (c *Conn) Read(p []byte) (int, error) {
+	if err := c.Handshake(); err != nil {
+		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	netBuf := make([]byte, 16*1024)
+
+	for {
+		c.sslMu.Lock()
+		if c.closed || c.connHandle == 0 {
+			c.sslMu.Unlock()
+			return 0, net.ErrClosed
+		}
+		c.feedBufferedLocked()
+		n := c.lib.ConnRead(c.connHandle, p)
+		c.harvestSessionLocked()
+		outBytes := c.drainBioLocked()
+		var lastErr string
+		if n == bssl.ErrFatal {
+			lastErr = c.lib.ConnLastError(c.connHandle)
+		}
+		c.sslMu.Unlock()
+
+		// Flush any post-handshake responses (e.g. KeyUpdate ACK or TLS alerts).
+		if len(outBytes) > 0 {
+			c.writeMu.Lock()
+			werr := writeFull(c.rawConn, outBytes)
+			c.writeMu.Unlock()
+			if werr != nil && n < 0 {
+				return 0, werr
+			}
+		}
+
+		if n > 0 {
+			return int(n), nil
+		}
+		if n == 0 {
+			return 0, io.EOF
+		}
+
+		switch n {
+		case bssl.WantRead:
+			if c.hasBufferedInput() {
+				continue
+			}
+			if c.rawEOF {
+				return 0, io.EOF
+			}
+			rn, rerr := c.rawConn.Read(netBuf)
+			if rn > 0 {
+				c.appendRawInput(netBuf[:rn])
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					c.rawEOF = true
+					if rn > 0 {
+						continue
+					}
+					return 0, io.EOF
+				}
+				return 0, rerr
+			}
+
+		case bssl.WantWrite:
+			// Already drained and flushed above; continue loop.
+
+		default:
+			return 0, fmt.Errorf("naiveconn: tls read failed: %s", lastErr)
+		}
+	}
+}
+
+// Write encrypts and writes application data to the underlying net.Conn.
+func (c *Conn) Write(p []byte) (int, error) {
+	if err := c.Handshake(); err != nil {
+		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	totalWritten := 0
+	for totalWritten < len(p) {
+		chunk := p[totalWritten:]
+		// Cap per-call chunk to 16 KiB (max TLS record size) so network_bio never overflows.
+		if len(chunk) > 16*1024 {
+			chunk = chunk[:16*1024]
+		}
+
+		c.sslMu.Lock()
+		if c.closed || c.connHandle == 0 {
+			c.sslMu.Unlock()
+			return totalWritten, net.ErrClosed
+		}
+		n := c.lib.ConnWrite(c.connHandle, chunk)
+		outBytes := c.drainBioLocked()
+		var lastErr string
+		if n == bssl.ErrFatal {
+			lastErr = c.lib.ConnLastError(c.connHandle)
+		}
+		c.sslMu.Unlock()
+
+		if len(outBytes) > 0 {
+			if err := writeFull(c.rawConn, outBytes); err != nil {
+				return totalWritten, err
+			}
+		}
+
+		if n > 0 {
+			totalWritten += int(n)
+			continue
+		}
+		if n == bssl.WantWrite {
+			continue
+		}
+		if n == bssl.WantRead {
+			// Rare during write unless renegotiation occurs; yield error rather than deadlock.
+			return totalWritten, errors.New("naiveconn: unexpected WANT_READ during write")
+		}
+		return totalWritten, fmt.Errorf("naiveconn: tls write failed: %s", lastErr)
+	}
+	return totalWritten, nil
+}
+
+// Close sends a best-effort TLS close_notify alert, closes the underlying net.Conn,
+// and releases native BoringSSL resources.
+func (c *Conn) Close() error {
+	var outBytes []byte
+
+	c.sslMu.Lock()
+	alreadyClosed := c.closed
+	if !c.closed {
+		c.closed = true
+		if c.connHandle != 0 {
+			if c.handshakeDone.Load() && c.handshakeErr == nil {
+				_ = c.lib.ConnShutdown(c.connHandle)
+				outBytes = c.drainBioLocked()
+			}
+			c.lib.ConnFree(c.connHandle)
+			c.connHandle = 0
+		}
+	}
+	c.sslMu.Unlock()
+
+	if alreadyClosed {
+		return nil
+	}
+
+	if len(outBytes) > 0 {
+		// Best-effort close_notify with a short deadline so Close never hangs.
+		_ = c.rawConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_, _ = c.rawConn.Write(outBytes)
+	}
+	return c.rawConn.Close()
+}
+
+func (c *Conn) freeHandle() {
+	c.sslMu.Lock()
+	defer c.sslMu.Unlock()
+	if c.connHandle != 0 {
+		c.lib.ConnFree(c.connHandle)
+		c.connHandle = 0
+	}
+	c.closed = true
+}
+
+func (c *Conn) LocalAddr() net.Addr                { return c.rawConn.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr               { return c.rawConn.RemoteAddr() }
+func (c *Conn) SetDeadline(t time.Time) error      { return c.rawConn.SetDeadline(t) }
+func (c *Conn) SetReadDeadline(t time.Time) error  { return c.rawConn.SetReadDeadline(t) }
+func (c *Conn) SetWriteDeadline(t time.Time) error { return c.rawConn.SetWriteDeadline(t) }
+
+func (c *Conn) hasBufferedInput() bool {
+	return c.rawInOff < len(c.rawInBuf)
+}
+
+func (c *Conn) appendRawInput(b []byte) {
+	if c.rawInOff >= len(c.rawInBuf) {
+		c.rawInBuf = append(c.rawInBuf[:0], b...)
+		c.rawInOff = 0
+		return
+	}
+	c.rawInBuf = append(c.rawInBuf, b...)
+}
+
+func (c *Conn) feedBufferedLocked() {
+	for c.rawInOff < len(c.rawInBuf) {
+		written := c.lib.ConnBioWrite(c.connHandle, c.rawInBuf[c.rawInOff:])
+		if written <= 0 {
+			break
+		}
+		c.rawInOff += int(written)
+	}
+	if c.rawInOff >= len(c.rawInBuf) {
+		c.rawInBuf = c.rawInBuf[:0]
+		c.rawInOff = 0
+	}
+}
+
+func (c *Conn) drainBioLocked() []byte {
+	pending := c.lib.ConnBioPending(c.connHandle)
+	if pending <= 0 {
+		return nil
+	}
+	out := make([]byte, 0, pending)
+	var tmp [16 * 1024]byte
+	for {
+		n := c.lib.ConnBioRead(c.connHandle, tmp[:])
+		if n <= 0 {
+			break
+		}
+		out = append(out, tmp[:n]...)
+	}
+	return out
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if n > 0 {
+			b = b[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}

@@ -1,0 +1,163 @@
+package naiveconn
+
+import (
+	"container/list"
+	"crypto/x509"
+	"sync"
+)
+
+// SessionCache stores serialized BoringSSL TLS sessions keyed by host/session key
+// to enable authentic Chrome TLS 1.3 PSK session resumption.
+type SessionCache interface {
+	Get(sessionKey string) (session []byte, ok bool)
+	Put(sessionKey string, session []byte)
+}
+
+// Config configures Chrome-like TLS handshakes performed via BoringSSL.
+// All network I/O and application data framing remain fully controlled in Go.
+type Config struct {
+	// ServerName is used for SNI and certificate hostname verification.
+	// When Dial/DialContext is called with a host:port, ServerName defaults to the host.
+	ServerName string
+
+	// NextProtos specifies the ALPN protocols to advertise.
+	// If nil, defaults to []string{"h2", "http/1.1"} to match Chrome.
+	// Set to an empty non-nil slice ([]string{}) to omit ALPN.
+	NextProtos []string
+
+	// RootCAs defines the root certificate authorities used to verify server certificates.
+	// If nil, Go's system root CAs are used.
+	RootCAs *x509.CertPool
+
+	// InsecureSkipVerify disables certificate chain and hostname verification.
+	// BoringSSL still verifies the TLS handshake CertificateVerify signature.
+	InsecureSkipVerify bool
+
+	// VerifyPeerCertificate, if non-nil, is called during certificate verification
+	// before Client Finished is sent (similar to crypto/tls.Config.VerifyPeerCertificate).
+	VerifyPeerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+
+	// NoPostQuantum disables the X25519MLKEM768 hybrid post-quantum key exchange group.
+	NoPostQuantum bool
+
+	// DisableALPS disables TLS ALPS (Application-Layer Protocol Settings) for "h2".
+	DisableALPS bool
+
+	// UseOldALPSCodepoint switches ALPS from the new codepoint (17613) to the legacy one (17513).
+	UseOldALPSCodepoint bool
+
+	// DisableECHGrease disables GREASE Encrypted Client Hello (ECH) extension.
+	DisableECHGrease bool
+
+	// DisableExtensionPermutation disables Chrome's TLS ClientHello extension permutation.
+	DisableExtensionPermutation bool
+
+	// ECHConfigList optionally sets a real ECHConfigList (overrides ECH GREASE).
+	ECHConfigList []byte
+
+	// TrustAnchorIDs optionally sets TLS Requested Trust Anchor IDs wire bytes.
+	TrustAnchorIDs []byte
+
+	// TLS13Only restricts the minimum TLS version to TLS 1.3 (default minimum is TLS 1.2).
+	TLS13Only bool
+
+	// ClientSessionCache enables TLS session resumption across connections.
+	ClientSessionCache SessionCache
+
+	// LibraryPath explicitly specifies the path to libchrometls.so/.dylib/.dll.
+	// If empty, auto-discovery checks NAIVECONN_LIB_PATH, executable dir, ./build, and OS paths.
+	LibraryPath string
+}
+
+// Clone returns a shallow copy of Config.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return &Config{}
+	}
+	cp := *c
+	if c.NextProtos != nil {
+		cp.NextProtos = append([]string(nil), c.NextProtos...)
+	}
+	if c.ECHConfigList != nil {
+		cp.ECHConfigList = append([]byte(nil), c.ECHConfigList...)
+	}
+	if c.TrustAnchorIDs != nil {
+		cp.TrustAnchorIDs = append([]byte(nil), c.TrustAnchorIDs...)
+	}
+	return &cp
+}
+
+// ConnectionState records basic TLS details about an established Conn.
+type ConnectionState struct {
+	Version            uint16
+	CipherSuite        uint16
+	NegotiatedProtocol string
+	DidResume          bool
+	ServerName         string
+	PeerCertificates   []*x509.Certificate
+	VerifiedChains     [][]*x509.Certificate
+}
+
+type lruSessionCache struct {
+	mu       sync.Mutex
+	capacity int
+	items    map[string]*list.Element
+	order    *list.List
+}
+
+type lruEntry struct {
+	key  string
+	data []byte
+}
+
+// NewLRUClientSessionCache returns an in-memory LRU SessionCache.
+// If capacity <= 0, a sensible default (64) is used.
+func NewLRUClientSessionCache(capacity int) SessionCache {
+	if capacity <= 0 {
+		capacity = 64
+	}
+	return &lruSessionCache{
+		capacity: capacity,
+		items:    make(map[string]*list.Element, capacity),
+		order:    list.New(),
+	}
+}
+
+func (c *lruSessionCache) Get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	c.order.MoveToFront(elem)
+	src := elem.Value.(*lruEntry).data
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out, true
+}
+
+func (c *lruSessionCache) Put(key string, session []byte) {
+	if len(session) == 0 {
+		return
+	}
+	cp := make([]byte, len(session))
+	copy(cp, session)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.items[key]; ok {
+		elem.Value.(*lruEntry).data = cp
+		c.order.MoveToFront(elem)
+		return
+	}
+	if c.order.Len() >= c.capacity {
+		oldest := c.order.Back()
+		if oldest != nil {
+			c.order.Remove(oldest)
+			delete(c.items, oldest.Value.(*lruEntry).key)
+		}
+	}
+	elem := c.order.PushFront(&lruEntry{key: key, data: cp})
+	c.items[key] = elem
+}

@@ -1,1 +1,4 @@
 naiveproxy/
+build/
+zig-out/
+.zig-cache/

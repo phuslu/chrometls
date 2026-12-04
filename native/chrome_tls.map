@@ -1,0 +1,6 @@
+{
+  global:
+    chrome_tls_*;
+  local:
+    *;
+};

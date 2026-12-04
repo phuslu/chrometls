@@ -1,0 +1,610 @@
+package naiveconn
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+)
+
+type testPKI struct {
+	caPool     *x509.CertPool
+	serverCert tls.Certificate
+}
+
+func newTestPKI(t *testing.T, dnsName string) *testPKI {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "NaiveConn Test Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caTmpl, &srvKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return &testPKI{
+		caPool: caPool,
+		serverCert: tls.Certificate{
+			Certificate: [][]byte{srvDER, caDER},
+			PrivateKey:  srvKey,
+		},
+	}
+}
+
+func startEchoTLSServer(t *testing.T, pki *testPKI, nextProtos []string) (string, func()) {
+	t.Helper()
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		NextProtos:   nextProtos,
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		wg.Wait()
+	}
+}
+
+func TestDialTLS13FullDuplexIO(t *testing.T) {
+	pki := newTestPKI(t, "example.test")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"h2", "http/1.1"})
+	defer cleanup()
+
+	dialer, err := NewDialer(&Config{
+		ServerName: "example.test",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+
+	raw, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer raw.Close()
+
+	conn := raw.(*Conn)
+	st := conn.ConnectionState()
+	if st.Version != tls.VersionTLS13 {
+		t.Fatalf("expected TLS 1.3 (0x0304), got 0x%04x", st.Version)
+	}
+	if st.NegotiatedProtocol != "h2" {
+		t.Fatalf("expected negotiated ALPN h2, got %q", st.NegotiatedProtocol)
+	}
+	if len(st.PeerCertificates) == 0 || len(st.VerifiedChains) == 0 {
+		t.Fatalf("expected verified peer certificates, got certs=%d chains=%d",
+			len(st.PeerCertificates), len(st.VerifiedChains))
+	}
+
+	// Concurrent full-duplex 512 KiB stream test (many 16 KiB TLS records).
+	payload := make([]byte, 512*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, werr := conn.Write(payload)
+		errCh <- werr
+	}()
+
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull failed: %v", err)
+	}
+	if werr := <-errCh; werr != nil {
+		t.Fatalf("Write failed: %v", werr)
+	}
+	if !bytes.Equal(payload, got) {
+		t.Fatalf("echoed payload mismatch")
+	}
+}
+
+// parsedClientHello holds raw fields extracted directly from the TLS wire ClientHello.
+type parsedClientHello struct {
+	ciphers         []uint16
+	extOrder        []uint16
+	extData         map[uint16][]byte
+	supportedGroups []uint16
+	keyShareGroups  []uint16
+	sigAlgs         []uint16
+	certCompAlgs    []uint16
+}
+
+func isGREASE(v uint16) bool {
+	return (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff)
+}
+
+func captureClientHello(t *testing.T, cfg *Config) *parsedClientHello {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	helloCh := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		// Read TLS record header (5 bytes) + full handshake record.
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(c, body); err != nil {
+			return
+		}
+		helloCh <- body
+	}()
+
+	dialer, err := NewDialer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+
+	// Dial will fail when the capture listener closes after reading ClientHello.
+	_, _ = dialer.Dial("tcp", ln.Addr().String())
+
+	var hs []byte
+	select {
+	case hs = <-helloCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out capturing ClientHello")
+	}
+
+	return parseClientHello(t, hs)
+}
+
+func parseClientHello(t *testing.T, hs []byte) *parsedClientHello {
+	t.Helper()
+	if len(hs) < 4 || hs[0] != 0x01 {
+		t.Fatalf("not a ClientHello handshake message (type=0x%02x, len=%d)", hs[0], len(hs))
+	}
+	msgLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+	b := hs[4:]
+	if len(b) < msgLen {
+		t.Fatalf("truncated ClientHello: have %d need %d", len(b), msgLen)
+	}
+	b = b[:msgLen]
+
+	// version (2) + random (32)
+	off := 2 + 32
+	sessLen := int(b[off])
+	off += 1 + sessLen
+
+	cipherLen := int(binary.BigEndian.Uint16(b[off : off+2]))
+	off += 2
+	out := &parsedClientHello{extData: make(map[uint16][]byte)}
+	for i := 0; i < cipherLen; i += 2 {
+		out.ciphers = append(out.ciphers, binary.BigEndian.Uint16(b[off+i:off+i+2]))
+	}
+	off += cipherLen
+
+	compLen := int(b[off])
+	off += 1 + compLen
+
+	extTotal := int(binary.BigEndian.Uint16(b[off : off+2]))
+	off += 2
+	extEnd := off + extTotal
+	for off+4 <= extEnd {
+		et := binary.BigEndian.Uint16(b[off : off+2])
+		el := int(binary.BigEndian.Uint16(b[off+2 : off+4]))
+		off += 4
+		ed := b[off : off+el]
+		off += el
+		out.extOrder = append(out.extOrder, et)
+		out.extData[et] = ed
+
+		switch et {
+		case 0x000a: // supported_groups
+			if len(ed) >= 2 {
+				gl := int(binary.BigEndian.Uint16(ed[0:2]))
+				for i := 2; i+2 <= 2+gl && i+2 <= len(ed); i += 2 {
+					out.supportedGroups = append(out.supportedGroups, binary.BigEndian.Uint16(ed[i:i+2]))
+				}
+			}
+		case 0x000d: // signature_algorithms
+			if len(ed) >= 2 {
+				sl := int(binary.BigEndian.Uint16(ed[0:2]))
+				for i := 2; i+2 <= 2+sl && i+2 <= len(ed); i += 2 {
+					out.sigAlgs = append(out.sigAlgs, binary.BigEndian.Uint16(ed[i:i+2]))
+				}
+			}
+		case 0x001b: // compress_certificate
+			if len(ed) >= 1 {
+				cl := int(ed[0])
+				for i := 1; i+2 <= 1+cl && i+2 <= len(ed); i += 2 {
+					out.certCompAlgs = append(out.certCompAlgs, binary.BigEndian.Uint16(ed[i:i+2]))
+				}
+			}
+		case 0x0033: // key_share
+			if len(ed) >= 2 {
+				kl := int(binary.BigEndian.Uint16(ed[0:2]))
+				pos := 2
+				for pos+4 <= 2+kl && pos+4 <= len(ed) {
+					grp := binary.BigEndian.Uint16(ed[pos : pos+2])
+					klen := int(binary.BigEndian.Uint16(ed[pos+2 : pos+4]))
+					out.keyShareGroups = append(out.keyShareGroups, grp)
+					pos += 4 + klen
+				}
+			}
+		}
+	}
+	return out
+}
+
+func containsU16(list []uint16, target uint16) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func containsGREASE(list []uint16) bool {
+	for _, v := range list {
+		if isGREASE(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestClientHelloChromeFingerprint(t *testing.T) {
+	ch := captureClientHello(t, &Config{
+		ServerName:         "www.google.com",
+		InsecureSkipVerify: true,
+	})
+
+	if !containsGREASE(ch.ciphers) {
+		t.Errorf("expected GREASE cipher suite in ClientHello, got %x", ch.ciphers)
+	}
+	if !containsGREASE(ch.extOrder) {
+		t.Errorf("expected GREASE extension in ClientHello, got %x", ch.extOrder)
+	}
+	if !containsGREASE(ch.supportedGroups) {
+		t.Errorf("expected GREASE group in supported_groups, got %x", ch.supportedGroups)
+	}
+
+	// X25519MLKEM768 = 0x11ec
+	const groupX25519MLKEM768 uint16 = 0x11ec
+	if !containsU16(ch.supportedGroups, groupX25519MLKEM768) {
+		t.Errorf("expected X25519MLKEM768 (0x11ec) in supported_groups, got %x", ch.supportedGroups)
+	}
+	if !containsU16(ch.keyShareGroups, groupX25519MLKEM768) {
+		t.Errorf("expected X25519MLKEM768 (0x11ec) in key_share, got %x", ch.keyShareGroups)
+	}
+
+	// Brotli cert compression = ext 0x001b, alg 2
+	if !containsU16(ch.certCompAlgs, 0x0002) {
+		t.Errorf("expected Brotli cert compression (0x0002), got %x", ch.certCompAlgs)
+	}
+
+	// New ALPS codepoint = 0x44cd (17613), ECH GREASE = 0xfe0d, SCT = 0x0012, OCSP = 0x0005
+	for name, extID := range map[string]uint16{
+		"ALPS (new codepoint)": 0x44cd,
+		"ECH GREASE":           0xfe0d,
+		"SCT":                  0x0012,
+		"OCSP status_request":  0x0005,
+		"SNI":                  0x0000,
+		"ALPN":                 0x0010,
+	} {
+		if _, ok := ch.extData[extID]; !ok {
+			t.Errorf("missing expected Chrome extension %s (0x%04x); extensions=%x", name, extID, ch.extOrder)
+		}
+	}
+
+	// Verify NoPostQuantum removes X25519MLKEM768.
+	chNoPQ := captureClientHello(t, &Config{
+		ServerName:         "www.google.com",
+		InsecureSkipVerify: true,
+		NoPostQuantum:      true,
+	})
+	if containsU16(chNoPQ.supportedGroups, groupX25519MLKEM768) {
+		t.Errorf("NoPostQuantum=true should omit 0x11ec, got %x", chNoPQ.supportedGroups)
+	}
+
+	// Verify Chrome extension permutation produces different orders across handshakes.
+	sameCount := 0
+	for i := 0; i < 5; i++ {
+		ch2 := captureClientHello(t, &Config{
+			ServerName:         "www.google.com",
+			InsecureSkipVerify: true,
+		})
+		if fmt.Sprintf("%x", ch.extOrder) == fmt.Sprintf("%x", ch2.extOrder) {
+			sameCount++
+		}
+	}
+	if sameCount == 5 {
+		t.Errorf("expected permuted ClientHello extensions across connections, all 5 identical: %x", ch.extOrder)
+	}
+}
+
+func TestCertificateVerification(t *testing.T) {
+	pki := newTestPKI(t, "secure.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	// 1. Untrusted root CA must fail with UnknownAuthorityError.
+	dUntrusted, err := NewDialer(&Config{
+		ServerName: "secure.example",
+		RootCAs:    x509.NewCertPool(), // empty pool
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dUntrusted.Close()
+	if c, err := dUntrusted.Dial("tcp", addr); err == nil {
+		c.Close()
+		t.Fatal("expected unknown authority error, got nil")
+	} else {
+		var ua x509.UnknownAuthorityError
+		if !errors.As(err, &ua) {
+			t.Fatalf("expected x509.UnknownAuthorityError, got %T: %v", err, err)
+		}
+	}
+
+	// 2. Hostname mismatch must fail with HostnameError.
+	dWrongHost, err := NewDialer(&Config{
+		ServerName: "wrong.example",
+		RootCAs:    pki.caPool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dWrongHost.Close()
+	if c, err := dWrongHost.Dial("tcp", addr); err == nil {
+		c.Close()
+		t.Fatal("expected hostname mismatch error, got nil")
+	} else {
+		var he x509.HostnameError
+		if !errors.As(err, &he) {
+			t.Fatalf("expected x509.HostnameError, got %T: %v", err, err)
+		}
+	}
+
+	// 3. Custom VerifyPeerCertificate callback can reject even with valid CA.
+	customErr := errors.New("custom pin mismatch")
+	dCustom, err := NewDialer(&Config{
+		ServerName: "secure.example",
+		RootCAs:    pki.caPool,
+		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 || len(verifiedChains) == 0 {
+				t.Errorf("expected certs and verifiedChains in callback")
+			}
+			return customErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dCustom.Close()
+	if c, err := dCustom.Dial("tcp", addr); !errors.Is(err, customErr) {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("expected customErr, got %v", err)
+	}
+}
+
+func TestSessionResumption(t *testing.T) {
+	pki := newTestPKI(t, "resume.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	cache := NewLRUClientSessionCache(16)
+	dialer, err := NewDialer(&Config{
+		ServerName:         "resume.example",
+		RootCAs:            pki.caPool,
+		NextProtos:         []string{"http/1.1"},
+		ClientSessionCache: cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+
+	// First connection: full handshake + receive TLS 1.3 NewSessionTicket during Read.
+	c1, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.(*Conn).ConnectionState().DidResume {
+		t.Fatal("first connection should not report DidResume=true")
+	}
+	if _, err := c1.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(c1, buf); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.Close()
+
+	// Second connection: should resume using cached TLS 1.3 PSK session ticket.
+	c2, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if !c2.(*Conn).ConnectionState().DidResume {
+		t.Fatal("expected second connection to resume TLS 1.3 session (DidResume=true)")
+	}
+}
+
+func TestReadDeadlineAndContextCancel(t *testing.T) {
+	pki := newTestPKI(t, "deadline.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	dialer, err := NewDialer(&Config{
+		ServerName: "deadline.example",
+		RootCAs:    pki.caPool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+
+	c, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Idle server sends nothing; SetReadDeadline must unblock Go Read promptly.
+	_ = c.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	buf := make([]byte, 16)
+	_, err = c.Read(buf)
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("expected timeout net.Error, got %v", err)
+	}
+
+	// DialContext cancellation against a server that accepts TCP but stalls TLS handshake.
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stallLn.Close()
+	go func() {
+		sc, err := stallLn.Accept()
+		if err == nil {
+			defer sc.Close()
+			time.Sleep(2 * time.Second)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = dialer.DialContext(ctx, "tcp", stallLn.Addr().String())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestStdlibHTTPTransportIntegration(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hello from chrome tls"))
+	}))
+	defer ts.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(ts.Certificate())
+
+	dialer, err := NewDialer(&Config{
+		RootCAs:    certPool,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialTLSContext: dialer.DialContext,
+		},
+	}
+
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("http.Get over naiveconn failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "hello from chrome tls" {
+		t.Fatalf("unexpected HTTP body: %q", string(body))
+	}
+}
