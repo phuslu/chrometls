@@ -112,16 +112,17 @@ Set `NextProtos` to HTTP/1.1 when using the standard transport with
 
 ## HTTP/2
 
-Use `golang.org/x/net/http2.Transport` for HTTP/2:
+Use `github.com/phuslu/chrometls/http2.Transport` for HTTP/2:
 
 ```go
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
 
 	"github.com/phuslu/chrometls"
-	"golang.org/x/net/http2"
+	"github.com/phuslu/chrometls/http2"
 )
 
 dialer := chrometls.Dialer{
@@ -142,7 +143,23 @@ client := &http.Client{
 resp, err := client.Get("https://www.google.com/")
 ```
 
-HTTP/2 framing is handled by Go's HTTP/2 implementation.
+HTTP/2 framing is handled by the repository's fork of Go's HTTP/2 implementation.
+
+The repository includes an experimental fork of `golang.org/x/net/http2` under
+`github.com/phuslu/chrometls/http2`. It supports batching flow-control updates
+to reduce tiny TLS writes:
+
+```go
+transport := &http2.Transport{
+	DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, addr)
+	},
+	WindowUpdateThreshold: 256 << 10,
+}
+```
+
+See [http2/README.md](http2/README.md) for the provenance, benchmark results,
+and current Chrome HTTP/2 fingerprint gaps.
 
 ## Performance
 
@@ -151,9 +168,11 @@ intended as a regression reference, not a universal throughput guarantee.
 Measurements used
 Go 1.27.4 on Linux/arm64 with four CPUs, TLS 1.3 with ECDSA P-256
 certificates, persistent connections, and the same Go `net/http` server for
-both clients. H1 uses persistent HTTP/1.1 connections; H2 uses
-`golang.org/x/net/http2.Transport` for both clients. Values are medians from
-three two-second benchmark runs.
+both clients. H1 uses persistent HTTP/1.1 connections; the H2 rows predate the
+vendored HTTP/2 fork and use upstream `golang.org/x/net/http2.Transport` for
+both clients. Values are medians from three two-second benchmark runs. See
+[`BenchmarkHTTP2WindowUpdate`](http2_benchmark_test.go) for fork-specific
+flow-control batching results.
 
 | Protocol | Response | Concurrency | chrometls | crypto/tls | Relative |
 |---|---:|---:|---:|---:|---:|

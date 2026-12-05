@@ -537,7 +537,10 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 	cc.bw.Write(clientPreface)
 	cc.fr.WriteSettings(initialSettings...)
 	cc.fr.WriteWindowUpdate(0, uint32(conf.MaxUploadBufferPerConnection))
-	cc.inflow.init(conf.MaxUploadBufferPerConnection + initialWindowSize)
+	cc.inflow.init(
+		conf.MaxUploadBufferPerConnection+initialWindowSize,
+		conf.WindowUpdateThreshold,
+	)
 	cc.bw.Flush()
 	if cc.werr != nil {
 		cc.Close()
@@ -1741,7 +1744,7 @@ type resAndError struct {
 // requires cc.mu be held.
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 	cs.flow.conn = &cc.flow
-	cs.inflow.init(cc.initialStreamRecvWindowSize)
+	cs.inflow.init(cc.initialStreamRecvWindowSize, cc.t.WindowUpdateThreshold)
 	cs.ID = cc.nextStreamID
 	cc.nextStreamID += 2
 	cc.streams[cs.ID] = cs
