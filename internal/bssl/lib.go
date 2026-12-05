@@ -90,10 +90,24 @@ type Lib struct {
 }
 
 var (
-	cacheMu sync.Mutex
-	libMap  = map[string]*Lib{}
-	autoLib atomic.Pointer[Lib]
+	cacheMu         sync.Mutex
+	libMap          = map[string]*Lib{}
+	autoLib         atomic.Pointer[Lib]
+	syscallArgsPool = sync.Pool{New: func() any { return new([5]uintptr) }}
 )
+
+// callC avoids the per-call backing-array allocation incurred by an inline
+// variadic purego.SyscallN call. The pooled buffer is safe to reuse because
+// SyscallN copies arguments into its own call frame before entering C.
+func callC(fn uintptr, n int, a1, a2, a3, a4, a5 uintptr) (r1, r2, err uintptr) {
+	argsPtr := syscallArgsPool.Get().(*[5]uintptr)
+	args := argsPtr[:]
+	args[0], args[1], args[2], args[3], args[4] = a1, a2, a3, a4, a5
+	r1, r2, err = purego.SyscallN(fn, args[:n]...)
+	*argsPtr = [5]uintptr{}
+	syscallArgsPool.Put(argsPtr)
+	return r1, r2, err
+}
 
 // Load opens chrometls at the given path (or auto-discovers it when path is empty).
 // Successful auto-discovery is cached for the life of the process.
@@ -393,7 +407,7 @@ func (l *Lib) ConnSetTrustAnchors(conn uintptr, data []byte) int32 {
 }
 
 func (l *Lib) ConnHandshake(conn uintptr) int32 {
-	r, _, _ := purego.SyscallN(l.connHandshakeAddr, conn)
+	r, _, _ := callC(l.connHandshakeAddr, 1, conn, 0, 0, 0, 0)
 	return int32(uint32(r))
 }
 
@@ -442,7 +456,7 @@ func (l *Lib) ConnBioWrite(conn uintptr, wireIn []byte) int32 {
 	if len(wireIn) == 0 {
 		return 0
 	}
-	r, _, _ := purego.SyscallN(l.connBioWriteAddr, conn, slicePtr(wireIn), uintptr(len(wireIn)))
+	r, _, _ := callC(l.connBioWriteAddr, 3, conn, slicePtr(wireIn), uintptr(len(wireIn)), 0, 0)
 	runtime.KeepAlive(wireIn)
 	return int32(uint32(r))
 }
@@ -451,13 +465,13 @@ func (l *Lib) ConnBioRead(conn uintptr, wireOut []byte) int32 {
 	if len(wireOut) == 0 {
 		return 0
 	}
-	r, _, _ := purego.SyscallN(l.connBioReadAddr, conn, slicePtr(wireOut), uintptr(len(wireOut)))
+	r, _, _ := callC(l.connBioReadAddr, 3, conn, slicePtr(wireOut), uintptr(len(wireOut)), 0, 0)
 	runtime.KeepAlive(wireOut)
 	return int32(uint32(r))
 }
 
 func (l *Lib) ConnBioPending(conn uintptr) int32 {
-	r, _, _ := purego.SyscallN(l.connBioPendingAddr, conn)
+	r, _, _ := callC(l.connBioPendingAddr, 1, conn, 0, 0, 0, 0)
 	return int32(uint32(r))
 }
 
@@ -465,7 +479,7 @@ func (l *Lib) ConnRead(conn uintptr, plainOut []byte) int32 {
 	if len(plainOut) == 0 {
 		return 0
 	}
-	r, _, _ := purego.SyscallN(l.connReadAddr, conn, slicePtr(plainOut), uintptr(len(plainOut)))
+	r, _, _ := callC(l.connReadAddr, 3, conn, slicePtr(plainOut), uintptr(len(plainOut)), 0, 0)
 	runtime.KeepAlive(plainOut)
 	return int32(uint32(r))
 }
@@ -477,8 +491,9 @@ func (l *Lib) ConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, b
 	if len(wireIn) > int(connReadIOConsumedMask) {
 		wireIn = wireIn[:connReadIOConsumedMask]
 	}
-	r1, r2, _ := purego.SyscallN(
+	r1, r2, _ := callC(
 		l.connReadIOAddr,
+		5,
 		conn,
 		slicePtr(wireIn),
 		uintptr(len(wireIn)),
@@ -506,7 +521,7 @@ func (l *Lib) ConnWrite(conn uintptr, plainIn []byte) int32 {
 	if len(plainIn) == 0 {
 		return 0
 	}
-	r, _, _ := purego.SyscallN(l.connWriteAddr, conn, slicePtr(plainIn), uintptr(len(plainIn)))
+	r, _, _ := callC(l.connWriteAddr, 3, conn, slicePtr(plainIn), uintptr(len(plainIn)), 0, 0)
 	runtime.KeepAlive(plainIn)
 	return int32(uint32(r))
 }
@@ -515,8 +530,9 @@ func (l *Lib) ConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte
 	if len(plainIn) == 0 || len(wireOut) == 0 {
 		return 0, nil
 	}
-	r1, r2, _ := purego.SyscallN(
+	r1, r2, _ := callC(
 		l.connWriteBioAddr,
+		5,
 		conn,
 		slicePtr(plainIn),
 		uintptr(len(plainIn)),
@@ -574,13 +590,13 @@ func (l *Lib) ConnDidResume(conn uintptr) bool {
 }
 
 func (l *Lib) ConnTakeSession(conn uintptr) []byte {
-	r, _, _ := purego.SyscallN(l.connTakeSessionAddr, conn, 0, 0)
+	r, _, _ := callC(l.connTakeSessionAddr, 3, conn, 0, 0, 0, 0)
 	need := int32(uint32(r))
 	if need <= 0 {
 		return nil
 	}
 	buf := make([]byte, need)
-	r, _, _ = purego.SyscallN(l.connTakeSessionAddr, conn, slicePtr(buf), uintptr(len(buf)))
+	r, _, _ = callC(l.connTakeSessionAddr, 3, conn, slicePtr(buf), uintptr(len(buf)), 0, 0)
 	got := int32(uint32(r))
 	runtime.KeepAlive(buf)
 	if got <= 0 {
