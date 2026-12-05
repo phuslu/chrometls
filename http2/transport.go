@@ -22,6 +22,7 @@ import (
 	"log"
 	"math"
 	"math/bits"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -306,6 +307,8 @@ type clientStream struct {
 	bufPipe       pipe // buffered pipe with the flow-controlled response payload
 	requestedGzip bool
 	isHead        bool
+
+	experimentalPaddingFrames int
 
 	abortOnce sync.Once
 	abort     chan struct{} // closed to signal stream should end immediately
@@ -1622,6 +1625,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 	hasContentLen := remainLen != -1
 
 	maxFrameSize := cc.maxDataFrameSize()
+	padding := cs.dataPaddingPolicy(req, maxFrameSize)
 
 	// Scratch buffer for reading into & writing from.
 	scratchLen := cs.frameScratchBufferLen(maxFrameSize)
@@ -1676,18 +1680,41 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 		remain := buf[:n]
 		for len(remain) > 0 && err == nil {
 			var allowed int32
-			allowed, err = cs.awaitFlowControl(len(remain), maxFrameSize)
+			maxBytes := len(remain)
+			if padding != nil && cs.experimentalPaddingFrames < padding.firstFrames {
+				maxBytes = min(maxBytes, padding.chunkSize())
+			}
+			allowed, err = cs.awaitFlowControl(maxBytes, maxFrameSize)
 			if err != nil {
 				return err
 			}
-			cc.wmu.Lock()
 			data := remain[:allowed]
 			remain = remain[allowed:]
 			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
+			var pad []byte
+			if padding != nil && cs.experimentalPaddingFrames < padding.firstFrames {
+				maxPad := min(padding.maxPadding, maxFrameSize-1-len(data))
+				if maxPad > 0 {
+					desiredPad := mrand.IntN(maxPad + 1)
+					if desiredPad > 0 {
+						padFlow, err := cs.awaitFlowControl(1+desiredPad, maxFrameSize)
+						if err != nil {
+							return err
+						}
+						// A zero-length non-nil slice still writes the one-byte
+						// Pad Length field and consumes the reserved flow token.
+						pad = make([]byte, padFlow-1)
+					}
+				}
+			}
+			cc.wmu.Lock()
 			if len(data) > 0 {
 				cc.maybeWritePrefacePingLocked()
 			}
-			err = cc.fr.WriteData(cs.ID, sentEnd, data)
+			err = cc.fr.WriteDataPadded(cs.ID, sentEnd, data, pad)
+			if err == nil && padding != nil && cs.experimentalPaddingFrames < padding.firstFrames {
+				cs.experimentalPaddingFrames++
+			}
 			if err == nil {
 				// TODO(bradfitz): this flush is for latency, not bandwidth.
 				// Most requests won't need this. Make this opt-in or
@@ -1743,6 +1770,44 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 		err = ferr
 	}
 	return err
+}
+
+type normalizedDataPaddingPolicy struct {
+	firstFrames int
+	minChunk    int
+	maxChunk    int
+	maxPadding  int
+}
+
+func (p *normalizedDataPaddingPolicy) chunkSize() int {
+	return p.minChunk + mrand.IntN(p.maxChunk-p.minChunk+1)
+}
+
+func (cs *clientStream) dataPaddingPolicy(req *http.Request, maxFrameSize int) *normalizedDataPaddingPolicy {
+	policy := cs.cc.t.ExperimentalDataPadding
+	if req.Method != http.MethodConnect || policy == nil || policy.FirstFrames <= 0 {
+		return nil
+	}
+	minChunk := policy.MinChunkSize
+	if minChunk <= 0 {
+		minChunk = 100
+	}
+	maxChunk := policy.MaxChunkSize
+	if maxChunk <= 0 {
+		maxChunk = 1400
+	}
+	minChunk = max(1, min(minChunk, maxFrameSize))
+	maxChunk = max(1, min(maxChunk, maxFrameSize))
+	if minChunk > maxChunk {
+		minChunk, maxChunk = maxChunk, minChunk
+	}
+	maxPadding := max(0, min(policy.MaxPaddingSize, 255))
+	return &normalizedDataPaddingPolicy{
+		firstFrames: policy.FirstFrames,
+		minChunk:    minChunk,
+		maxChunk:    maxChunk,
+		maxPadding:  maxPadding,
+	}
 }
 
 // awaitFlowControl waits for [1, min(maxBytes, frameSize)] flow

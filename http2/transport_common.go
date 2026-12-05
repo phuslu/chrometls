@@ -65,6 +65,13 @@ type Transport struct {
 	// This field is ignored when DisableChromeFingerprint is true.
 	DefaultRequestPriority RequestPriority
 
+	// ExperimentalDataPadding randomizes the first DATA frames of CONNECT
+	// request bodies without requiring server support. The frames remain valid
+	// HTTP/2 and standard peers discard the padding before exposing request
+	// body bytes. This changes the Chrome fingerprint and is intended for
+	// experiments with client-only TLS-in-TLS traffic shaping.
+	ExperimentalDataPadding *DataPaddingPolicy
+
 	// DialTLSContext specifies an optional dial function with context for
 	// creating TLS connections for requests.
 	//
@@ -246,6 +253,22 @@ type Transport struct {
 
 	// Internal state, differs between wrapped and non-wrapped implementations.
 	transportInternal
+}
+
+// DataPaddingPolicy configures client-only fragmentation and HTTP/2 DATA frame
+// padding for the first CONNECT request-body frames on a stream.
+type DataPaddingPolicy struct {
+	// FirstFrames is the number of initial nonzero DATA frames to shape.
+	FirstFrames int
+
+	// MinChunkSize and MaxChunkSize bound the request-body bytes carried by
+	// each shaped DATA frame. Zero values default to 100 and 1400 bytes.
+	MinChunkSize int
+	MaxChunkSize int
+
+	// MaxPaddingSize bounds standard HTTP/2 DATA padding per shaped frame.
+	// The protocol limit is 255. Zero disables padding but keeps fragmentation.
+	MaxPaddingSize int
 }
 
 var (
