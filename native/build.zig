@@ -53,6 +53,12 @@ const cross_targets = [_]CrossTarget{
                 .has_v7,
                 .vfp3d16,
             }),
+            .cpu_features_sub = std.Target.arm.featureSet(&.{
+                .neon,
+                .neon_fpmovs,
+                .neonfp,
+                .splat_vfp_neon,
+            }),
         },
     },
     .{
@@ -137,6 +143,7 @@ const brotli_srcs = [_][]const u8{
 // snapshot. Follow the dependency review gate in native/chrome_tls.cc.
 const bssl_root = "../naiveproxy/src/third_party/boringssl/src";
 const brotli_root = "../naiveproxy/src/third_party/brotli";
+const embedded_dir = "../internal/bssl";
 
 fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
     const builtin = @import("builtin");
@@ -334,9 +341,11 @@ pub fn build(b: *std.Build) !void {
         std.builtin.Optimize,
         "small",
     )) .small else .ReleaseSmall;
-    const optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = preferred_optimize,
-    });
+    const optimize = b.option(
+        std.builtin.Optimize,
+        "optimize",
+        "Optimization mode (default: size-optimized release)",
+    ) orelse preferred_optimize;
     const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
     // Zig 0.17 renamed optimize enum tags to lowercase; compare by tag name so
     // this file continues to work with both old and new std.Build APIs.
@@ -362,19 +371,29 @@ pub fn build(b: *std.Build) !void {
 
     // Cross-compilation steps for all bundled native library targets.
     const all_step = b.step("all", "Cross-compile libchrometls for all bundled platforms");
+    const embed_step = b.step(
+        "embed",
+        "Build all bundled platforms and refresh the libraries embedded by internal/bssl",
+    );
+    const embedded_sources = b.addUpdateSourceFiles();
+    embed_step.dependOn(&embedded_sources.step);
+    embed_step.dependOn(all_step);
 
     for (cross_targets) |ct| {
         const resolved = b.resolveTargetQuery(ct.query);
         const cross_lib = try buildChromeTLSLib(b, resolved, optimize, srcs, no_asm, strip);
-        const sub_dir = b.fmt("lib/{s}", .{ct.name});
         const install = b.addInstallFileWithDir(
             cross_lib.getEmittedBin(),
-            .{ .custom = sub_dir },
+            .{ .custom = "lib" },
             ct.artifact,
         );
 
         const plat_step = b.step(ct.name, b.fmt("Cross-compile libchrometls for {s}", .{ct.name}));
         plat_step.dependOn(&install.step);
         all_step.dependOn(&install.step);
+        embedded_sources.addCopyFileToSource(
+            cross_lib.getEmittedBin(),
+            b.pathJoin(&.{ embedded_dir, ct.artifact }),
+        );
     }
 }

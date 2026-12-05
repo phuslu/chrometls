@@ -189,10 +189,32 @@ architecture. On Linux it is loaded from a sealed `memfd` through
 `memfd` loading is unavailable, it falls back to a file in the user's cache
 directory that is verified by SHA-256.
 
-To rebuild all bundled native libraries and refresh the embedded copies:
+The native libraries are built with Zig from the `native` directory. Build the
+host library:
 
 ```sh
-python3 native/build.py --embed
+cd native
+zig build
+```
+
+Build every bundled cross-compilation target:
+
+```sh
+zig build all
+```
+
+All artifacts are written flat into `native/zig-out/lib/` using the
+platform-qualified name `chrometls-<os>-<arch>.<ext>`. A single target can also
+be built with its named step, for example `zig build linux_arm64`.
+
+Builds default to size-optimized, stripped libraries. Use
+`-Doptimize=debug -Dstrip=false` when debug symbols are required.
+
+To rebuild all bundled native libraries and copy them from the build output into
+`internal/bssl/`:
+
+```sh
+zig build embed
 ```
 
 For custom deployments, override the library with `Config.LibraryPath` or
