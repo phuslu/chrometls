@@ -57,6 +57,10 @@ type EncodeHeadersParam struct {
 	// DefaultUserAgent is the User-Agent header to send when the request
 	// neither contains a User-Agent nor disables it.
 	DefaultUserAgent string
+
+	// ConnectUserAgent is the User-Agent header to send for a regular CONNECT
+	// tunnel when the request neither contains a User-Agent nor disables it.
+	ConnectUserAgent string
 }
 
 // EncodeHeadersResult is the result of EncodeHeaders.
@@ -193,10 +197,14 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 			if param.AddGzipHeader {
 				setHeaderFold(regularHeaders, "accept-encoding", "gzip")
 			}
-			// Chromium does not synthesize a User-Agent for a regular CONNECT
-			// tunnel. Callers may still provide one explicitly.
-			if !isNormalConnect && !hasHeaderFold(regularHeaders, "user-agent") {
-				setHeaderFold(regularHeaders, "user-agent", param.DefaultUserAgent)
+			if !hasHeaderFold(regularHeaders, "user-agent") {
+				userAgent := param.DefaultUserAgent
+				if req.Method == "CONNECT" {
+					userAgent = param.ConnectUserAgent
+				}
+				if userAgent != "" {
+					setHeaderFold(regularHeaders, "user-agent", userAgent)
+				}
 			}
 			if trailers != "" {
 				setHeaderFold(regularHeaders, "trailer", trailers)

@@ -72,6 +72,13 @@ type Transport struct {
 	// experiments with client-only TLS-in-TLS traffic shaping.
 	ExperimentalDataPadding *DataPaddingPolicy
 
+	// DefaultConnectUserAgent is sent on regular CONNECT requests when the
+	// caller does not set User-Agent. An empty value selects the Chrome 154
+	// user agent for the current platform. Set User-Agent to an explicit empty
+	// value on a request to omit the header. This field applies only when
+	// Chrome fingerprinting is enabled.
+	DefaultConnectUserAgent string
+
 	// DialTLSContext specifies an optional dial function with context for
 	// creating TLS connections for requests.
 	//

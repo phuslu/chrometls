@@ -121,6 +121,10 @@ The zero value of `DefaultRequestPriority` selects Chromium's
 `RequestPriorityLowest`. Setting HIGHEST changes the fingerprint and is not the
 Chromium default.
 
+Regular CONNECT requests receive a platform-specific Chrome 154 user agent by
+default. `Transport.DefaultConnectUserAgent` overrides it; an explicit empty
+`User-Agent` header disables it for one request.
+
 ```go
 ctx := http2.WithRequestOptions(req.Context(), http2.RequestOptions{
 	HeaderOrder: []string{

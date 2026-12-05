@@ -6,12 +6,36 @@ package http2
 
 import (
 	"context"
+	"runtime"
 	"sync"
 )
 
 // ChromeFingerprintVersion is the Chromium version whose HTTP/2 wire behavior
 // is implemented by the default client profile.
 const ChromeFingerprintVersion = "154.0.8037.49"
+
+const chromeUserAgentVersion = "154.0.0.0"
+
+func defaultChromeConnectUserAgent() string {
+	var platform string
+	switch runtime.GOOS {
+	case "darwin":
+		platform = "Macintosh; Intel Mac OS X 10_15_7"
+	case "windows":
+		platform = "Windows NT 10.0; Win64; x64"
+	default:
+		switch runtime.GOARCH {
+		case "arm64":
+			platform = "X11; Linux aarch64"
+		case "386", "amd64":
+			platform = "X11; Linux x86_64"
+		default:
+			platform = "X11; Linux " + runtime.GOARCH
+		}
+	}
+	return "Mozilla/5.0 (" + platform + ") AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/" + chromeUserAgentVersion + " Safari/537.36"
+}
 
 // Chromium 154.0.8037.49 HTTP/2 defaults.
 const (

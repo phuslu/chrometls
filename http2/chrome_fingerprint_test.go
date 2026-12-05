@@ -188,7 +188,7 @@ func TestChromeRequestHeaderOrder(t *testing.T) {
 	}
 
 	var names []string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
 		names = append(names, name)
 	}); err != nil {
 		t.Fatal(err)
@@ -223,7 +223,7 @@ func TestChromeCustomRequestHeaderOrder(t *testing.T) {
 	}))
 
 	var names []string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
 		names = append(names, name)
 	}); err != nil {
 		t.Fatal(err)
@@ -244,7 +244,7 @@ func TestChromeGeneratedHeaderOrder(t *testing.T) {
 	}
 
 	var names []string
-	if _, err := encodeRequestHeaders(req, true, 0, true, func(name, _ string) {
+	if _, err := encodeRequestHeaders(req, true, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
 		names = append(names, name)
 	}); err != nil {
 		t.Fatal(err)
@@ -272,7 +272,7 @@ func TestChromeConnectPseudoHeaderOrder(t *testing.T) {
 	}
 
 	var names []string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
 		names = append(names, name)
 	}); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 	}
 
 	var names []string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
 		names = append(names, name)
 	}); err != nil {
 		t.Fatal(err)
@@ -305,7 +305,7 @@ func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 	}
 }
 
-func TestChromeConnectOmitsSyntheticHeaders(t *testing.T) {
+func TestChromeConnectDefaultUserAgent(t *testing.T) {
 	req := &http.Request{
 		Method: "CONNECT",
 		URL:    &url.URL{Host: "example.com:443"},
@@ -313,16 +313,56 @@ func TestChromeConnectOmitsSyntheticHeaders(t *testing.T) {
 	}
 
 	headers := make(map[string][]string)
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
 		headers[name] = append(headers[name], value)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := headers["user-agent"]; len(got) != 0 {
-		t.Fatalf("CONNECT user-agent = %q, want none", got)
+	if got := headers["user-agent"]; len(got) != 1 || !strings.Contains(got[0], "Chrome/154.0.0.0") {
+		t.Fatalf("CONNECT user-agent = %q, want Chrome 154", got)
 	}
 	if got := headers["accept-encoding"]; len(got) != 0 {
 		t.Fatalf("CONNECT accept-encoding = %q, want none", got)
+	}
+}
+
+func TestChromeConnectCanDisableUserAgent(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Host: "example.com:443"},
+		Header: http.Header{"User-Agent": {""}},
+	}
+
+	var userAgent []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
+		if name == "user-agent" {
+			userAgent = append(userAgent, value)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(userAgent) != 0 {
+		t.Fatalf("CONNECT user-agent = %q, want omitted", userAgent)
+	}
+}
+
+func TestChromeConnectCustomUserAgent(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Host: "example.com:443"},
+		Header: http.Header{},
+	}
+
+	var userAgent string
+	if _, err := encodeRequestHeaders(req, false, 0, true, "Chrome/154 custom", func(name, value string) {
+		if name == "user-agent" {
+			userAgent = value
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := userAgent, "Chrome/154 custom"; got != want {
+		t.Fatalf("CONNECT user-agent = %q, want %q", got, want)
 	}
 }
 
@@ -334,7 +374,7 @@ func TestChromeConnectPreservesExplicitUserAgent(t *testing.T) {
 	}
 
 	var userAgent string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
 		if name == "user-agent" {
 			userAgent = value
 		}
@@ -354,14 +394,14 @@ func TestChromeExtendedConnectGetsDefaultUserAgent(t *testing.T) {
 	}
 
 	var userAgent string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
 		if name == "user-agent" {
 			userAgent = value
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := userAgent, defaultUserAgent; got != want {
+	if got, want := userAgent, defaultChromeConnectUserAgent(); got != want {
 		t.Fatalf("extended CONNECT user-agent = %q, want %q", got, want)
 	}
 }
@@ -374,7 +414,7 @@ func TestChromeCookieCrumbs(t *testing.T) {
 	}
 
 	var fields []string
-	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
 		if name == "cookie" {
 			fields = append(fields, name+"="+value)
 		}
