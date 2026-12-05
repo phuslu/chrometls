@@ -1,4 +1,4 @@
-//go:build linux && arm
+//go:build linux && arm && arm.7
 
 #include "textflag.h"
 #include "go_asm.h"

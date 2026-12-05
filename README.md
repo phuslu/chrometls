@@ -18,6 +18,9 @@ Supported platforms are:
 - Windows amd64 / arm64
 
 For Linux ARM builds, set `GOOS=linux GOARCH=arm GOARM=7`.
+GOARM=5 and GOARM=6 builds compile, but do not embed the ARMv7 native library;
+`Init` and `Dial` return a load error unless a compatible library is supplied
+explicitly.
 
 ## Install
 
@@ -85,6 +88,18 @@ conn, err := dialer.DialContext(ctx, "tcp", "example.com:443")
 Call `Close` when the dialer is no longer needed. Existing connections remain
 valid after the dialer is closed.
 
+To validate native-library loading during process startup, call `Init` before
+serving traffic:
+
+```go
+if err := dialer.Init(); err != nil {
+	log.Fatalf("initialize chrometls: %v", err)
+}
+```
+
+`Init` is idempotent and shares the same native library and `SSL_CTX` used by
+subsequent dials.
+
 ## Standard net/http
 
 For HTTP/1.1, use `DialContext` as `http.Transport.DialTLSContext`:
@@ -144,6 +159,25 @@ resp, err := client.Get("https://www.google.com/")
 ```
 
 HTTP/2 framing is handled by the repository's fork of Go's HTTP/2 implementation.
+
+When using `http2.Transport` directly, `ResponseHeaderTimeout` limits how long
+an active stream waits for response headers. The receive flow-control windows
+can also be selected without creating a wrapper `http.Transport`:
+
+```go
+transport := &http2.Transport{
+	DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, addr)
+	},
+	ResponseHeaderTimeout:         15 * time.Second,
+	MaxReceiveBufferPerConnection: 15 << 20,
+	MaxReceiveBufferPerStream:     6 << 20,
+}
+```
+
+All three fields are optional. Zero values retain the active profile defaults.
+Changing either receive-window field changes the default Chrome HTTP/2
+fingerprint; `ResponseHeaderTimeout` does not.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
 `github.com/phuslu/chrometls/http2`. Its client transport uses the pinned
@@ -250,6 +284,13 @@ architecture. On Linux it is loaded from a sealed `memfd` through
 `/proc/self/fd`, avoiding an executable file in the cache or `tmpfs`. If
 `memfd` loading is unavailable, it falls back to a file in the user's cache
 directory that is verified by SHA-256.
+
+`CGO_ENABLED=0` removes the need for a C compiler, but the process still loads
+a native shared object through the host dynamic loader and libc. The bundled
+Linux artifacts target glibc 2.17 or newer and are not known to support musl
+directly. Kernels before 6.3 automatically retry `memfd_create` without
+`MFD_EXEC`. If `/proc` is unavailable or cache fallback is required, use an
+executable `CHROMETLS_CACHE_DIR`; a `noexec` mount causes loading to fail.
 
 The Go loader and platform-specific embedding files are kept as flat `bssl_*`
 files in the repository root. Their package-level symbols are unexported so the
