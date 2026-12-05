@@ -1313,8 +1313,7 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	cs.sentHeaders = true
 	var priority PriorityParam
 	if !cc.t.DisableChromeFingerprint {
-		opts := requestOptionsFromContext(ctx)
-		priority = cc.priorityDeps.onStreamCreation(cs.ID, opts.Priority)
+		priority = cc.priorityDeps.onStreamCreation(cs.ID, cc.t.requestPriority(ctx))
 	}
 	err = cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs, priority)
 	traceWroteHeaders(cs.trace)

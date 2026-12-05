@@ -180,6 +180,9 @@ Changing either receive-window field changes the default Chrome HTTP/2
 fingerprint; `ResponseHeaderTimeout` does not. In Chrome fingerprint mode,
 DATA payloads are capped at 16375 bytes so each DATA frame and its 9-byte
 header fit in one TLS record, matching Chromium's `kMaxSpdyFrameChunkSize`.
+`DefaultRequestPriority` exposes the transport-wide RFC 7540 priority; its zero
+value keeps Chromium's `LOWEST`, while per-request `RequestOptions.Priority`
+takes precedence.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
 `github.com/phuslu/chrometls/http2`. Its client transport uses the pinned
