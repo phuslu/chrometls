@@ -205,6 +205,13 @@ func (c *Conn) Handshake() error {
 }
 
 // HandshakeContext runs the Chrome TLS handshake, honoring ctx cancellation/deadline.
+// It does not modify the underlying connection's read or write deadline.
+//
+// The provided Context must be non-nil. If the context is canceled before the
+// handshake completes, HandshakeContext closes the underlying network
+// connection, returns ctx.Err(), and permanently marks the handshake as failed.
+// Callers should still call Close to release native resources. Once the
+// handshake has completed, cancellation of the context has no effect.
 func (c *Conn) HandshakeContext(ctx context.Context) error {
 	if c.handshakeDone.Load() {
 		return c.handshakeErr
@@ -215,31 +222,24 @@ func (c *Conn) HandshakeContext(ctx context.Context) error {
 		return c.handshakeErr
 	}
 
-	var cancelErr atomic.Value
 	var stopCancel func() bool
-	var doneCh chan struct{}
+	var cancelDone chan struct{}
 	if ctx.Done() != nil {
-		doneCh = make(chan struct{})
+		cancelDone = make(chan struct{})
 		stopCancel = context.AfterFunc(ctx, func() {
-			cancelErr.Store(ctx.Err())
-			_ = c.rawConn.SetDeadline(time.Now())
-			close(doneCh)
+			// net.Conn does not expose existing deadlines, so a temporary
+			// deadline cannot be restored reliably. Closing the connection
+			// interrupts blocked I/O without overwriting user-set deadlines.
+			_ = c.rawConn.Close()
+			close(cancelDone)
 		})
 	}
 
 	err := c.doHandshakeLocked()
 
-	if stopCancel != nil {
-		if !stopCancel() {
-			<-doneCh
-			if ce, ok := cancelErr.Load().(error); ok && ce != nil && err != nil {
-				err = ce
-			}
-		}
-		// Reset deadline only if handshake succeeded; on error caller closes conn.
-		if err == nil {
-			_ = c.rawConn.SetDeadline(time.Time{})
-		}
+	if stopCancel != nil && !stopCancel() {
+		<-cancelDone
+		err = ctx.Err()
 	}
 
 	c.handshakeErr = err

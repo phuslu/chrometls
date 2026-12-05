@@ -852,6 +852,144 @@ func TestReadDeadlineAndContextCancel(t *testing.T) {
 	}
 }
 
+type deadlineRecordingConn struct {
+	net.Conn
+
+	mu            sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
+	closed        bool
+}
+
+func (c *deadlineRecordingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	c.writeDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineRecordingConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *deadlineRecordingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *deadlineRecordingConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *deadlineRecordingConn) deadlines() (time.Time, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readDeadline, c.writeDeadline
+}
+
+func (c *deadlineRecordingConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func TestHandshakeContextPreservesDeadlines(t *testing.T) {
+	pki := newTestPKI(t, "deadline-preserved.example")
+	clientRaw, serverRaw := net.Pipe()
+	tracked := &deadlineRecordingConn{Conn: clientRaw}
+	defer tracked.Close()
+	defer serverRaw.Close()
+
+	dialer := &Dialer{}
+	defer dialer.Close()
+	client, err := dialer.Client(tracked, &Config{
+		ServerName: "deadline-preserved.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- tls.Server(serverRaw, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			NextProtos:   []string{"http/1.1"},
+		}).Handshake()
+	}()
+
+	readDeadline := time.Now().Add(time.Minute)
+	writeDeadline := time.Now().Add(2 * time.Minute)
+	if err := client.SetReadDeadline(readDeadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetWriteDeadline(writeDeadline); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := client.HandshakeContext(ctx); err != nil {
+		t.Fatalf("HandshakeContext failed: %v", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server handshake failed: %v", err)
+	}
+
+	gotRead, gotWrite := tracked.deadlines()
+	if !gotRead.Equal(readDeadline) {
+		t.Fatalf("read deadline = %v, want %v", gotRead, readDeadline)
+	}
+	if !gotWrite.Equal(writeDeadline) {
+		t.Fatalf("write deadline = %v, want %v", gotWrite, writeDeadline)
+	}
+}
+
+func TestHandshakeContextCancellationClosesConn(t *testing.T) {
+	pki := newTestPKI(t, "handshake-cancel.example")
+	clientRaw, serverRaw := net.Pipe()
+	tracked := &deadlineRecordingConn{Conn: clientRaw}
+	defer tracked.Close()
+	defer serverRaw.Close()
+
+	dialer := &Dialer{}
+	defer dialer.Close()
+	client, err := dialer.Client(tracked, &Config{
+		ServerName: "handshake-cancel.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := client.HandshakeContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("HandshakeContext error = %v, want context.DeadlineExceeded", err)
+	}
+	if !tracked.isClosed() {
+		t.Fatal("underlying connection was not closed after handshake cancellation")
+	}
+	if err := client.HandshakeContext(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second HandshakeContext error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
 func TestStdlibHTTPTransportIntegration(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("hello from chrome tls"))
