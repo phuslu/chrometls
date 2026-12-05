@@ -2,13 +2,13 @@
 """Build libchrometls shared library from naiveproxy's BoringSSL + Brotli.
 
 Supports cross-compilation via `zig cc` / `zig c++` for:
-  - linux_amd64  (x86_64-linux-gnu.2.17  -> libchrometls.so)
-  - linux_arm64  (aarch64-linux-gnu.2.17 -> libchrometls.so)
-  - linux_arm    (arm-linux.2.17-gnueabihf, GOARM=7 -> libchrometls.so)
-  - darwin_amd64 (x86_64-macos.11.0      -> libchrometls.dylib)
-  - darwin_arm64 (aarch64-macos.11.0     -> libchrometls.dylib)
-  - windows_amd64 (x86_64-windows-gnu    -> chrometls.dll)
-  - windows_arm64 (aarch64-windows-gnu   -> chrometls.dll)
+  - linux_amd64   (x86_64-linux-gnu.2.17   -> chrometls-linux-amd64.so)
+  - linux_arm64   (aarch64-linux-gnu.2.17  -> chrometls-linux-arm64.so)
+  - linux_arm     (arm-linux.2.17-gnueabihf, GOARM=7 -> chrometls-linux-arm.so)
+  - darwin_amd64  (x86_64-macos.11.0       -> chrometls-darwin-amd64.dylib)
+  - darwin_arm64  (aarch64-macos.11.0      -> chrometls-darwin-arm64.dylib)
+  - windows_amd64 (x86_64-windows-gnu      -> chrometls-windows-amd64.dll)
+  - windows_arm64 (aarch64-windows-gnu     -> chrometls-windows-arm64.dll)
 
 Falls back to system `cc` / `c++` for native host builds when `zig` is absent.
 """
@@ -38,31 +38,31 @@ PLATFORMS = {
         "zig_target": "x86_64-linux-gnu.2.17",
         "extra_flags": [],
         "os": "linux",
-        "filename": "libchrometls.so",
+        "filename": "chrometls-linux-amd64.so",
     },
     "linux_arm64": {
         "zig_target": "aarch64-linux-gnu.2.17",
         "extra_flags": [],
         "os": "linux",
-        "filename": "libchrometls.so",
+        "filename": "chrometls-linux-arm64.so",
     },
     "linux_arm": {
         "zig_target": "arm-linux.2.17-gnueabihf",
         "extra_flags": [],
         "os": "linux",
-        "filename": "libchrometls.so",
+        "filename": "chrometls-linux-arm.so",
     },
     "darwin_amd64": {
         "zig_target": "x86_64-macos.11.0",
         "extra_flags": ["-DTARGET_OS_OSX=1", "-DOPENSSL_MACOS"],
         "os": "darwin",
-        "filename": "libchrometls.dylib",
+        "filename": "chrometls-darwin-amd64.dylib",
     },
     "darwin_arm64": {
         "zig_target": "aarch64-macos.11.0",
         "extra_flags": ["-mcpu=apple_m1", "-DTARGET_OS_OSX=1", "-DOPENSSL_MACOS"],
         "os": "darwin",
-        "filename": "libchrometls.dylib",
+        "filename": "chrometls-darwin-arm64.dylib",
     },
     "windows_amd64": {
         "zig_target": "x86_64-windows-gnu",
@@ -72,7 +72,7 @@ PLATFORMS = {
             "-D_CRT_SECURE_NO_WARNINGS",
         ],
         "os": "windows",
-        "filename": "chrometls.dll",
+        "filename": "chrometls-windows-amd64.dll",
     },
     "windows_arm64": {
         "zig_target": "aarch64-windows-gnu",
@@ -82,7 +82,7 @@ PLATFORMS = {
             "-D_CRT_SECURE_NO_WARNINGS",
         ],
         "os": "windows",
-        "filename": "chrometls.dll",
+        "filename": "chrometls-windows-arm64.dll",
     },
 }
 

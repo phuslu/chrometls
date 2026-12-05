@@ -4,7 +4,7 @@ package bssl
 
 import _ "embed"
 
-//go:embed libchrometls_darwin_amd64.dylib
+//go:embed chrometls-darwin-amd64.dylib
 var embeddedLibrary []byte
 
 func embeddedLibraryData() ([]byte, string, error) {

@@ -4,7 +4,7 @@ package bssl
 
 import _ "embed"
 
-//go:embed libchrometls_linux_arm64.so
+//go:embed chrometls-linux-arm64.so
 var embeddedLibrary []byte
 
 func embeddedLibraryData() ([]byte, string, error) {

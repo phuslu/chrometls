@@ -64,7 +64,7 @@ type Config struct {
 	// ClientSessionCache enables TLS session resumption across connections.
 	ClientSessionCache SessionCache
 
-	// LibraryPath explicitly specifies the path to libchrometls.so/.dylib/.dll.
+	// LibraryPath explicitly specifies the path to the chrometls shared library.
 	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir,
 	// ./internal/bssl/lib, the platform-specific embedded library, and OS paths.
 	LibraryPath string

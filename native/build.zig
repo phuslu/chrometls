@@ -13,12 +13,14 @@ const TargetSources = struct {
 
 const CrossTarget = struct {
     name: []const u8,
+    artifact: []const u8,
     query: std.Target.Query,
 };
 
 const cross_targets = [_]CrossTarget{
     .{
         .name = "linux_amd64",
+        .artifact = "chrometls-linux-amd64.so",
         .query = .{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
@@ -28,6 +30,7 @@ const cross_targets = [_]CrossTarget{
     },
     .{
         .name = "linux_arm64",
+        .artifact = "chrometls-linux-arm64.so",
         .query = .{
             .cpu_arch = .aarch64,
             .os_tag = .linux,
@@ -37,6 +40,7 @@ const cross_targets = [_]CrossTarget{
     },
     .{
         .name = "linux_arm",
+        .artifact = "chrometls-linux-arm.so",
         .query = .{
             .cpu_arch = .arm,
             .os_tag = .linux,
@@ -53,6 +57,7 @@ const cross_targets = [_]CrossTarget{
     },
     .{
         .name = "darwin_amd64",
+        .artifact = "chrometls-darwin-amd64.dylib",
         .query = .{
             .cpu_arch = .x86_64,
             .os_tag = .macos,
@@ -61,6 +66,7 @@ const cross_targets = [_]CrossTarget{
     },
     .{
         .name = "darwin_arm64",
+        .artifact = "chrometls-darwin-arm64.dylib",
         .query = .{
             .cpu_arch = .aarch64,
             .os_tag = .macos,
@@ -72,6 +78,7 @@ const cross_targets = [_]CrossTarget{
     },
     .{
         .name = "windows_amd64",
+        .artifact = "chrometls-windows-amd64.dll",
         .query = .{
             .cpu_arch = .x86_64,
             .os_tag = .windows,
@@ -80,6 +87,7 @@ const cross_targets = [_]CrossTarget{
     },
     .{
         .name = "windows_arm64",
+        .artifact = "chrometls-windows-arm64.dll",
         .query = .{
             .cpu_arch = .aarch64,
             .os_tag = .windows,
@@ -308,9 +316,11 @@ pub fn build(b: *std.Build) !void {
         const resolved = b.resolveTargetQuery(ct.query);
         const cross_lib = try buildChromeTLSLib(b, resolved, optimize, srcs, no_asm, strip);
         const sub_dir = b.fmt("lib/{s}", .{ct.name});
-        const install = b.addInstallArtifact(cross_lib, .{
-            .dest_dir = .{ .override = .{ .custom = sub_dir } },
-        });
+        const install = b.addInstallFileWithDir(
+            cross_lib.getEmittedBin(),
+            .{ .custom = sub_dir },
+            ct.artifact,
+        );
 
         const plat_step = b.step(ct.name, b.fmt("Cross-compile libchrometls for {s}", .{ct.name}));
         plat_step.dependOn(&install.step);

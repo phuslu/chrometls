@@ -80,7 +80,7 @@ var (
 	autoLib atomic.Pointer[Lib]
 )
 
-// Load opens libchrometls at the given path (or auto-discovers it when path is empty).
+// Load opens chrometls at the given path (or auto-discovers it when path is empty).
 // Successful auto-discovery is cached for the life of the process.
 func Load(path string) (*Lib, error) {
 	if path == "" {

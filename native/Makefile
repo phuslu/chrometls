@@ -21,13 +21,13 @@ cross:
 # Refresh the per-platform libraries embedded by internal/bssl.
 embed: cross
 	mkdir -p $(ASSETS_DIR)
-	cp $(LIB_DIR)/linux_amd64/libchrometls.so $(ASSETS_DIR)/libchrometls_linux_amd64.so
-	cp $(LIB_DIR)/linux_arm64/libchrometls.so $(ASSETS_DIR)/libchrometls_linux_arm64.so
-	cp $(LIB_DIR)/linux_arm/libchrometls.so $(ASSETS_DIR)/libchrometls_linux_arm.so
-	cp $(LIB_DIR)/darwin_amd64/libchrometls.dylib $(ASSETS_DIR)/libchrometls_darwin_amd64.dylib
-	cp $(LIB_DIR)/darwin_arm64/libchrometls.dylib $(ASSETS_DIR)/libchrometls_darwin_arm64.dylib
-	cp $(LIB_DIR)/windows_amd64/chrometls.dll $(ASSETS_DIR)/libchrometls_windows_amd64.dll
-	cp $(LIB_DIR)/windows_arm64/chrometls.dll $(ASSETS_DIR)/libchrometls_windows_arm64.dll
+	cp $(LIB_DIR)/linux_amd64/chrometls-linux-amd64.so $(ASSETS_DIR)/chrometls-linux-amd64.so
+	cp $(LIB_DIR)/linux_arm64/chrometls-linux-arm64.so $(ASSETS_DIR)/chrometls-linux-arm64.so
+	cp $(LIB_DIR)/linux_arm/chrometls-linux-arm.so $(ASSETS_DIR)/chrometls-linux-arm.so
+	cp $(LIB_DIR)/darwin_amd64/chrometls-darwin-amd64.dylib $(ASSETS_DIR)/chrometls-darwin-amd64.dylib
+	cp $(LIB_DIR)/darwin_arm64/chrometls-darwin-arm64.dylib $(ASSETS_DIR)/chrometls-darwin-arm64.dylib
+	cp $(LIB_DIR)/windows_amd64/chrometls-windows-amd64.dll $(ASSETS_DIR)/chrometls-windows-amd64.dll
+	cp $(LIB_DIR)/windows_arm64/chrometls-windows-arm64.dll $(ASSETS_DIR)/chrometls-windows-arm64.dll
 
 # Pure Zig build (requires zig on PATH).
 zig-lib:
