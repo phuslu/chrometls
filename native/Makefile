@@ -5,6 +5,11 @@ LIB_DIR := $(BSSL_DIR)/lib
 OBJ_DIR := $(NATIVE_DIR)/.build
 ASSETS_DIR := $(BSSL_DIR)
 PYTHON ?= python3
+GO ?= go
+HOST_OS := $(shell $(GO) env GOOS)
+HOST_ARCH := $(shell $(GO) env GOARCH)
+HOST_EXT := $(if $(filter windows,$(HOST_OS)),dll,$(if $(filter darwin,$(HOST_OS)),dylib,so))
+HOST_LIB := $(LIB_DIR)/chrometls-$(HOST_OS)-$(HOST_ARCH).$(HOST_EXT)
 
 .PHONY: all lib cross embed zig-lib zig-all zig-linux-amd64 zig-linux-arm64 zig-linux-arm zig-darwin-amd64 zig-darwin-arm64 zig-windows-amd64 zig-windows-arm64 test clean
 
@@ -59,7 +64,7 @@ zig-windows-arm64:
 	cd $(NATIVE_DIR) && zig build windows_arm64 -Doptimize=ReleaseFast -p $(BSSL_DIR) $(ZIG_FLAGS)
 
 test: lib
-	cd $(ROOT_DIR) && CGO_ENABLED=0 CHROMETLS_LIB_PATH=$(LIB_DIR)/libchrometls.so go test -v -race=false ./...
+	cd $(ROOT_DIR) && CGO_ENABLED=0 CHROMETLS_LIB_PATH=$(HOST_LIB) $(GO) test -v -race=false ./...
 
 clean:
 	rm -rf $(LIB_DIR) $(OBJ_DIR) $(NATIVE_DIR)/.zig-cache $(ROOT_DIR)/.zig-cache $(ROOT_DIR)/zig-out

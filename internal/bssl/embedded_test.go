@@ -91,6 +91,20 @@ func TestBuildCandidatesSearchesPlatformArtifactInLocalDirs(t *testing.T) {
 	t.Fatalf("local directory candidates do not include %q", want)
 }
 
+func TestEmbeddedLibraryFilenameMatchesPlatformArtifact(t *testing.T) {
+	_, filename, err := embeddedLibraryData()
+	if err != nil {
+		t.Skip(err)
+	}
+	want := platformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
+	if want == "" {
+		t.Skip("platform has no named library artifact")
+	}
+	if filename != want {
+		t.Fatalf("embedded library filename = %q, want %q", filename, want)
+	}
+}
+
 func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	if os.Getenv("CHROMETLS_EMBEDDED_HELPER") == "1" {
 		lib, err := Load("")

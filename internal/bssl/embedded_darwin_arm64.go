@@ -8,5 +8,5 @@ import _ "embed"
 var embeddedLibrary []byte
 
 func embeddedLibraryData() ([]byte, string, error) {
-	return embeddedLibrary, "libchrometls.dylib", nil
+	return embeddedLibrary, "chrometls-darwin-arm64.dylib", nil
 }

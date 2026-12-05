@@ -96,6 +96,28 @@ const cross_targets = [_]CrossTarget{
     },
 };
 
+fn libraryArtifactName(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+    const target_os = switch (target.result.os.tag) {
+        .linux => "linux",
+        .macos => "darwin",
+        .windows => "windows",
+        else => @tagName(target.result.os.tag),
+    };
+    const target_arch = switch (target.result.cpu.arch) {
+        .x86_64 => "amd64",
+        .aarch64 => "arm64",
+        .arm => "arm",
+        .x86 => "386",
+        else => @tagName(target.result.cpu.arch),
+    };
+    const ext = switch (target.result.os.tag) {
+        .macos => "dylib",
+        .windows => "dll",
+        else => "so",
+    };
+    return b.fmt("chrometls-{s}-{s}.{s}", .{ target_os, target_arch, ext });
+}
+
 const brotli_srcs = [_][]const u8{
     "common/constants.c",
     "common/context.c",
@@ -279,7 +301,7 @@ fn buildChromeTLSLib(
             lib.setVersionScript(b.path("chrome_tls.map"));
         }
     } else if (is_macos) {
-        lib.install_name = "@rpath/libchrometls.dylib";
+        lib.install_name = b.fmt("@rpath/{s}", .{libraryArtifactName(b, target)});
     } else if (is_windows) {
         lib.root_module.linkSystemLibrary("ws2_32", .{});
         lib.root_module.linkSystemLibrary("advapi32", .{});
@@ -307,7 +329,12 @@ pub fn build(b: *std.Build) !void {
 
     // Default step: build for host or user-specified -Dtarget.
     const default_lib = try buildChromeTLSLib(b, target, optimize, srcs, no_asm, strip);
-    b.installArtifact(default_lib);
+    const host_install = b.addInstallFileWithDir(
+        default_lib.getEmittedBin(),
+        .{ .custom = "lib" },
+        libraryArtifactName(b, target),
+    );
+    b.getInstallStep().dependOn(&host_install.step);
 
     // Cross-compilation steps for all bundled native library targets.
     const all_step = b.step("all", "Cross-compile libchrometls for all bundled platforms");

@@ -150,15 +150,21 @@ def detect_target_arch(zig_target: str | None) -> str:
         return "amd64"
     if machine in ("aarch64", "arm64"):
         return "arm64"
+    if machine in ("i386", "i486", "i586", "i686", "x86"):
+        return "386"
+    if machine.startswith("arm"):
+        return "arm"
     return machine
 
 
-def default_filename_for_os(target_os: str) -> str:
+def platform_filename(target_os: str, target_arch: str) -> str:
     if target_os == "darwin":
-        return "libchrometls.dylib"
-    if target_os == "windows":
-        return "chrometls.dll"
-    return "libchrometls.so"
+        ext = "dylib"
+    elif target_os == "windows":
+        ext = "dll"
+    else:
+        ext = "so"
+    return f"chrometls-{target_os}-{target_arch}.{ext}"
 
 
 def compile_one(job):
@@ -271,7 +277,7 @@ def build_target(
     if is_macos:
         exp_file = NATIVE_DIR / "chrome_tls.darwin.exp"
         link_cmd += [
-            "-Wl,-install_name,@rpath/libchrometls.dylib",
+            f"-Wl,-install_name,@rpath/{platform_filename(target_os, target_arch)}",
             f"-Wl,-exported_symbols_list,{exp_file}",
             "-Wl,-S",
         ]
@@ -363,10 +369,11 @@ def main():
         return
 
     target_os = detect_target_os(args.target)
+    target_arch = detect_target_arch(args.target)
     out_path = (
         Path(args.output)
         if args.output
-        else (build_dir / default_filename_for_os(target_os))
+        else (build_dir / platform_filename(target_os, target_arch))
     )
     extra_flags = []
     if args.target and ("macos" in args.target or "darwin" in args.target):
