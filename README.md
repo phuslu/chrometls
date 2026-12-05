@@ -182,7 +182,9 @@ DATA payloads are capped at 16375 bytes so each DATA frame and its 9-byte
 header fit in one TLS record, matching Chromium's `kMaxSpdyFrameChunkSize`.
 `DefaultRequestPriority` exposes the transport-wide RFC 7540 priority; its zero
 value keeps Chromium's `LOWEST`, while per-request `RequestOptions.Priority`
-takes precedence.
+takes precedence. Regular CONNECT requests use `DefaultConnectUserAgent`, which
+defaults to a Chrome 154 user agent for the current platform. Set an explicit
+empty `User-Agent` header on the request to omit it.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
 `github.com/phuslu/chrometls/http2`. Its client transport uses the pinned

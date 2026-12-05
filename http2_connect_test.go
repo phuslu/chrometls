@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,10 @@ func TestHTTP2ConnectFullDuplex(t *testing.T) {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.ProtoMajor != 2 {
 			http.Error(w, "expected HTTP/2 CONNECT", http.StatusBadRequest)
+			return
+		}
+		if !strings.Contains(r.UserAgent(), "Chrome/154.0.0.0") {
+			http.Error(w, "expected Chrome CONNECT user agent", http.StatusBadRequest)
 			return
 		}
 		w.WriteHeader(http.StatusOK)

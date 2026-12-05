@@ -1303,7 +1303,11 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	// sent by writeRequestBody below, along with any Trailers,
 	// again in form HEADERS{1}, CONTINUATION{0,})
 	cc.hbuf.Reset()
-	res, err := encodeRequestHeaders(req, cs.requestedGzip, cc.peerMaxHeaderListSize, !cc.t.DisableChromeFingerprint, func(name, value string) {
+	connectUserAgent := cc.t.DefaultConnectUserAgent
+	if connectUserAgent == "" {
+		connectUserAgent = defaultChromeConnectUserAgent()
+	}
+	res, err := encodeRequestHeaders(req, cs.requestedGzip, cc.peerMaxHeaderListSize, !cc.t.DisableChromeFingerprint, connectUserAgent, func(name, value string) {
 		cc.writeHeader(name, value)
 	})
 	if err != nil {
@@ -1323,7 +1327,7 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	return err
 }
 
-func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, chromeFingerprint bool, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
+func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, chromeFingerprint bool, connectUserAgent string, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
 	opts := requestOptionsFromContext(req.Context())
 	headerOrder := opts.HeaderOrder
 	if chromeFingerprint && len(headerOrder) == 0 {
@@ -1341,6 +1345,7 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 		AddGzipHeader:         addGzipHeader,
 		PeerMaxHeaderListSize: peerMaxHeaderListSize,
 		DefaultUserAgent:      defaultUserAgent,
+		ConnectUserAgent:      connectUserAgent,
 		ChromeFingerprint:     chromeFingerprint,
 		HeaderOrder:           headerOrder,
 	}, headerf)
