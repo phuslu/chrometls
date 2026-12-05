@@ -214,25 +214,28 @@ runs.
 
 | Protocol | Response | Concurrency | chrometls | crypto/tls | Relative |
 |---|---:|---:|---:|---:|---:|
-| HTTP/1.1 | 1 KiB | 1 | 12.55 MB/s | 14.10 MB/s | 89% |
-| HTTP/1.1 | 1 KiB | 4 | 41.1 MB/s | 47.2 MB/s | 87% |
-| HTTP/1.1 | 1 MiB | 1 | 980 MB/s | 1009 MB/s | 97% |
-| HTTP/1.1 | 1 MiB | 4 | 2428 MB/s | 2650 MB/s | 92% |
-| HTTP/2 | 1 KiB | 1 | 7.46 MB/s | 8.28 MB/s | 90% |
-| HTTP/2 | 1 KiB | 4 | 20.4 MB/s | 22.8 MB/s | 89% |
+| HTTP/1.1 | 1 KiB | 1 | 13.38 MB/s | 14.51 MB/s | 92% |
+| HTTP/1.1 | 1 KiB | 4 | 45.01 MB/s | 49.31 MB/s | 91% |
+| HTTP/1.1 | 1 MiB | 1 | 1026 MB/s | 1006 MB/s | 102% |
+| HTTP/1.1 | 1 MiB | 4 | 2540 MB/s | 2675 MB/s | 95% |
+| HTTP/2 | 1 KiB | 1 | 7.11 MB/s | 7.70 MB/s | 92% |
+| HTTP/2 | 1 KiB | 4 | 19.77 MB/s | 21.39 MB/s | 92% |
 | HTTP/2 | 1 MiB | 1 | 546 MB/s | 555 MB/s | 98% |
-| HTTP/2 | 1 MiB | 4 | 652 MB/s | 673 MB/s | 97% |
+| HTTP/2 | 1 MiB | 4 | 641 MB/s | 662 MB/s | 97% |
 
 Go allocation rates are effectively equal for the larger transfers. For the
 H2 1 MiB case, chrometls reports approximately 22-25 KiB and 334-338 allocations
 per operation, compared with 22-23 KiB and 334-338 allocations for `crypto/tls`.
 
-After the handshake, chrometls replaces the intermediate BoringSSL BIO pair
-with BIOs over the caller's I/O buffers. Application-data records are sealed
-directly from the pinned BoringSSL record implementation when no control
-record, KeyUpdate acknowledgment, shutdown, or retry state is pending. Other
-cases automatically fall back to `SSL_write`. This removes the old BIO-ring
-copies and the `SSL_write` staging buffer from the normal data path.
+After the handshake, chrometls enables direct I/O by default on 64-bit
+platforms. It replaces the intermediate BoringSSL BIO pair with BIOs over the
+caller's I/O buffers. Application-data records are sealed directly from the
+pinned BoringSSL record implementation when no control record, KeyUpdate
+acknowledgment, shutdown, or retry state is pending. Other cases automatically
+fall back to `SSL_write`. This removes the old BIO-ring copies and the
+`SSL_write` staging buffer from the normal data path. Thirty-two-bit builds and
+older shared libraries without the direct-I/O symbols continue to use the
+compatible BIO-pair path.
 
 Run the HTTP/2 response benchmark with:
 
