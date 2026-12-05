@@ -207,12 +207,17 @@ fn buildChromeTLSLib(
     lib.root_module.addIncludePath(b.path(brotli_root ++ "/include"));
 
     var cxx_flags = emptyStringList();
+    // Keep unused BoringSSL server, DTLS, and certificate paths discardable.
     try cxx_flags.appendSlice(b.allocator, &.{
         "-std=c++17",
         "-fno-exceptions",
         "-fno-rtti",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables",
         "-DOPENSSL_SMALL",
     });
     if (is_macos) {
@@ -236,6 +241,10 @@ fn buildChromeTLSLib(
     try c_flags.appendSlice(b.allocator, &.{
         "-std=c11",
         "-fvisibility=hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables",
     });
     if (is_windows) {
         try c_flags.appendSlice(b.allocator, &.{
@@ -292,11 +301,18 @@ fn buildChromeTLSLib(
         }
     }
 
+    if (@hasField(std.Build.Step.Compile, "link_function_sections")) {
+        lib.link_function_sections = true;
+    }
+    if (@hasField(std.Build.Step.Compile, "link_data_sections")) {
+        lib.link_data_sections = true;
+    }
+    if (@hasField(std.Build.Step.Compile, "link_gc_sections")) {
+        lib.link_gc_sections = true;
+    }
+
     if (is_linux) {
         lib.root_module.linkSystemLibrary("pthread", .{});
-        if (@hasField(std.Build.Step.Compile, "link_gc_sections")) {
-            lib.link_gc_sections = true;
-        }
         if (@hasField(std.Build.Step.Compile, "version_script")) {
             lib.version_script = b.path("chrome_tls.map");
         } else if (@hasDecl(std.Build.Step.Compile, "setVersionScript")) {
@@ -314,7 +330,13 @@ fn buildChromeTLSLib(
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    const preferred_optimize: std.builtin.Optimize = if (@hasDecl(
+        std.builtin.Optimize,
+        "small",
+    )) .small else .ReleaseSmall;
+    const optimize = b.standardOptimizeOption(.{
+        .preferred_optimize_mode = preferred_optimize,
+    });
     const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
     // Zig 0.17 renamed optimize enum tags to lowercase; compare by tag name so
     // this file continues to work with both old and new std.Build APIs.
