@@ -339,12 +339,12 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const preferred_optimize: std.builtin.Optimize = if (@hasDecl(
         std.builtin.Optimize,
-        "small",
-    )) .small else .ReleaseSmall;
+        "fast",
+    )) .fast else .ReleaseFast;
     const optimize = b.option(
         std.builtin.Optimize,
         "optimize",
-        "Optimization mode (default: size-optimized release)",
+        "Optimization mode (default: speed-optimized release)",
     ) orelse preferred_optimize;
     const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
     // Zig 0.17 renamed optimize enum tags to lowercase; compare by tag name so
