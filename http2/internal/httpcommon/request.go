@@ -39,6 +39,14 @@ type Request struct {
 type EncodeHeadersParam struct {
 	Request Request
 
+	// ChromeFingerprint selects Chromium's pseudo-header and regular-header
+	// ordering.
+	ChromeFingerprint bool
+
+	// HeaderOrder specifies the preferred normal-header order. Headers not
+	// listed are emitted afterwards in stable case-insensitive order.
+	HeaderOrder []string
+
 	// AddGzipHeader indicates that an "accept-encoding: gzip" header should be
 	// added to the request.
 	AddGzipHeader bool
@@ -135,29 +143,75 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 		// target URI (the path-absolute production and optionally a '?' character
 		// followed by the query production, see Sections 3.3 and 3.4 of
 		// [RFC3986]).
-		f(":authority", host)
 		m := req.Method
 		if m == "" {
 			m = "GET"
 		}
-		f(":method", m)
-		if !isNormalConnect {
-			f(":path", path)
-			f(":scheme", req.URL.Scheme)
+		if param.ChromeFingerprint {
+			if protocol != "" {
+				// Chromium builds extended CONNECT by inserting scheme, path,
+				// and protocol before delegating to its regular request-header
+				// builder.
+				f(":scheme", req.URL.Scheme)
+				f(":path", path)
+				f(":protocol", protocol)
+				f(":method", m)
+				f(":authority", host)
+			} else {
+				f(":method", m)
+				f(":authority", host)
+				if !isNormalConnect {
+					f(":scheme", req.URL.Scheme)
+					f(":path", path)
+				}
+			}
+		} else {
+			f(":authority", host)
+			f(":method", m)
+			if !isNormalConnect {
+				f(":path", path)
+				f(":scheme", req.URL.Scheme)
+			}
 		}
-		if protocol != "" {
+		if protocol != "" && !param.ChromeFingerprint {
 			f(":protocol", protocol)
 		}
-		if trailers != "" {
+		if trailers != "" && !param.ChromeFingerprint {
 			f("trailer", trailers)
 		}
 
+		regularHeaders := req.Header
+		if param.ChromeFingerprint {
+			regularHeaders = make(map[string][]string, len(req.Header)+4)
+			for k, vv := range req.Header {
+				regularHeaders[k] = vv
+			}
+			deleteHeaderFold(regularHeaders, "content-length")
+			if shouldSendReqContentLength(req.Method, req.ActualContentLength) {
+				regularHeaders["content-length"] = []string{strconv.FormatInt(req.ActualContentLength, 10)}
+			}
+			if param.AddGzipHeader {
+				setHeaderFold(regularHeaders, "accept-encoding", "gzip")
+			}
+			if !hasHeaderFold(regularHeaders, "user-agent") {
+				setHeaderFold(regularHeaders, "user-agent", param.DefaultUserAgent)
+			}
+			if trailers != "" {
+				setHeaderFold(regularHeaders, "trailer", trailers)
+			}
+		}
+
 		var didUA bool
-		for k, vv := range req.Header {
-			if asciiEqualFold(k, "host") || asciiEqualFold(k, "content-length") {
+		visitHeader := func(k string, vv []string) {
+			if asciiEqualFold(k, "host") {
 				// Host is :authority, already sent.
-				// Content-Length is automatic, set below.
-				continue
+				return
+			} else if asciiEqualFold(k, "content-length") {
+				if !param.ChromeFingerprint {
+					// Content-Length is added automatically below for the legacy
+					// wire format.
+					return
+				}
 			} else if asciiEqualFold(k, "connection") ||
 				asciiEqualFold(k, "proxy-connection") ||
 				asciiEqualFold(k, "transfer-encoding") ||
@@ -167,7 +221,7 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 				// Fields, don't send connection-specific
 				// fields. We have already checked if any
 				// are error-worthy so just ignore the rest.
-				continue
+				return
 			} else if asciiEqualFold(k, "user-agent") {
 				// Match Go's http1 behavior: at most one
 				// User-Agent. If set to nil or empty string,
@@ -175,17 +229,33 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 				// include the default (below).
 				didUA = true
 				if len(vv) < 1 {
-					continue
+					return
 				}
 				vv = vv[:1]
 				if vv[0] == "" {
-					continue
+					return
 				}
 			} else if asciiEqualFold(k, "cookie") {
 				// Per 8.1.2.5 To allow for better compression efficiency, the
 				// Cookie header field MAY be split into separate header fields,
 				// each with one or more cookie-pairs.
 				for _, v := range vv {
+					if param.ChromeFingerprint {
+						v = strings.Trim(v, " \t")
+						for {
+							p := strings.IndexByte(v, ';')
+							if p < 0 {
+								f("cookie", v)
+								break
+							}
+							f("cookie", v[:p])
+							v = v[p+1:]
+							if len(v) > 0 && v[0] == ' ' {
+								v = v[1:]
+							}
+						}
+						continue
+					}
 					for {
 						p := strings.IndexByte(v, ';')
 						if p < 0 {
@@ -203,23 +273,32 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 						f("cookie", v)
 					}
 				}
-				continue
+				return
 			} else if k == ":protocol" {
 				// :protocol pseudo-header was already sent above.
-				continue
+				return
 			}
 
 			for _, v := range vv {
 				f(k, v)
 			}
 		}
-		if shouldSendReqContentLength(req.Method, req.ActualContentLength) {
+		if param.ChromeFingerprint || len(param.HeaderOrder) != 0 {
+			for _, k := range orderedHeaderKeys(regularHeaders, param.HeaderOrder) {
+				visitHeader(k, regularHeaders[k])
+			}
+		} else {
+			for k, vv := range regularHeaders {
+				visitHeader(k, vv)
+			}
+		}
+		if !param.ChromeFingerprint && shouldSendReqContentLength(req.Method, req.ActualContentLength) {
 			f("content-length", strconv.FormatInt(req.ActualContentLength, 10))
 		}
-		if param.AddGzipHeader {
+		if !param.ChromeFingerprint && param.AddGzipHeader {
 			f("accept-encoding", "gzip")
 		}
-		if !didUA {
+		if !param.ChromeFingerprint && !didUA {
 			f("user-agent", param.DefaultUserAgent)
 		}
 	}
@@ -261,6 +340,57 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	res.HasBody = req.ActualContentLength != 0
 	res.HasTrailers = trailers != ""
 	return res, nil
+}
+
+func orderedHeaderKeys(header map[string][]string, order []string) []string {
+	keys := make([]string, 0, len(header))
+	used := make(map[string]bool, len(header))
+	for _, want := range order {
+		for k := range header {
+			if !used[k] && asciiEqualFold(k, want) {
+				keys = append(keys, k)
+				used[k] = true
+				break
+			}
+		}
+	}
+	var rest []string
+	for k := range header {
+		if !used[k] {
+			rest = append(rest, k)
+		}
+	}
+	sort.Slice(rest, func(i, j int) bool {
+		li := strings.ToLower(rest[i])
+		lj := strings.ToLower(rest[j])
+		if li == lj {
+			return rest[i] < rest[j]
+		}
+		return li < lj
+	})
+	return append(keys, rest...)
+}
+
+func hasHeaderFold(header map[string][]string, name string) bool {
+	for k := range header {
+		if asciiEqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func deleteHeaderFold(header map[string][]string, name string) {
+	for k := range header {
+		if asciiEqualFold(k, name) {
+			delete(header, k)
+		}
+	}
+}
+
+func setHeaderFold(header map[string][]string, name, value string) {
+	deleteHeaderFold(header, name)
+	header[name] = []string{value}
 }
 
 // IsRequestGzip reports whether we should add an Accept-Encoding: gzip header

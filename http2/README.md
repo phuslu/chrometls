@@ -51,54 +51,65 @@ The curve has mostly flattened by 256 KiB. The 1 MiB row is also biased by the
 1 MiB response size, so 256 KiB is the more conservative throughput setting for
 general use.
 
-This is a throughput tradeoff, not yet a Chrome fingerprint profile. Large
-thresholds increase flow-control replenishment latency and should not exceed
-the relevant receive window.
+This is a throughput tradeoff. Setting `WindowUpdateThreshold` explicitly for
+the client also disables Chromium's half-window replenishment rule, so it should
+be used only when fingerprint compatibility is not required.
 
-## Chrome HTTP/2 fingerprint assessment
+## Chrome HTTP/2 fingerprint
 
-Copying the implementation makes frame-level fingerprint work possible, but the
-current fork is not a Chrome HTTP/2 fingerprint.
+The client Transport uses the stock Chromium 154.0.8037.49 HTTP/2 profile by
+default. The implemented wire behavior includes:
 
-The observable differences that still need work are:
+1. Sorted initial SETTINGS with protocol defaults omitted.
+2. Chromium's 6 MiB stream and 15 MiB connection receive windows.
+3. Half-window receive-window replenishment and the 5 second slow-reader rule.
+4. Chromium pseudo-header ordering and deterministic request-header ordering.
+5. Chromium's HPACK pseudo-header indexing policy and peer-controlled encoder
+   table size.
+6. Chromium-compatible RFC 7540 priority data in initial HEADERS frames and the
+   associated dependency tree.
+7. Chromium's 10 second idle preface PING before subsequent HEADERS or DATA.
 
-1. Initial SETTINGS values and ordering. Go emits its own fixed order and sends
-   values at protocol defaults, notably a 1 MiB maximum frame size. Chromium
-   sorts settings by identifier, omits protocol defaults, and uses values from
-   `net/http/http_network_session.cc`.
-2. Initial flow-control windows. Stock Chromium advertises a 6 MiB initial
-   stream window, a 15 MiB session receive window, and updates after half of
-   those windows are consumed. Naiveproxy deliberately overrides the stream
-   window to 64 MiB and the session window to 128 MiB.
-3. Pseudo-header order. Go currently emits `:authority`, `:method`, `:path`,
-   `:scheme`; Chromium emits `:method`, `:authority`, `:scheme`, `:path`.
-4. Regular-header order. `http.Request.Header` is a map and Go currently emits
-   it in randomized iteration order. Chromium preserves its ordered request
-   header list. An exact implementation needs an ordered-header extension or a
-   deterministic adapter tuned to the desired Chrome version.
-5. Priority behavior. Chromium can put priority data in HEADERS and emit
-   PRIORITY/PRIORITY_UPDATE frames according to the selected Chromium feature
-   set. Go's transport currently does not reproduce this model.
-6. HPACK state. Header indexing, dynamic-table updates, Huffman choices, and
-   header values must be validated across a request sequence, not only for the
-   first request.
-7. ALPS coupling. `native/chrome_tls.cc` currently advertises empty h2 ALPS
-   settings. If ALPS HTTP/2 settings are added later, they must be derived from
-   the same profile as the cleartext HTTP/2 SETTINGS and receive windows.
-
-Relevant values pinned by the current Chromium snapshot are:
+The pinned values are:
 
 | Profile | SETTINGS_HEADER_TABLE_SIZE | SETTINGS_INITIAL_WINDOW_SIZE | Session receive window | SETTINGS_MAX_HEADER_LIST_SIZE |
 |---|---:|---:|---:|---:|
-| Stock Chromium | 64 KiB | 6 MiB | 15 MiB | 256 KiB |
-| Naiveproxy override | 64 KiB | 64 MiB | 128 MiB | 256 KiB |
+| Default Chrome profile | 64 KiB | 6 MiB | 15 MiB | 256 KiB |
 
 Chromium omits settings equal to their protocol defaults and may add a GREASE
-setting. Naiveproxy's large window values are an intentional throughput choice
-but are themselves a visible fingerprint.
+setting or use PRIORITY_UPDATE when the corresponding Chromium feature flags are
+enabled. Those features are disabled by the pinned network-stack configuration
+used by this profile.
 
-An exact profile should therefore start as a pinned `ChromeH2Profile` with
-wire-level golden tests for the first request and follow-up requests. The
-profile should capture at least initial settings, initial windows, update
-thresholds, pseudo/header ordering, priority behavior, GREASE policy, and the
-associated Chromium commit.
+To restore the legacy Go wire behavior:
+
+```go
+transport := &http2.Transport{
+	DisableChromeFingerprint: true,
+}
+```
+
+`http.Request.Header` is a map, so it cannot retain the original header order.
+The transport uses a common Chromium navigation order for known headers and a
+stable case-insensitive order for the remainder. Applications that need exact
+ordering can attach per-request metadata:
+
+```go
+ctx := http2.WithRequestOptions(req.Context(), http2.RequestOptions{
+	HeaderOrder: []string{
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
+		"user-agent",
+		"accept",
+		"accept-encoding",
+		"accept-language",
+		"cookie",
+	},
+	Priority: http2.RequestPriorityHighest,
+})
+req = req.WithContext(ctx)
+```
+
+The profile must move together with the pinned Chromium and BoringSSL snapshot.
+HTTP/2 ALPS is currently empty, matching the pinned Chromium network session.

@@ -63,6 +63,7 @@ func benchmarkHTTP2(
 
 	dial := newDial()
 	transport := &http2.Transport{
+		DisableChromeFingerprint: true,
 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			conn, err := dial(ctx, network, addr)
 			if err != nil {
