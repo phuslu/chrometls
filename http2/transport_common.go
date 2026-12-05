@@ -217,6 +217,22 @@ type Transport struct {
 	// fixed threshold and therefore changes the fingerprint.
 	WindowUpdateThreshold int32
 
+	// ResponseHeaderTimeout, if non-zero, specifies the amount of time to wait
+	// for a server's response headers after fully writing the request.
+	// This field is used when the Transport is not wrapped by an
+	// http.Transport; wrapped transports use their ResponseHeaderTimeout.
+	ResponseHeaderTimeout time.Duration
+
+	// MaxReceiveBufferPerConnection is the maximum size of the connection-level
+	// receive flow-control window. Zero uses the active profile default:
+	// 15 MiB for Chrome fingerprint mode and 1 GiB for legacy mode.
+	MaxReceiveBufferPerConnection int32
+
+	// MaxReceiveBufferPerStream is the maximum size of the per-stream receive
+	// flow-control window. Zero uses the active profile default: 6 MiB for
+	// Chrome fingerprint mode and 4 MiB for legacy mode.
+	MaxReceiveBufferPerStream int32
+
 	// Internal state, differs between wrapped and non-wrapped implementations.
 	transportInternal
 }

@@ -20,15 +20,17 @@ The upstream package version and copied support packages should be recorded and
 reviewed when updating the fork.
 
 This initial import contains production sources plus targeted flow-control and
-end-to-end tests. The complete upstream test suite has not yet been adapted to
-the local import paths, so that remains a release blocker for treating the fork
-as a fully supported replacement.
+end-to-end tests, including a full-duplex `CONNECT` tunnel over chrometls. The
+complete upstream test suite has not yet been adapted to the local import paths,
+so that remains a release blocker for treating the fork as a fully supported
+replacement.
 
 ## Window-update batching
 
 `Transport.WindowUpdateThreshold` and `Server.WindowUpdateThreshold` control how
-many received bytes accumulate before WINDOW_UPDATE frames are emitted. Zero
-keeps the upstream 4 KiB behavior.
+many received bytes accumulate before WINDOW_UPDATE frames are emitted. On the
+client, zero keeps Chromium's half-window rule with the default fingerprint and
+uses the upstream 4 KiB threshold when `DisableChromeFingerprint` is set.
 
 For chrometls, the HTTP/2 client normally sends two WINDOW_UPDATE frames per
 response body read. Each such update becomes a tiny TLS write, and all writes
@@ -54,6 +56,20 @@ general use.
 This is a throughput tradeoff. Setting `WindowUpdateThreshold` explicitly for
 the client also disables Chromium's half-window replenishment rule, so it should
 be used only when fingerprint compatibility is not required.
+
+## Transport timeouts and receive windows
+
+When the HTTP/2 Transport is used directly, these fields remove the need to
+create a wrapper `http.Transport`:
+
+- `ResponseHeaderTimeout` limits the wait for response headers after the request
+  body has been written.
+- `MaxReceiveBufferPerConnection` sets the connection-level receive window.
+- `MaxReceiveBufferPerStream` sets the per-stream receive window.
+
+Zero values retain the profile defaults. Explicit receive-window values change
+the Chrome fingerprint. A wrapped `http.Transport` continues to use its
+`HTTP2` configuration and `ResponseHeaderTimeout`.
 
 ## Chrome HTTP/2 fingerprint
 

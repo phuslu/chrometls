@@ -797,12 +797,12 @@ func (cc *ClientConn) closeConn() {
 // A tls.Conn.Close can hang for a long time if the peer is unresponsive.
 // Try to shut it down more aggressively.
 func (cc *ClientConn) forceCloseConn() {
-	tc, ok := cc.tconn.(*tls.Conn)
+	tc, ok := cc.tconn.(interface{ NetConn() net.Conn })
 	if !ok {
 		return
 	}
 	if nc := tc.NetConn(); nc != nil {
-		nc.Close()
+		_ = nc.Close()
 	}
 }
 
@@ -958,13 +958,12 @@ func (cc *ClientConn) closeForLostPing() {
 var errRequestCanceled = errors.New("net/http: request canceled")
 
 func (cc *ClientConn) responseHeaderTimeout() time.Duration {
+	if cc.t.ResponseHeaderTimeout != 0 {
+		return cc.t.ResponseHeaderTimeout
+	}
 	if cc.t.t1 != nil {
 		return cc.t.t1.ResponseHeaderTimeout
 	}
-	// No way to do this (yet?) with just an http2.Transport. Probably
-	// no need. Request.Cancel this is the new way. We only need to support
-	// this for compatibility with the old http.Transport fields when
-	// we're doing transparent http2.
 	return 0
 }
 

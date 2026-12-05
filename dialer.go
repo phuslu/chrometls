@@ -72,6 +72,13 @@ func sharedDialerFor(config *Config) *Dialer {
 	return d.(*Dialer)
 }
 
+// Init eagerly loads the native BoringSSL library and initializes the Dialer's
+// shared SSL_CTX. Callers can invoke Init at startup to verify host
+// compatibility before handling live traffic.
+func (d *Dialer) Init() error {
+	return d.ensureInit()
+}
+
 func (d *Dialer) ensureInit() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

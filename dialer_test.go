@@ -421,11 +421,17 @@ func TestDialerEmbeddedInStruct(t *testing.T) {
 	}
 
 	d := &embeddedDialer{}
-	if err := d.Dialer.ensureInit(); err != nil {
+	if err := d.Dialer.Init(); err != nil {
 		t.Fatal(err)
+	}
+	if err := d.Dialer.Init(); err != nil {
+		t.Fatalf("second Init failed: %v", err)
 	}
 	if err := d.Dialer.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if err := d.Dialer.Init(); err == nil {
+		t.Fatal("Init unexpectedly succeeded after Close")
 	}
 }
 
