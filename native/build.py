@@ -105,6 +105,17 @@ BROTLI_SRCS = [
     "dec/static_init.c",
 ]
 
+# Release libraries prioritize footprint. Per-function/data sections let the
+# linker discard unused BoringSSL server, DTLS, and certificate paths.
+RELEASE_COMPILE_FLAGS = [
+    "-Os",
+    "-fvisibility=hidden",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+]
+
 
 def detect_toolchain(zig_target: str | None, force_system: bool):
     if zig_target:
@@ -204,7 +215,9 @@ def build_target(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tc_key = hashlib.sha256(
-        json.dumps([cc, cxx, zig_target, extra_flags, use_no_asm]).encode()
+        json.dumps(
+            [cc, cxx, zig_target, extra_flags, use_no_asm, RELEASE_COMPILE_FLAGS]
+        ).encode()
     ).hexdigest()[:12]
     obj_dir = obj_dir_root / f"obj-{label}-{tc_key}"
 
@@ -214,7 +227,7 @@ def build_target(
         f"-I{BSSL_ROOT}",
         f"-I{BROTLI_ROOT / 'include'}",
     ]
-    common_flags = ["-O2", "-fvisibility=hidden"] + extra_flags
+    common_flags = RELEASE_COMPILE_FLAGS.copy() + extra_flags
     if not is_windows:
         common_flags.append("-fPIC")
     if use_no_asm:
@@ -283,10 +296,13 @@ def build_target(
         link_cmd += [
             f"-Wl,-install_name,@rpath/{platform_filename(target_os, target_arch)}",
             f"-Wl,-exported_symbols_list,{exp_file}",
+            # Only the chrome_tls_* ABI is reachable from Go.
+            "-Wl,-dead_strip",
             "-Wl,-S",
         ]
     elif is_windows:
-        link_cmd += ["-lws2_32", "-ladvapi32"]
+        # MinGW/lld does not enable function-level dead stripping by default.
+        link_cmd += ["-Wl,--gc-sections", "-lws2_32", "-ladvapi32"]
     else:
         version_script = NATIVE_DIR / "chrome_tls.map"
         link_cmd += [
@@ -382,7 +398,10 @@ def main():
             )
             if args.embed:
                 embedded_path = BSSL_DIR / spec["filename"]
-                shutil.copy2(out_path, embedded_path)
+                # Keep the embedded file's existing permission mode stable;
+                # linker outputs may be executable while the checked-in blobs
+                # are not.
+                shutil.copyfile(out_path, embedded_path)
                 print(f"[embed] Updated {embedded_path}")
         return
 
