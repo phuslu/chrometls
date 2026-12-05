@@ -1,0 +1,399 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http2
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type chromeCaptureConn struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newChromeCaptureConn() *chromeCaptureConn {
+	return &chromeCaptureConn{closed: make(chan struct{})}
+}
+
+func (c *chromeCaptureConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, io.EOF
+}
+
+func (c *chromeCaptureConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *chromeCaptureConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *chromeCaptureConn) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.buf.Bytes()...)
+}
+
+func (c *chromeCaptureConn) LocalAddr() net.Addr              { return chromeCaptureAddr{} }
+func (c *chromeCaptureConn) RemoteAddr() net.Addr             { return chromeCaptureAddr{} }
+func (c *chromeCaptureConn) SetDeadline(time.Time) error      { return nil }
+func (c *chromeCaptureConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *chromeCaptureConn) SetWriteDeadline(time.Time) error { return nil }
+
+type chromeCaptureAddr struct{}
+
+func (chromeCaptureAddr) Network() string { return "capture" }
+func (chromeCaptureAddr) String() string  { return "capture" }
+
+func TestChromeInitialFrames(t *testing.T) {
+	conn := newChromeCaptureConn()
+	tr := new(Transport)
+	cc, err := tr.newClientConn(conn, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.close()
+
+	got := conn.Bytes()
+	if !bytes.HasPrefix(got, []byte(ClientPreface)) {
+		t.Fatalf("initial bytes do not contain client preface: %q", got[:min(len(got), len(ClientPreface))])
+	}
+
+	fr := NewFramer(io.Discard, bytes.NewReader(got[len(ClientPreface):]))
+	first, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, ok := first.(*SettingsFrame)
+	if !ok {
+		t.Fatalf("first frame = %T, want SETTINGS", first)
+	}
+	want := []Setting{
+		{ID: SettingHeaderTableSize, Val: 64 << 10},
+		{ID: SettingEnablePush, Val: 0},
+		{ID: SettingInitialWindowSize, Val: 6 << 20},
+		{ID: SettingMaxHeaderListSize, Val: 256 << 10},
+	}
+	if n := settings.NumSettings(); n != len(want) {
+		t.Fatalf("settings count = %d, want %d", n, len(want))
+	}
+	for i, expected := range want {
+		if actual := settings.Setting(i); actual != expected {
+			t.Fatalf("setting %d = %+v, want %+v", i, actual, expected)
+		}
+	}
+
+	second, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	windowUpdate, ok := second.(*WindowUpdateFrame)
+	if !ok {
+		t.Fatalf("second frame = %T, want WINDOW_UPDATE", second)
+	}
+	if got, want := windowUpdate.Increment, uint32(15<<20-65535); got != want {
+		t.Fatalf("connection window update = %d, want %d", got, want)
+	}
+	if _, err := fr.ReadFrame(); err != io.EOF {
+		t.Fatalf("extra initial frame error = %v, want EOF", err)
+	}
+}
+
+func TestChromeFingerprintCanBeDisabled(t *testing.T) {
+	conn := newChromeCaptureConn()
+	tr := &Transport{DisableChromeFingerprint: true}
+	cc, err := tr.newClientConn(conn, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.close()
+
+	fr := NewFramer(io.Discard, bytes.NewReader(conn.Bytes()[len(ClientPreface):]))
+	first, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := first.(*SettingsFrame)
+	if got, want := settings.Setting(0).ID, SettingEnablePush; got != want {
+		t.Fatalf("first setting ID = %v, want %v", got, want)
+	}
+	if got, want := settings.Setting(1).Val, uint32(4<<20); got != want {
+		t.Fatalf("initial stream window = %d, want %d", got, want)
+	}
+	if got, want := settings.Setting(2).ID, SettingMaxFrameSize; got != want {
+		t.Fatalf("third setting ID = %v, want %v", got, want)
+	}
+}
+
+func TestChromeRequestHeaderOrder(t *testing.T) {
+	req := &http.Request{
+		Method: "GET",
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+		Header: http.Header{
+			"User-Agent":      {"test-agent"},
+			"Accept":          {"text/html"},
+			"Accept-Language": {"en-US"},
+			"X-Test":          {"value"},
+		},
+	}
+
+	var names []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+		names = append(names, name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		":method",
+		":authority",
+		":scheme",
+		":path",
+		"user-agent",
+		"accept",
+		"accept-language",
+		"x-test",
+	}
+	if !slices.Equal(names, want) {
+		t.Fatalf("header order = %v, want %v", names, want)
+	}
+}
+
+func TestChromeCustomRequestHeaderOrder(t *testing.T) {
+	req := &http.Request{
+		Method: "GET",
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+		Header: http.Header{
+			"User-Agent": {"test-agent"},
+			"Accept":     {"text/html"},
+			"X-Test":     {"value"},
+		},
+	}
+	req = req.WithContext(WithRequestOptions(context.Background(), RequestOptions{
+		HeaderOrder: []string{"X-Test", "User-Agent"},
+	}))
+
+	var names []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+		names = append(names, name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{":method", ":authority", ":scheme", ":path", "x-test", "user-agent", "accept"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("header order = %v, want %v", names, want)
+	}
+}
+
+func TestChromeGeneratedHeaderOrder(t *testing.T) {
+	req := &http.Request{
+		Method:        "POST",
+		URL:           &url.URL{Scheme: "https", Host: "example.com", Path: "/submit"},
+		Header:        http.Header{"Accept": {"text/html"}},
+		Body:          io.NopCloser(strings.NewReader("hello")),
+		ContentLength: 5,
+	}
+
+	var names []string
+	if _, err := encodeRequestHeaders(req, true, 0, true, func(name, _ string) {
+		names = append(names, name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		":method",
+		":authority",
+		":scheme",
+		":path",
+		"user-agent",
+		"accept",
+		"accept-encoding",
+		"content-length",
+	}
+	if !slices.Equal(names, want) {
+		t.Fatalf("header order = %v, want %v", names, want)
+	}
+}
+
+func TestChromeConnectPseudoHeaderOrder(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Host: "example.com:443"},
+		Header: http.Header{"User-Agent": {"test-agent"}},
+	}
+
+	var names []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+		names = append(names, name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{":method", ":authority", "user-agent"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("CONNECT header order = %v, want %v", names, want)
+	}
+}
+
+func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/chat"},
+		Header: http.Header{
+			":protocol":  {"websocket"},
+			"User-Agent": {"test-agent"},
+		},
+	}
+
+	var names []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, _ string) {
+		names = append(names, name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{":scheme", ":path", ":protocol", ":method", ":authority", "user-agent"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("extended CONNECT header order = %v, want %v", names, want)
+	}
+}
+
+func TestChromeCookieCrumbs(t *testing.T) {
+	req := &http.Request{
+		Method: "GET",
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+		Header: http.Header{"Cookie": {" a=1; b=2; "}},
+	}
+
+	var fields []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+		if name == "cookie" {
+			fields = append(fields, name+"="+value)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"cookie=a=1", "cookie=b=2", "cookie="}
+	if !slices.Equal(fields, want) {
+		t.Fatalf("cookie crumbs = %v, want %v", fields, want)
+	}
+}
+
+func TestChromePriorityDependencies(t *testing.T) {
+	var deps chromePriorityDependencies
+	first := deps.onStreamCreation(1, RequestPriorityDefault)
+	if first.StreamDep != 0 || !first.Exclusive || first.Weight != 146 {
+		t.Fatalf("first priority = %+v, want parent 0, exclusive, weight byte 146", first)
+	}
+	second := deps.onStreamCreation(3, RequestPriorityDefault)
+	if second.StreamDep != 1 || !second.Exclusive || second.Weight != 146 {
+		t.Fatalf("second priority = %+v, want parent 1, exclusive, weight byte 146", second)
+	}
+	high := deps.onStreamCreation(5, RequestPriorityHighest)
+	if high.StreamDep != 0 || high.Weight != 255 {
+		t.Fatalf("highest priority = %+v, want parent 0, weight byte 255", high)
+	}
+}
+
+func TestChromeHeadersFramePriority(t *testing.T) {
+	conn := newChromeCaptureConn()
+	tr := new(Transport)
+	cc, err := tr.newClientConn(conn, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.close()
+
+	initialLen := len(conn.Bytes())
+	priority := cc.priorityDeps.onStreamCreation(1, RequestPriorityDefault)
+	cc.wmu.Lock()
+	err = cc.writeHeaders(1, true, int(cc.maxFrameSize), []byte{0x82}, priority)
+	cc.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fr := NewFramer(io.Discard, bytes.NewReader(conn.Bytes()[initialLen:]))
+	frame, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, ok := frame.(*HeadersFrame)
+	if !ok {
+		t.Fatalf("frame = %T, want HEADERS", frame)
+	}
+	if !headers.Flags.Has(FlagHeadersPriority) {
+		t.Fatal("HEADERS frame does not have PRIORITY flag")
+	}
+	if got, want := headers.Priority.StreamDep, uint32(0); got != want {
+		t.Fatalf("priority dependency = %d, want %d", got, want)
+	}
+	if !headers.Priority.Exclusive {
+		t.Fatal("priority dependency is not exclusive")
+	}
+	if got, want := headers.Priority.Weight, uint8(146); got != want {
+		t.Fatalf("priority weight = %d, want %d", got, want)
+	}
+}
+
+func TestChromePrefacePing(t *testing.T) {
+	conn := newChromeCaptureConn()
+	tr := new(Transport)
+	cc, err := tr.newClientConn(conn, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.close()
+
+	initialLen := len(conn.Bytes())
+	cc.lastRead.Store(time.Now().Add(-11 * time.Second).UnixNano())
+	cc.wmu.Lock()
+	cc.maybeWritePrefacePingLocked()
+	err = cc.bw.Flush()
+	cc.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fr := NewFramer(io.Discard, bytes.NewReader(conn.Bytes()[initialLen:]))
+	frame, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ping, ok := frame.(*PingFrame)
+	if !ok {
+		t.Fatalf("frame = %T, want PING", frame)
+	}
+	if ping.IsAck() {
+		t.Fatal("preface PING unexpectedly has ACK flag")
+	}
+	if got, want := binary.BigEndian.Uint64(ping.Data[:]), uint64(1); got != want {
+		t.Fatalf("PING payload = %d, want %d", got, want)
+	}
+
+	cc.wmu.Lock()
+	cc.maybeWritePrefacePingLocked()
+	err = cc.bw.Flush()
+	cc.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(conn.Bytes()), initialLen+17; got != want {
+		t.Fatalf("second in-flight PING added bytes: got %d, want %d", got, want)
+	}
+}

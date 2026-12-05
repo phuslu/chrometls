@@ -1,6 +1,9 @@
 package http2
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestInflowWindowUpdateThreshold(t *testing.T) {
 	const initial = 64 << 10
@@ -32,6 +35,26 @@ func TestInflowWindowUpdateThreshold(t *testing.T) {
 		}
 		if got := f.add(32 << 10); got != initial {
 			t.Fatalf("exhaustion update = %d, want %d", got, initial)
+		}
+	})
+
+	t.Run("chrome_half_window", func(t *testing.T) {
+		var f inflow
+		f.initChrome(6 << 20)
+		if got := f.add(3 << 20); got != 0 {
+			t.Fatalf("update at exactly half window = %d, want 0", got)
+		}
+		if got := f.add(1); got != 3<<20+1 {
+			t.Fatalf("update above half window = %d, want %d", got, 3<<20+1)
+		}
+	})
+
+	t.Run("chrome_slow_reader", func(t *testing.T) {
+		var f inflow
+		f.initChrome(6 << 20)
+		f.lastUpdate = time.Now().Add(-6 * time.Second)
+		if got := f.add(1); got != 1 {
+			t.Fatalf("slow-reader update = %d, want 1", got)
 		}
 	})
 }

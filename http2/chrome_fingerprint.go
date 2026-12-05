@@ -1,0 +1,200 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http2
+
+import (
+	"context"
+	"sync"
+)
+
+// ChromeFingerprintVersion is the Chromium version whose HTTP/2 wire behavior
+// is implemented by the default client profile.
+const ChromeFingerprintVersion = "154.0.8037.49"
+
+// Chromium 154.0.8037.49 HTTP/2 defaults.
+const (
+	chromeHeaderTableSize       = 64 << 10
+	chromeInitialStreamWindow   = 6 << 20
+	chromeInitialSessionWindow  = 15 << 20
+	chromeMaxHeaderListSize     = 256 << 10
+	chromeDefaultMaxFrameSize   = 16 << 10
+	chromeWindowUpdateDelay     = 5
+	chromePrefacePingIdlePeriod = 10
+)
+
+// RequestPriority controls the RFC 7540 priority carried in the initial
+// HEADERS frame when Chrome fingerprinting is enabled.
+//
+// Chromium's DEFAULT_PRIORITY is RequestPriorityLowest.
+type RequestPriority uint8
+
+const (
+	// RequestPriorityDefault uses Chromium's DEFAULT_PRIORITY.
+	RequestPriorityDefault RequestPriority = iota
+	RequestPriorityThrottled
+	RequestPriorityIdle
+	RequestPriorityLowest
+	RequestPriorityLow
+	RequestPriorityMedium
+	RequestPriorityHighest
+)
+
+// RequestOptions supplies HTTP/2 metadata that cannot be represented by
+// net/http.Request without losing wire-order information.
+//
+// HeaderOrder lists normal header names in the order in which they should be
+// encoded. Names not present in the request are ignored. Headers omitted from
+// HeaderOrder are appended in a stable, case-insensitive order.
+type RequestOptions struct {
+	HeaderOrder []string
+	Priority    RequestPriority
+}
+
+type requestOptionsKey struct{}
+
+// WithRequestOptions returns a context carrying per-request HTTP/2 wire
+// options. The request must use the returned context when it is passed to a
+// Transport.
+func WithRequestOptions(ctx context.Context, opts RequestOptions) context.Context {
+	if opts.HeaderOrder != nil {
+		opts.HeaderOrder = append([]string(nil), opts.HeaderOrder...)
+	}
+	return context.WithValue(ctx, requestOptionsKey{}, opts)
+}
+
+func requestOptionsFromContext(ctx context.Context) RequestOptions {
+	opts, _ := ctx.Value(requestOptionsKey{}).(RequestOptions)
+	return opts
+}
+
+func effectiveRequestPriority(p RequestPriority) RequestPriority {
+	if p == RequestPriorityDefault {
+		return RequestPriorityLowest
+	}
+	if p > RequestPriorityHighest {
+		return RequestPriorityHighest
+	}
+	return p
+}
+
+func chromePriorityParam(p RequestPriority) PriorityParam {
+	p = effectiveRequestPriority(p)
+	// Chromium maps RequestPriority 0..5 to SPDY priority 5..0.
+	spdyPriority := 5 - int(p-1)
+	const steps = float32(255.9) / 7
+	weight := int(steps*float32(7-spdyPriority)) + 1
+	return PriorityParam{
+		Exclusive: true,
+		Weight:    uint8(weight - 1),
+	}
+}
+
+func chromeClientSettings(conf http2Config, maxHeaderListSize uint32) []Setting {
+	settings := make([]Setting, 0, 5)
+	if conf.MaxDecoderHeaderTableSize != initialHeaderTableSize {
+		settings = append(settings, Setting{ID: SettingHeaderTableSize, Val: conf.MaxDecoderHeaderTableSize})
+	}
+	// Chromium disables server push. ENABLE_PUSH defaults to 1, so zero is
+	// always present.
+	settings = append(settings, Setting{ID: SettingEnablePush, Val: 0})
+	if conf.MaxUploadBufferPerStream != initialWindowSize {
+		settings = append(settings, Setting{ID: SettingInitialWindowSize, Val: uint32(conf.MaxUploadBufferPerStream)})
+	}
+	if conf.MaxReadFrameSize != chromeDefaultMaxFrameSize {
+		settings = append(settings, Setting{ID: SettingMaxFrameSize, Val: conf.MaxReadFrameSize})
+	}
+	if maxHeaderListSize != 0 {
+		settings = append(settings, Setting{ID: SettingMaxHeaderListSize, Val: maxHeaderListSize})
+	}
+	return settings
+}
+
+type chromePriorityEntry struct {
+	id       uint32
+	priority RequestPriority
+}
+
+// chromePriorityDependencies mirrors net::Http2PriorityDependencies.
+type chromePriorityDependencies struct {
+	mu    sync.Mutex
+	lists [8][]chromePriorityEntry
+	byID  map[uint32]RequestPriority
+}
+
+func (d *chromePriorityDependencies) onStreamCreation(id uint32, priority RequestPriority) PriorityParam {
+	priority = effectiveRequestPriority(priority)
+	spdyPriority := 5 - int(priority-1)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.byID == nil {
+		d.byID = make(map[uint32]RequestPriority)
+	}
+	var parent uint32
+	// Depend on the last stream in the lowest-priority band at least as
+	// important as the new stream.
+	for i := spdyPriority; i >= 0; i-- {
+		if n := len(d.lists[i]); n > 0 {
+			parent = d.lists[i][n-1].id
+			break
+		}
+	}
+	d.lists[spdyPriority] = append(d.lists[spdyPriority], chromePriorityEntry{id: id, priority: priority})
+	d.byID[id] = priority
+
+	p := chromePriorityParam(priority)
+	p.StreamDep = parent
+	return p
+}
+
+func (d *chromePriorityDependencies) onStreamDestruction(id uint32) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	priority, ok := d.byID[id]
+	if !ok {
+		return
+	}
+	spdyPriority := 5 - int(priority-1)
+	list := d.lists[spdyPriority]
+	for i := range list {
+		if list[i].id == id {
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = chromePriorityEntry{}
+			d.lists[spdyPriority] = list[:len(list)-1]
+			break
+		}
+	}
+	delete(d.byID, id)
+}
+
+// chromeDefaultHeaderOrder is the common order used by a Chromium navigation.
+// Callers needing request-specific fidelity should provide RequestOptions.HeaderOrder.
+var chromeDefaultHeaderOrder = []string{
+	"sec-ch-ua",
+	"sec-ch-ua-mobile",
+	"sec-ch-ua-platform",
+	"upgrade-insecure-requests",
+	"user-agent",
+	"accept",
+	"sec-fetch-site",
+	"sec-fetch-mode",
+	"sec-fetch-user",
+	"sec-fetch-dest",
+	"referer",
+	"authorization",
+	"cookie",
+	"accept-encoding",
+	"accept-language",
+	"priority",
+	"content-type",
+	"content-length",
+	"origin",
+	"range",
+	"if-match",
+	"if-modified-since",
+	"if-none-match",
+	"if-range",
+	"if-unmodified-since",
+}

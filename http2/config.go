@@ -59,7 +59,7 @@ func configFromServer(h1 *http.Server, h2 *Server) http2Config {
 		WindowUpdateThreshold:        h2.WindowUpdateThreshold,
 	}
 	fillNetHTTPConfig(&conf, h1.HTTP2)
-	setConfigDefaults(&conf, true)
+	setConfigDefaults(&conf, true, false)
 	return conf
 }
 
@@ -88,7 +88,7 @@ func configFromTransport(h2 *Transport) http2Config {
 	if h2.t1 != nil {
 		fillNetHTTPConfig(&conf, h2.t1.HTTP2)
 	}
-	setConfigDefaults(&conf, false)
+	setConfigDefaults(&conf, false, !h2.DisableChromeFingerprint)
 	return conf
 }
 
@@ -98,21 +98,41 @@ func setDefault[T ~int | ~int32 | ~uint32 | ~int64](v *T, minval, maxval, defval
 	}
 }
 
-func setConfigDefaults(conf *http2Config, server bool) {
+func setConfigDefaults(conf *http2Config, server, chromeFingerprint bool) {
 	setDefault(&conf.MaxConcurrentStreams, 1, math.MaxUint32, defaultMaxStreams)
-	setDefault(&conf.MaxEncoderHeaderTableSize, 1, math.MaxUint32, initialHeaderTableSize)
-	setDefault(&conf.MaxDecoderHeaderTableSize, 1, math.MaxUint32, initialHeaderTableSize)
+	encoderHeaderTableSize := uint32(initialHeaderTableSize)
+	decoderHeaderTableSize := uint32(initialHeaderTableSize)
+	if chromeFingerprint {
+		// Chromium's HPACK encoder follows the peer's advertised table size
+		// without imposing the legacy Go 4 KiB cap.
+		encoderHeaderTableSize = math.MaxUint32
+		decoderHeaderTableSize = chromeHeaderTableSize
+	}
+	setDefault(&conf.MaxEncoderHeaderTableSize, 1, math.MaxUint32, encoderHeaderTableSize)
+	setDefault(&conf.MaxDecoderHeaderTableSize, 1, math.MaxUint32, decoderHeaderTableSize)
 	if server {
 		setDefault(&conf.MaxUploadBufferPerConnection, initialWindowSize, math.MaxInt32, 1<<20)
 	} else {
-		setDefault(&conf.MaxUploadBufferPerConnection, initialWindowSize, math.MaxInt32, transportDefaultConnFlow)
+		connFlow := int32(transportDefaultConnFlow)
+		if chromeFingerprint {
+			connFlow = chromeInitialSessionWindow - initialWindowSize
+		}
+		setDefault(&conf.MaxUploadBufferPerConnection, initialWindowSize, math.MaxInt32, connFlow)
 	}
 	if server {
 		setDefault(&conf.MaxUploadBufferPerStream, 1, math.MaxInt32, 1<<20)
 	} else {
-		setDefault(&conf.MaxUploadBufferPerStream, 1, math.MaxInt32, transportDefaultStreamFlow)
+		streamFlow := int32(transportDefaultStreamFlow)
+		if chromeFingerprint {
+			streamFlow = chromeInitialStreamWindow
+		}
+		setDefault(&conf.MaxUploadBufferPerStream, 1, math.MaxInt32, streamFlow)
 	}
-	setDefault(&conf.MaxReadFrameSize, minMaxFrameSize, maxFrameSize, defaultMaxReadFrameSize)
+	maxReadFrameSize := uint32(defaultMaxReadFrameSize)
+	if chromeFingerprint {
+		maxReadFrameSize = chromeDefaultMaxFrameSize
+	}
+	setDefault(&conf.MaxReadFrameSize, minMaxFrameSize, maxFrameSize, maxReadFrameSize)
 	setDefault(&conf.PingTimeout, 1, math.MaxInt64, 15*time.Second)
 }
 

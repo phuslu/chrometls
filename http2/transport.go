@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -87,6 +88,9 @@ func (t *Transport) maxHeaderListSize() uint32 {
 		}
 	}
 	if n <= 0 {
+		if !t.DisableChromeFingerprint {
+			return chromeMaxHeaderListSize
+		}
 		return 10 << 20
 	}
 	if n >= 0xffffffff {
@@ -277,6 +281,14 @@ type ClientConn struct {
 	werr error        // first write error that has occurred
 	hbuf bytes.Buffer // HPACK encoder writes into this
 	henc *hpack.Encoder
+
+	// priorityDeps mirrors Chromium's HTTP/2 dependency tree. It maintains
+	// its own lock because stream destruction does not hold wmu.
+	priorityDeps chromePriorityDependencies
+
+	lastRead            atomic.Int64
+	prefacePingInFlight atomic.Bool
+	nextPrefacePingID   atomic.Uint64
 }
 
 // clientStream is the state for a single HTTP/2 stream. One of these
@@ -492,6 +504,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 	if VerboseLogs {
 		t.vlogf("http2: Transport creating client conn %p to %v", cc, c.RemoteAddr())
 	}
+	cc.lastRead.Store(time.Now().UnixNano())
 
 	cc.cond = sync.NewCond(&cc.mu)
 	cc.flow.init()
@@ -514,6 +527,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 	cc.fr.MaxHeaderListSize = t.maxHeaderListSize()
 
 	cc.henc = hpack.NewEncoder(&cc.hbuf)
+	cc.henc.SetChromeIndexingPolicy(!t.DisableChromeFingerprint)
 	cc.henc.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
 	cc.peerMaxHeaderTableSize = initialHeaderTableSize
 
@@ -522,25 +536,34 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 		cc.tlsState = &state
 	}
 
-	initialSettings := []Setting{
-		{ID: SettingEnablePush, Val: 0},
-		{ID: SettingInitialWindowSize, Val: uint32(cc.initialStreamRecvWindowSize)},
-	}
-	initialSettings = append(initialSettings, Setting{ID: SettingMaxFrameSize, Val: conf.MaxReadFrameSize})
-	if max := t.maxHeaderListSize(); max != 0 {
-		initialSettings = append(initialSettings, Setting{ID: SettingMaxHeaderListSize, Val: max})
-	}
-	if maxHeaderTableSize != initialHeaderTableSize {
-		initialSettings = append(initialSettings, Setting{ID: SettingHeaderTableSize, Val: maxHeaderTableSize})
+	var initialSettings []Setting
+	if t.DisableChromeFingerprint {
+		initialSettings = []Setting{
+			{ID: SettingEnablePush, Val: 0},
+			{ID: SettingInitialWindowSize, Val: uint32(cc.initialStreamRecvWindowSize)},
+		}
+		initialSettings = append(initialSettings, Setting{ID: SettingMaxFrameSize, Val: conf.MaxReadFrameSize})
+		if max := t.maxHeaderListSize(); max != 0 {
+			initialSettings = append(initialSettings, Setting{ID: SettingMaxHeaderListSize, Val: max})
+		}
+		if maxHeaderTableSize != initialHeaderTableSize {
+			initialSettings = append(initialSettings, Setting{ID: SettingHeaderTableSize, Val: maxHeaderTableSize})
+		}
+	} else {
+		initialSettings = chromeClientSettings(conf, t.maxHeaderListSize())
 	}
 
 	cc.bw.Write(clientPreface)
 	cc.fr.WriteSettings(initialSettings...)
 	cc.fr.WriteWindowUpdate(0, uint32(conf.MaxUploadBufferPerConnection))
-	cc.inflow.init(
-		conf.MaxUploadBufferPerConnection+initialWindowSize,
-		conf.WindowUpdateThreshold,
-	)
+	if !t.DisableChromeFingerprint && conf.WindowUpdateThreshold == 0 {
+		cc.inflow.initChrome(conf.MaxUploadBufferPerConnection + initialWindowSize)
+	} else {
+		cc.inflow.init(
+			conf.MaxUploadBufferPerConnection+initialWindowSize,
+			conf.WindowUpdateThreshold,
+		)
+	}
 	cc.bw.Flush()
 	if cc.werr != nil {
 		cc.Close()
@@ -1267,7 +1290,7 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	// sent by writeRequestBody below, along with any Trailers,
 	// again in form HEADERS{1}, CONTINUATION{0,})
 	cc.hbuf.Reset()
-	res, err := encodeRequestHeaders(req, cs.requestedGzip, cc.peerMaxHeaderListSize, func(name, value string) {
+	res, err := encodeRequestHeaders(req, cs.requestedGzip, cc.peerMaxHeaderListSize, !cc.t.DisableChromeFingerprint, func(name, value string) {
 		cc.writeHeader(name, value)
 	})
 	if err != nil {
@@ -1278,12 +1301,22 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	// Write the request.
 	endStream := !res.HasBody && !res.HasTrailers
 	cs.sentHeaders = true
-	err = cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
+	var priority PriorityParam
+	if !cc.t.DisableChromeFingerprint {
+		opts := requestOptionsFromContext(ctx)
+		priority = cc.priorityDeps.onStreamCreation(cs.ID, opts.Priority)
+	}
+	err = cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs, priority)
 	traceWroteHeaders(cs.trace)
 	return err
 }
 
-func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
+func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, chromeFingerprint bool, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
+	opts := requestOptionsFromContext(req.Context())
+	headerOrder := opts.HeaderOrder
+	if chromeFingerprint && len(headerOrder) == 0 {
+		headerOrder = chromeDefaultHeaderOrder
+	}
 	return httpcommon.EncodeHeaders(req.Context(), httpcommon.EncodeHeadersParam{
 		Request: httpcommon.Request{
 			Header:              req.Header,
@@ -1296,6 +1329,8 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 		AddGzipHeader:         addGzipHeader,
 		PeerMaxHeaderListSize: peerMaxHeaderListSize,
 		DefaultUserAgent:      defaultUserAgent,
+		ChromeFingerprint:     chromeFingerprint,
+		HeaderOrder:           headerOrder,
 	}, headerf)
 }
 
@@ -1438,7 +1473,8 @@ func (cc *ClientConn) awaitOpenSlotForStreamLocked(cs *clientStream) error {
 }
 
 // requires cc.wmu be held
-func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
+func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte, priority PriorityParam) error {
+	cc.maybeWritePrefacePingLocked()
 	first := true // first frame written (HEADERS is first, then CONTINUATION)
 	for len(hdrs) > 0 && cc.werr == nil {
 		chunk := hdrs
@@ -1453,6 +1489,7 @@ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize
 				BlockFragment: chunk,
 				EndStream:     endStream,
 				EndHeaders:    endHeaders,
+				Priority:      priority,
 			})
 			first = false
 		} else {
@@ -1461,6 +1498,25 @@ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize
 	}
 	cc.bw.Flush()
 	return cc.werr
+}
+
+// maybeWritePrefacePingLocked mirrors Chromium's MaybeSendPrefacePing. The
+// caller must hold wmu.
+func (cc *ClientConn) maybeWritePrefacePingLocked() {
+	if cc.t.DisableChromeFingerprint || cc.prefacePingInFlight.Load() {
+		return
+	}
+	lastRead := time.Unix(0, cc.lastRead.Load())
+	if time.Since(lastRead) <= time.Duration(chromePrefacePingIdlePeriod)*time.Second {
+		return
+	}
+	var payload [8]byte
+	id := cc.nextPrefacePingID.Add(1)
+	binary.BigEndian.PutUint64(payload[:], id)
+	cc.prefacePingInFlight.Store(true)
+	if err := cc.fr.WritePing(false, payload); err != nil {
+		cc.prefacePingInFlight.Store(false)
+	}
 }
 
 // internal error values; they don't escape to callers
@@ -1594,6 +1650,9 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 			data := remain[:allowed]
 			remain = remain[allowed:]
 			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
+			if len(data) > 0 {
+				cc.maybeWritePrefacePingLocked()
+			}
 			err = cc.fr.WriteData(cs.ID, sentEnd, data)
 			if err == nil {
 				// TODO(bradfitz): this flush is for latency, not bandwidth.
@@ -1642,7 +1701,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 	// Two ways to send END_STREAM: either with trailers, or
 	// with an empty DATA frame.
 	if len(trls) > 0 {
-		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls)
+		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls, PriorityParam{})
 	} else {
 		err = cc.fr.WriteData(cs.ID, true, nil)
 	}
@@ -1744,7 +1803,11 @@ type resAndError struct {
 // requires cc.mu be held.
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 	cs.flow.conn = &cc.flow
-	cs.inflow.init(cc.initialStreamRecvWindowSize, cc.t.WindowUpdateThreshold)
+	if !cc.t.DisableChromeFingerprint && cc.t.WindowUpdateThreshold == 0 {
+		cs.inflow.initChrome(cc.initialStreamRecvWindowSize)
+	} else {
+		cs.inflow.init(cc.initialStreamRecvWindowSize, cc.t.WindowUpdateThreshold)
+	}
 	cs.ID = cc.nextStreamID
 	cc.nextStreamID += 2
 	cc.streams[cs.ID] = cs
@@ -1757,6 +1820,7 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 	cc.mu.Lock()
 	slen := len(cc.streams)
 	delete(cc.streams, id)
+	cc.priorityDeps.onStreamDestruction(id)
 	if len(cc.streams) != slen-1 {
 		panic("forgetting unknown stream id")
 	}
@@ -1910,6 +1974,7 @@ func (rl *clientConnReadLoop) run() error {
 	}
 	for {
 		f, err := cc.fr.ReadFrame()
+		cc.lastRead.Store(time.Now().UnixNano())
 		if t != nil {
 			t.Reset(readIdleTimeout)
 		}
@@ -2708,6 +2773,10 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if c, ok := cc.pings[f.Data]; ok {
 			close(c)
 			delete(cc.pings, f.Data)
+		}
+		if cc.prefacePingInFlight.Load() &&
+			binary.BigEndian.Uint64(f.Data[:]) == cc.nextPrefacePingID.Load() {
+			cc.prefacePingInFlight.Store(false)
 		}
 		if cc.pendingResets > 0 {
 			// See clientStream.cleanupWriteRequest.

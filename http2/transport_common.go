@@ -46,6 +46,16 @@ func ConfigureTransports(t1 *http.Transport) (*Transport, error) {
 //
 // Deprecated: Use [http.Transport] instead.
 type Transport struct {
+	// DisableChromeFingerprint restores the stock Go HTTP/2 wire behavior.
+	// By default the client uses the HTTP/2 profile of Chromium
+	// 154.0.8037.49: sorted initial SETTINGS, 6 MiB stream and 15 MiB
+	// connection receive windows, Chromium pseudo-header ordering, ordered
+	// request headers, HPACK indexing, and RFC 7540 priority in HEADERS.
+	//
+	// Explicit Transport settings can still override individual profile
+	// values, but doing so changes the fingerprint.
+	DisableChromeFingerprint bool
+
 	// DialTLSContext specifies an optional dial function with context for
 	// creating TLS connections for requests.
 	//
@@ -100,19 +110,20 @@ type Transport struct {
 	// MaxHeaderListSize is the http2 SETTINGS_MAX_HEADER_LIST_SIZE to
 	// send in the initial settings frame. It is how many bytes
 	// of response headers are allowed. Unlike the http2 spec, zero here
-	// means to use a default limit (currently 10MB). If you actually
-	// want to advertise an unlimited value to the peer, Transport
-	// interprets the highest possible value here (0xffffffff or 1<<32-1)
-	// to mean no limit.
+	// means to use 256 KiB with the default Chrome fingerprint (10 MiB when
+	// DisableChromeFingerprint is set). If you actually want to advertise an
+	// unlimited value to the peer, Transport interprets the highest possible
+	// value here (0xffffffff or 1<<32-1) to mean no limit.
 	//
 	// Deprecated: Use [http.Transport.MaxResponseHeaderBytes] instead.
 	MaxHeaderListSize uint32
 
 	// MaxReadFrameSize is the http2 SETTINGS_MAX_FRAME_SIZE to send in the
 	// initial settings frame. It is the size in bytes of the largest frame
-	// payload that the sender is willing to receive. If 0, no setting is
-	// sent, and the value is provided by the peer, which should be 16384
-	// according to the spec:
+	// payload that the sender is willing to receive. If 0, the Chrome
+	// fingerprint uses the protocol default of 16384 and omits the setting.
+	// With DisableChromeFingerprint set, the legacy 1 MiB Go default is used.
+	// The protocol default is:
 	// https://datatracker.ietf.org/doc/html/rfc7540#section-6.5.2.
 	// Values are bounded in the range 16k to 16M.
 	//
@@ -123,8 +134,8 @@ type Transport struct {
 	// MaxDecoderHeaderTableSize optionally specifies the http2
 	// SETTINGS_HEADER_TABLE_SIZE to send in the initial settings frame. It
 	// informs the remote endpoint of the maximum size of the header compression
-	// table used to decode header blocks, in octets. If zero, the default value
-	// of 4096 is used.
+	// table used to decode header blocks, in octets. If zero, 64 KiB is used
+	// with the default Chrome fingerprint and 4096 otherwise.
 	//
 	// Deprecated: Use [http.Transport.HTTP2] and
 	// [http.HTTP2Config.MaxDecoderHeaderTableSize] instead.
@@ -133,7 +144,8 @@ type Transport struct {
 	// MaxEncoderHeaderTableSize optionally specifies an upper limit for the
 	// header compression table used for encoding request headers. Received
 	// SETTINGS_HEADER_TABLE_SIZE settings are capped at this limit. If zero,
-	// the default value of 4096 is used.
+	// the peer's value is used with the default Chrome fingerprint and 4096 is
+	// used otherwise.
 	//
 	// Deprecated: Use [http.Transport.HTTP2] and
 	// [http.HTTP2Config.MaxEncoderHeaderTableSize] instead.
@@ -199,7 +211,10 @@ type Transport struct {
 	// WindowUpdateThreshold controls how many received bytes may accumulate
 	// before the transport sends flow-control WINDOW_UPDATE frames. A larger
 	// value reduces tiny writes on TLS connections at the cost of increasing
-	// the window replenishment latency. Zero uses the upstream 4 KiB default.
+	// the window replenishment latency. Zero uses Chromium's half-window rule
+	// with the default Chrome fingerprint and the upstream 4 KiB threshold
+	// when DisableChromeFingerprint is set. A non-zero value always selects the
+	// fixed threshold and therefore changes the fingerprint.
 	WindowUpdateThreshold int32
 
 	// Internal state, differs between wrapped and non-wrapped implementations.

@@ -26,8 +26,16 @@ type Encoder struct {
 	// tableSizeUpdate indicates whether "Header Table Size
 	// Update" is required.
 	tableSizeUpdate bool
+	chromePolicy    bool
 	w               io.Writer
 	buf             []byte
+}
+
+// SetChromeIndexingPolicy selects Chromium's default HPACK indexing policy.
+// When enabled, pseudo-header fields are only added to the dynamic table when
+// their name is ":authority".
+func (e *Encoder) SetChromeIndexingPolicy(enabled bool) {
+	e.chromePolicy = enabled
 }
 
 // NewEncoder returns a new Encoder which performs HPACK encoding. An
@@ -137,7 +145,13 @@ func (e *Encoder) SetMaxDynamicTableSizeLimit(v uint32) {
 
 // shouldIndex reports whether f should be indexed.
 func (e *Encoder) shouldIndex(f HeaderField) bool {
-	return !f.Sensitive && f.Size() <= e.dynTab.maxSize
+	if f.Sensitive || f.Size() > e.dynTab.maxSize {
+		return false
+	}
+	if e.chromePolicy && len(f.Name) > 0 && f.Name[0] == ':' {
+		return f.Name == ":authority"
+	}
+	return true
 }
 
 // appendIndexed appends index i, as encoded in "Indexed Header Field"

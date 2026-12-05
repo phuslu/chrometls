@@ -6,6 +6,8 @@
 
 package http2
 
+import "time"
+
 // defaultInflowMinRefresh is the minimum number of bytes we'll send for a
 // flow control window update.
 const defaultInflowMinRefresh = 4 << 10
@@ -20,6 +22,9 @@ type inflow struct {
 	avail      int32
 	unsent     int32
 	minRefresh int32
+	maxWindow  int32
+	chrome     bool
+	lastUpdate time.Time
 }
 
 // init sets the initial window and the minimum WINDOW_UPDATE increment.
@@ -29,6 +34,15 @@ func (f *inflow) init(n, minRefresh int32) {
 	}
 	f.avail = n
 	f.minRefresh = minRefresh
+}
+
+// initChrome configures Chromium's receive-window replenishment rule: send
+// WINDOW_UPDATE once more than half of the full window is ready to be acked.
+func (f *inflow) initChrome(n int32) {
+	f.avail = n
+	f.maxWindow = n
+	f.chrome = true
+	f.lastUpdate = time.Now()
 }
 
 // add adds n bytes to the window, with a maximum window size of max,
@@ -50,6 +64,16 @@ func (f *inflow) add(n int) (connAdd int32) {
 		panic("flow control update exceeds maximum window size")
 	}
 	f.unsent = int32(unsent)
+	if f.chrome {
+		now := time.Now()
+		if f.unsent > f.maxWindow/2 || now.Sub(f.lastUpdate) >= time.Duration(chromeWindowUpdateDelay)*time.Second {
+			f.lastUpdate = now
+			f.avail += f.unsent
+			f.unsent = 0
+			return int32(unsent)
+		}
+		return 0
+	}
 	if f.unsent < f.minRefresh && f.unsent < f.avail {
 		// If there aren't at least minRefresh bytes of window to send,
 		// and this update won't at least double the window, buffer the update for later.

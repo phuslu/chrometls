@@ -146,8 +146,13 @@ resp, err := client.Get("https://www.google.com/")
 HTTP/2 framing is handled by the repository's fork of Go's HTTP/2 implementation.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
-`github.com/phuslu/chrometls/http2`. It supports batching flow-control updates
-to reduce tiny TLS writes:
+`github.com/phuslu/chrometls/http2`. Its client transport uses the pinned
+Chromium 154 HTTP/2 fingerprint by default. Set
+`DisableChromeFingerprint: true` to restore legacy Go wire behavior.
+
+The fork also supports explicitly batching flow-control updates to reduce tiny
+TLS writes. An explicit threshold replaces Chromium's half-window update rule,
+so this option trades fingerprint compatibility for throughput:
 
 ```go
 transport := &http2.Transport{
@@ -158,8 +163,8 @@ transport := &http2.Transport{
 }
 ```
 
-See [http2/README.md](http2/README.md) for the provenance, benchmark results,
-and current Chrome HTTP/2 fingerprint gaps.
+See [http2/README.md](http2/README.md) for the Chrome profile, ordered-header
+request options, provenance, and benchmark results.
 
 ## Performance
 
@@ -169,8 +174,9 @@ Measurements used
 Go 1.27.4 on Linux/arm64 with four CPUs, TLS 1.3 with ECDSA P-256
 certificates, persistent connections, and the same Go `net/http` server for
 both clients. H1 uses persistent HTTP/1.1 connections. H2 uses
-`chrometls/http2.Transport` with a 256 KiB WINDOW_UPDATE threshold. Values are
-medians from three two-second benchmark runs.
+`chrometls/http2.Transport` with the legacy wire profile and a 256 KiB
+WINDOW_UPDATE threshold. Values are medians from three two-second benchmark
+runs.
 
 | Protocol | Response | Concurrency | chrometls | crypto/tls | Relative |
 |---|---:|---:|---:|---:|---:|
