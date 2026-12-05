@@ -38,6 +38,7 @@ type http2Config struct {
 	WriteByteTimeout             time.Duration
 	PermitProhibitedCipherSuites bool
 	CountError                   func(errType string)
+	WindowUpdateThreshold        int32
 }
 
 // configFromServer merges configuration settings from
@@ -55,6 +56,7 @@ func configFromServer(h1 *http.Server, h2 *Server) http2Config {
 		WriteByteTimeout:             h2.WriteByteTimeout,
 		PermitProhibitedCipherSuites: h2.PermitProhibitedCipherSuites,
 		CountError:                   h2.CountError,
+		WindowUpdateThreshold:        h2.WindowUpdateThreshold,
 	}
 	fillNetHTTPConfig(&conf, h1.HTTP2)
 	setConfigDefaults(&conf, true)
@@ -72,6 +74,7 @@ func configFromTransport(h2 *Transport) http2Config {
 		SendPingTimeout:             h2.ReadIdleTimeout,
 		PingTimeout:                 h2.PingTimeout,
 		WriteByteTimeout:            h2.WriteByteTimeout,
+		WindowUpdateThreshold:       h2.WindowUpdateThreshold,
 	}
 
 	// Unlike most config fields, where out-of-range values revert to the default,

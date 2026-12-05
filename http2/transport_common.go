@@ -196,6 +196,12 @@ type Transport struct {
 	// [http.HTTP2Config.CountError] instead.
 	CountError func(errType string)
 
+	// WindowUpdateThreshold controls how many received bytes may accumulate
+	// before the transport sends flow-control WINDOW_UPDATE frames. A larger
+	// value reduces tiny writes on TLS connections at the cost of increasing
+	// the window replenishment latency. Zero uses the upstream 4 KiB default.
+	WindowUpdateThreshold int32
+
 	// Internal state, differs between wrapped and non-wrapped implementations.
 	transportInternal
 }
