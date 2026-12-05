@@ -30,6 +30,18 @@ const (
 	connWriteBIOWireShift   = 32
 )
 
+func combinePackedResult(r1, r2, pointerSize uintptr) uint64 {
+	if pointerSize == 4 {
+		// 32-bit AAPCS returns a uint64 in r0/r1. purego exposes these as r1/r2.
+		return uint64(uint32(r1)) | uint64(uint32(r2))<<32
+	}
+	return uint64(r1)
+}
+
+func packedSyscallResult(r1, r2 uintptr) uint64 {
+	return combinePackedResult(r1, r2, unsafe.Sizeof(uintptr(0)))
+}
+
 // Flags mirroring native/chrome_tls.h.
 const (
 	FlagNoPostQuantum uint32 = 1 << 0
@@ -432,7 +444,7 @@ func (l *Lib) ConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, b
 	if len(wireIn) > int(connReadIOConsumedMask) {
 		wireIn = wireIn[:connReadIOConsumedMask]
 	}
-	r, _, _ := purego.SyscallN(
+	r1, r2, _ := purego.SyscallN(
 		l.connReadIOAddr,
 		conn,
 		slicePtr(wireIn),
@@ -443,12 +455,12 @@ func (l *Lib) ConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, b
 	runtime.KeepAlive(wireIn)
 	runtime.KeepAlive(plainOut)
 
-	packed := uint64(r)
+	packed := packedSyscallResult(r1, r2)
 	consumed := int32((packed >> connReadIOConsumedShift) & connReadIOConsumedMask)
 	if int(consumed) > len(wireIn) {
 		return ErrFatal, 0, false, false
 	}
-	return int32(uint32(r)), consumed,
+	return int32(uint32(packed)), consumed,
 		packed&connReadIODrainFlag != 0,
 		packed&connReadIOSessionFlag != 0
 }
@@ -470,7 +482,7 @@ func (l *Lib) ConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte
 	if len(plainIn) == 0 || len(wireOut) == 0 {
 		return 0, nil
 	}
-	r, _, _ := purego.SyscallN(
+	r1, r2, _ := purego.SyscallN(
 		l.connWriteBioAddr,
 		conn,
 		slicePtr(plainIn),
@@ -481,12 +493,12 @@ func (l *Lib) ConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte
 	runtime.KeepAlive(plainIn)
 	runtime.KeepAlive(wireOut)
 
-	packed := uint64(r)
+	packed := packedSyscallResult(r1, r2)
 	wireLen := int32(uint32(packed >> connWriteBIOWireShift))
 	if wireLen < 0 || int(wireLen) > len(wireOut) {
 		return ErrFatal, nil
 	}
-	return int32(uint32(r)), wireOut[:wireLen]
+	return int32(uint32(packed)), wireOut[:wireLen]
 }
 
 func (l *Lib) SupportsConnWriteBio() bool {
