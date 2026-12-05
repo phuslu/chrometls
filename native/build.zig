@@ -393,7 +393,7 @@ pub fn build(b: *std.Build) !void {
         all_step.dependOn(&install.step);
         embedded_sources.addCopyFileToSource(
             cross_lib.getEmittedBin(),
-            b.pathJoin(&.{ embedded_dir, b.fmt("bssl_{s}", .{ct.artifact}) }),
+            b.pathJoin(&.{ embedded_dir, ct.artifact }),
         );
     }
 }

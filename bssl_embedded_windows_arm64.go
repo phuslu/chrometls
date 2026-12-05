@@ -4,7 +4,7 @@ package chrometls
 
 import _ "embed"
 
-//go:embed bssl_chrometls-windows-arm64.dll
+//go:embed chrometls-windows-arm64.dll
 var bsslEmbeddedLibrary []byte
 
 func bsslEmbeddedLibraryData() ([]byte, string, error) {
