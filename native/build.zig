@@ -143,7 +143,7 @@ const brotli_srcs = [_][]const u8{
 // snapshot. Follow the dependency review gate in native/chrome_tls.cc.
 const bssl_root = "../naiveproxy/src/third_party/boringssl/src";
 const brotli_root = "../naiveproxy/src/third_party/brotli";
-const embedded_dir = "../internal/bssl";
+const embedded_dir = "..";
 
 fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
     const builtin = @import("builtin");
@@ -373,7 +373,7 @@ pub fn build(b: *std.Build) !void {
     const all_step = b.step("all", "Cross-compile libchrometls for all bundled platforms");
     const embed_step = b.step(
         "embed",
-        "Build all bundled platforms and refresh the libraries embedded by internal/bssl",
+        "Build all bundled platforms and refresh the top-level embedded libraries",
     );
     const embedded_sources = b.addUpdateSourceFiles();
     embed_step.dependOn(&embedded_sources.step);
@@ -393,7 +393,7 @@ pub fn build(b: *std.Build) !void {
         all_step.dependOn(&install.step);
         embedded_sources.addCopyFileToSource(
             cross_lib.getEmittedBin(),
-            b.pathJoin(&.{ embedded_dir, ct.artifact }),
+            b.pathJoin(&.{ embedded_dir, b.fmt("bssl_{s}", .{ct.artifact}) }),
         );
     }
 }

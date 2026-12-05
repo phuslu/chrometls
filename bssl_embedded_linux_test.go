@@ -1,6 +1,6 @@
 //go:build linux && (amd64 || arm64 || arm)
 
-package bssl
+package chrometls
 
 import (
 	"errors"
@@ -12,11 +12,11 @@ import (
 	"testing"
 )
 
-const fGetSeals = 0x040a
+const bsslFGetSeals = 0x040a
 
 func TestEmbeddedMemfdIsDefault(t *testing.T) {
-	if os.Getenv(embeddedMemfdHelperEnv) == "1" {
-		lib, err := Load("")
+	if os.Getenv(bsslEmbeddedMemfdHelperEnv) == "1" {
+		lib, err := bsslLoad("")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,7 +29,7 @@ func TestEmbeddedMemfdIsDefault(t *testing.T) {
 		}
 		for _, entry := range entries {
 			target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
-			if err == nil && strings.Contains(target, "memfd:"+embeddedMemfdName) {
+			if err == nil && strings.Contains(target, "memfd:"+bsslEmbeddedMemfdName) {
 				t.Fatalf("memfd was not closed after loading: %s -> %s", entry.Name(), target)
 			}
 		}
@@ -43,18 +43,18 @@ func TestEmbeddedMemfdIsDefault(t *testing.T) {
 	if _, err := os.Stat("/proc/self/fd"); err != nil {
 		t.Skipf("memfd loading requires /proc/self/fd: %v", err)
 	}
-	runEmbeddedHelper(t, "TestEmbeddedMemfdIsDefault", embeddedMemfdHelperEnv, cachePath)
+	bsslRunEmbeddedHelper(t, "TestEmbeddedMemfdIsDefault", bsslEmbeddedMemfdHelperEnv, cachePath)
 }
 
 func TestEmbeddedMemfdIsSealed(t *testing.T) {
 	if _, err := os.Stat("/proc/self/fd"); err != nil {
 		t.Skipf("memfd loading requires /proc/self/fd: %v", err)
 	}
-	prepared, err := prepareEmbeddedMemfd()
+	prepared, err := bsslPrepareEmbeddedMemfd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prepared.Close()
+	defer prepared.bsslClose()
 
 	file, err := os.Open(prepared.path)
 	if err != nil {
@@ -62,7 +62,7 @@ func TestEmbeddedMemfdIsSealed(t *testing.T) {
 	}
 	defer file.Close()
 
-	seals, err := getMemfdSeals(int(file.Fd()))
+	seals, err := bsslGetMemfdSeals(int(file.Fd()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,13 +73,13 @@ func TestEmbeddedMemfdIsSealed(t *testing.T) {
 }
 
 func TestEmbeddedMemfdRetriesWithoutExecFlag(t *testing.T) {
-	original := createMemfd
+	original := bsslCreateMemfd
 	defer func() {
-		createMemfd = original
+		bsslCreateMemfd = original
 	}()
 
 	calls := 0
-	createMemfd = func(name string, flags int) (int, error) {
+	bsslCreateMemfd = func(name string, flags int) (int, error) {
 		calls++
 		if calls == 1 {
 			if flags&mfdExec == 0 {
@@ -90,25 +90,25 @@ func TestEmbeddedMemfdRetriesWithoutExecFlag(t *testing.T) {
 		if flags&mfdExec != 0 {
 			t.Fatal("retry kept unsupported MFD_EXEC")
 		}
-		return syscallMemfdCreate(name, flags)
+		return bsslSyscallMemfdCreate(name, flags)
 	}
 
-	prepared, err := prepareEmbeddedMemfd()
+	prepared, err := bsslPrepareEmbeddedMemfd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared.Close()
+	prepared.bsslClose()
 	if calls != 2 {
 		t.Fatalf("memfd_create calls = %d, want 2", calls)
 	}
 }
 
 func TestEmbeddedCacheFallback(t *testing.T) {
-	if os.Getenv(embeddedMemfdHelperEnv) == "1" {
-		createMemfd = func(string, int) (int, error) {
+	if os.Getenv(bsslEmbeddedMemfdHelperEnv) == "1" {
+		bsslCreateMemfd = func(string, int) (int, error) {
 			return -1, errors.New("memfd unavailable")
 		}
-		lib, err := Load("")
+		lib, err := bsslLoad("")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -125,18 +125,18 @@ func TestEmbeddedCacheFallback(t *testing.T) {
 		return
 	}
 
-	runEmbeddedHelper(t, "TestEmbeddedCacheFallback", embeddedMemfdHelperEnv, t.TempDir())
+	bsslRunEmbeddedHelper(t, "TestEmbeddedCacheFallback", bsslEmbeddedMemfdHelperEnv, t.TempDir())
 }
 
-func getMemfdSeals(fd int) (int, error) {
-	seals, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), fGetSeals, 0)
+func bsslGetMemfdSeals(fd int) (int, error) {
+	seals, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), bsslFGetSeals, 0)
 	if errno != 0 {
 		return 0, errno
 	}
 	return int(seals), nil
 }
 
-func runEmbeddedHelper(t *testing.T, testName, helperEnv, cacheDir string) {
+func bsslRunEmbeddedHelper(t *testing.T, testName, helperEnv, cacheDir string) {
 	t.Helper()
 
 	exe, err := os.Executable()
@@ -145,7 +145,7 @@ func runEmbeddedHelper(t *testing.T, testName, helperEnv, cacheDir string) {
 	}
 	cmd := exec.Command(exe, "-test.run=^"+testName+"$")
 	cmd.Dir = t.TempDir()
-	cmd.Env = cleanHelperEnv(os.Environ())
+	cmd.Env = bsslCleanHelperEnv(os.Environ())
 	cmd.Env = append(cmd.Env,
 		helperEnv+"=1",
 		"CHROMETLS_CACHE_DIR="+cacheDir,

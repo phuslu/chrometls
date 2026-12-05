@@ -11,8 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/phuslu/chrometls/internal/bssl"
 )
 
 const (
@@ -42,7 +40,7 @@ var (
 // on the underlying Go net.Conn.
 type Conn struct {
 	rawConn    net.Conn
-	lib        *bssl.Lib
+	lib        *bsslLib
 	cfg        *Config
 	sessionKey string
 
@@ -88,7 +86,7 @@ func (e *ECHRejectedError) Error() string {
 
 var _ net.Conn = (*Conn)(nil)
 
-func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, sessionKey string) (*Conn, error) {
+func newConn(rawConn net.Conn, lib *bsslLib, ctxHandle uintptr, cfg *Config, sessionKey string) (*Conn, error) {
 	if rawConn == nil {
 		return nil, errors.New("chrometls: nil underlying net.Conn")
 	}
@@ -109,25 +107,25 @@ func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, se
 
 	var flags uint32
 	if cfgCopy.NoPostQuantum {
-		flags |= bssl.FlagNoPostQuantum
+		flags |= bsslFlagNoPostQuantum
 	}
 	if cfgCopy.DisableALPS {
-		flags |= bssl.FlagNoALPS
+		flags |= bsslFlagNoALPS
 	}
 	if cfgCopy.UseOldALPSCodepoint {
-		flags |= bssl.FlagUseOldALPS
+		flags |= bsslFlagUseOldALPS
 	}
 	if cfgCopy.DisableECHGrease {
-		flags |= bssl.FlagNoECHGrease
+		flags |= bsslFlagNoECHGrease
 	}
 	if cfgCopy.DisableExtensionPermutation {
-		flags |= bssl.FlagNoPermuteExt
+		flags |= bsslFlagNoPermuteExt
 	}
 	if cfgCopy.InsecureSkipVerify && cfgCopy.VerifyPeerCertificate == nil {
-		flags |= bssl.FlagSkipVerify
+		flags |= bsslFlagSkipVerify
 	}
 	if cfgCopy.TLS13Only {
-		flags |= bssl.FlagTLS13Only
+		flags |= bsslFlagTLS13Only
 	}
 
 	sni := cfgCopy.ServerName
@@ -136,28 +134,28 @@ func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, se
 		sni = ""
 	}
 
-	handle := lib.ConnNew(ctxHandle, sni, alpnWire, flags)
+	handle := lib.bsslConnNew(ctxHandle, sni, alpnWire, flags)
 	if handle == 0 {
 		return nil, errors.New("chrometls: chrome_tls_conn_new failed")
 	}
 
 	if len(cfgCopy.ECHConfigList) > 0 {
-		if lib.ConnSetECHConfig(handle, cfgCopy.ECHConfigList) != bssl.OK {
-			errMsg := lib.ConnLastError(handle)
-			lib.ConnFree(handle)
+		if lib.bsslConnSetECHConfig(handle, cfgCopy.ECHConfigList) != bsslOK {
+			errMsg := lib.bsslConnLastError(handle)
+			lib.bsslConnFree(handle)
 			return nil, fmt.Errorf("chrometls: set ECH config: %s", errMsg)
 		}
 	}
 	if len(cfgCopy.TrustAnchorIDs) > 0 {
-		if lib.ConnSetTrustAnchors(handle, cfgCopy.TrustAnchorIDs) != bssl.OK {
-			errMsg := lib.ConnLastError(handle)
-			lib.ConnFree(handle)
+		if lib.bsslConnSetTrustAnchors(handle, cfgCopy.TrustAnchorIDs) != bsslOK {
+			errMsg := lib.bsslConnLastError(handle)
+			lib.bsslConnFree(handle)
 			return nil, fmt.Errorf("chrometls: set trust anchors: %s", errMsg)
 		}
 	}
 	if cfgCopy.ClientSessionCache != nil && sessionKey != "" {
 		if sess, ok := cfgCopy.ClientSessionCache.Get(sessionKey); ok && len(sess) > 0 {
-			_ = lib.ConnSetSession(handle, sess)
+			_ = lib.bsslConnSetSession(handle, sess)
 		}
 	}
 
@@ -171,7 +169,7 @@ func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, se
 			ServerName: cfgCopy.ServerName,
 		},
 	}
-	c.cleanup = runtime.AddCleanup(c, lib.ConnFree, handle)
+	c.cleanup = runtime.AddCleanup(c, lib.bsslConnFree, handle)
 	return c, nil
 }
 
@@ -268,15 +266,15 @@ func (c *Conn) doHandshakeLocked() error {
 			return errConnClosed
 		}
 		c.feedBufferedLocked()
-		ret := c.lib.ConnHandshake(c.connHandle)
+		ret := c.lib.bsslConnHandshake(c.connHandle)
 		outBytes := c.drainBioLocked(wireBufPtr[:])
 		var lastErr string
 		var echRetryConfigs []byte
-		if ret == bssl.ErrFatal || ret == bssl.ErrECHRejected {
-			lastErr = c.lib.ConnLastError(c.connHandle)
+		if ret == bsslErrFatal || ret == bsslErrECHRejected {
+			lastErr = c.lib.bsslConnLastError(c.connHandle)
 		}
-		if ret == bssl.ErrECHRejected {
-			echRetryConfigs = c.lib.ConnGetECHRetryConfigs(c.connHandle)
+		if ret == bsslErrECHRejected {
+			echRetryConfigs = c.lib.bsslConnGetECHRetryConfigs(c.connHandle)
 		}
 		c.sslMu.Unlock()
 
@@ -294,11 +292,11 @@ func (c *Conn) doHandshakeLocked() error {
 			c.captureStateAfterHandshake()
 			return nil
 
-		case bssl.WantVerify:
+		case bsslWantVerify:
 			certs, verified, alert, err := c.verifyPeerCertificates()
 			c.sslMu.Lock()
 			if !c.closed && c.connHandle != 0 {
-				c.lib.ConnSetVerifyResult(c.connHandle, err == nil, alert)
+				c.lib.bsslConnSetVerifyResult(c.connHandle, err == nil, alert)
 			}
 			c.sslMu.Unlock()
 			if err != nil {
@@ -312,7 +310,7 @@ func (c *Conn) doHandshakeLocked() error {
 				c.stateMu.Unlock()
 			}
 
-		case bssl.WantRead:
+		case bsslWantRead:
 			if c.hasBufferedInput() {
 				continue
 			}
@@ -328,14 +326,14 @@ func (c *Conn) doHandshakeLocked() error {
 				return err
 			}
 
-		case bssl.WantWrite:
+		case bsslWantWrite:
 			// Already drained and flushed outBytes above; loop again.
 
 		default:
 			if verifyErr != nil {
 				return verifyErr
 			}
-			if ret == bssl.ErrECHRejected {
+			if ret == bsslErrECHRejected {
 				return &ECHRejectedError{RetryConfigList: echRetryConfigs}
 			}
 			return fmt.Errorf("chrometls: tls handshake failed: %s", lastErr)
@@ -349,8 +347,8 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 		c.sslMu.Unlock()
 		return nil, nil, alertBadCertificate, errConnClosed
 	}
-	rawCerts, err := c.lib.ConnGetPeerCerts(c.connHandle)
-	echNameOverride := c.lib.ConnGetECHNameOverride(c.connHandle)
+	rawCerts, err := c.lib.bsslConnGetPeerCerts(c.connHandle)
+	echNameOverride := c.lib.bsslConnGetECHNameOverride(c.connHandle)
 	c.sslMu.Unlock()
 	if err != nil {
 		return nil, nil, alertBadCertificate, err
@@ -415,11 +413,11 @@ func (c *Conn) captureStateAfterHandshake() {
 		c.sslMu.Unlock()
 		return
 	}
-	ver := c.lib.ConnVersion(c.connHandle)
-	cipher := c.lib.ConnCipherID(c.connHandle)
-	alpn := c.lib.ConnGetALPN(c.connHandle)
-	resumed := c.lib.ConnDidResume(c.connHandle)
-	sess := c.lib.ConnTakeSession(c.connHandle)
+	ver := c.lib.bsslConnVersion(c.connHandle)
+	cipher := c.lib.bsslConnCipherID(c.connHandle)
+	alpn := c.lib.bsslConnGetALPN(c.connHandle)
+	resumed := c.lib.bsslConnDidResume(c.connHandle)
+	sess := c.lib.bsslConnTakeSession(c.connHandle)
 
 	// Populate PeerCertificates even if InsecureSkipVerify skipped WANT_VERIFY.
 	var certs []*x509.Certificate
@@ -427,7 +425,7 @@ func (c *Conn) captureStateAfterHandshake() {
 	needCerts := len(c.state.PeerCertificates) == 0
 	c.stateMu.RUnlock()
 	if needCerts {
-		if rawCerts, err := c.lib.ConnGetPeerCerts(c.connHandle); err == nil {
+		if rawCerts, err := c.lib.bsslConnGetPeerCerts(c.connHandle); err == nil {
 			for _, der := range rawCerts {
 				if parsed, perr := x509.ParseCertificate(der); perr == nil {
 					certs = append(certs, parsed)
@@ -454,7 +452,7 @@ func (c *Conn) harvestSessionLocked() []byte {
 	if c.cfg.ClientSessionCache == nil || c.sessionKey == "" || c.connHandle == 0 {
 		return nil
 	}
-	return c.lib.ConnTakeSession(c.connHandle)
+	return c.lib.bsslConnTakeSession(c.connHandle)
 }
 
 func (c *Conn) storeSession(sess []byte) {
@@ -497,11 +495,11 @@ func (c *Conn) Read(p []byte) (int, error) {
 			c.plainBuf = c.plainBuf[:cap(c.plainBuf)]
 			readBuf = c.plainBuf
 		}
-		if c.lib.SupportsConnReadIO() {
+		if c.lib.bsslSupportsConnReadIO() {
 			wireIn := c.rawInBuf[c.rawInOff:]
 			var consumed int32
 			var drain, sessionReady bool
-			n, consumed, drain, sessionReady = c.lib.ConnReadIO(c.connHandle, wireIn, readBuf)
+			n, consumed, drain, sessionReady = c.lib.bsslConnReadIO(c.connHandle, wireIn, readBuf)
 			c.rawInOff += int(consumed)
 			if c.rawInOff >= len(c.rawInBuf) {
 				c.rawInBuf = c.rawInBuf[:0]
@@ -515,13 +513,13 @@ func (c *Conn) Read(p []byte) (int, error) {
 			}
 		} else {
 			c.feedBufferedLocked()
-			n = c.lib.ConnRead(c.connHandle, readBuf)
+			n = c.lib.bsslConnRead(c.connHandle, readBuf)
 			sess = c.harvestSessionLocked()
 			outBytes = c.drainBioLocked(nil)
 		}
 		var lastErr string
-		if n == bssl.ErrFatal {
-			lastErr = c.lib.ConnLastError(c.connHandle)
+		if n == bsslErrFatal {
+			lastErr = c.lib.bsslConnLastError(c.connHandle)
 		}
 		c.sslMu.Unlock()
 
@@ -553,7 +551,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 		}
 
 		switch n {
-		case bssl.WantRead:
+		case bsslWantRead:
 			if c.hasBufferedInput() {
 				continue
 			}
@@ -572,7 +570,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 				return 0, rerr
 			}
 
-		case bssl.WantWrite:
+		case bsslWantWrite:
 			// Already drained and flushed above; continue loop.
 
 		default:
@@ -611,15 +609,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 		}
 		var n int32
 		var outBytes []byte
-		if c.lib.SupportsConnWriteBio() {
-			n, outBytes = c.lib.ConnWriteBio(c.connHandle, chunk, wireBufPtr[:])
+		if c.lib.bsslSupportsConnWriteBio() {
+			n, outBytes = c.lib.bsslConnWriteBio(c.connHandle, chunk, wireBufPtr[:])
 		} else {
-			n = c.lib.ConnWrite(c.connHandle, chunk)
+			n = c.lib.bsslConnWrite(c.connHandle, chunk)
 			outBytes = c.drainBioLocked(wireBufPtr[:])
 		}
 		var lastErr string
-		if n == bssl.ErrFatal {
-			lastErr = c.lib.ConnLastError(c.connHandle)
+		if n == bsslErrFatal {
+			lastErr = c.lib.bsslConnLastError(c.connHandle)
 		}
 		c.sslMu.Unlock()
 
@@ -638,10 +636,10 @@ func (c *Conn) Write(p []byte) (int, error) {
 			totalWritten += int(n)
 			continue
 		}
-		if n == bssl.WantWrite {
+		if n == bsslWantWrite {
 			continue
 		}
-		if n == bssl.WantRead {
+		if n == bsslWantRead {
 			// Rare during write unless renegotiation occurs; yield error rather than deadlock.
 			return totalWritten, errors.New("chrometls: unexpected WANT_READ during write")
 		}
@@ -669,14 +667,14 @@ func (c *Conn) Close() error {
 		c.closed = true
 		if c.connHandle != 0 {
 			if writeLocked && c.handshakeDone.Load() && c.handshakeErr == nil {
-				_ = c.lib.ConnShutdown(c.connHandle)
+				_ = c.lib.bsslConnShutdown(c.connHandle)
 				wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
 				outBytes = c.drainBioLocked(wireBufPtr[:])
 				defer wireBufPool.Put(wireBufPtr)
 			}
 			c.cleanup.Stop()
 			c.cleanup = runtime.Cleanup{}
-			c.lib.ConnFree(c.connHandle)
+			c.lib.bsslConnFree(c.connHandle)
 			c.connHandle = 0
 		}
 	}
@@ -706,7 +704,7 @@ func (c *Conn) drainPendingWire(wireBuf []byte) error {
 			c.sslMu.Unlock()
 			return net.ErrClosed
 		}
-		pending := c.lib.ConnBioPending(c.connHandle)
+		pending := c.lib.bsslConnBioPending(c.connHandle)
 		if pending <= 0 {
 			c.sslMu.Unlock()
 			return nil
@@ -714,7 +712,7 @@ func (c *Conn) drainPendingWire(wireBuf []byte) error {
 		if int(pending) > len(wireBuf) {
 			pending = int32(len(wireBuf))
 		}
-		n := c.lib.ConnBioRead(c.connHandle, wireBuf[:pending])
+		n := c.lib.bsslConnBioRead(c.connHandle, wireBuf[:pending])
 		c.sslMu.Unlock()
 		if n <= 0 {
 			return errors.New("chrometls: failed to drain pending TLS output")
@@ -772,7 +770,7 @@ func (c *Conn) readRawInput() (int, error) {
 
 func (c *Conn) feedBufferedLocked() {
 	for c.rawInOff < len(c.rawInBuf) {
-		written := c.lib.ConnBioWrite(c.connHandle, c.rawInBuf[c.rawInOff:])
+		written := c.lib.bsslConnBioWrite(c.connHandle, c.rawInBuf[c.rawInOff:])
 		if written <= 0 {
 			break
 		}
@@ -785,7 +783,7 @@ func (c *Conn) feedBufferedLocked() {
 }
 
 func (c *Conn) drainBioLocked(out []byte) []byte {
-	pending := c.lib.ConnBioPending(c.connHandle)
+	pending := c.lib.bsslConnBioPending(c.connHandle)
 	if pending <= 0 {
 		return nil
 	}
@@ -796,7 +794,7 @@ func (c *Conn) drainBioLocked(out []byte) []byte {
 	}
 	var off int
 	for off < len(out) {
-		n := c.lib.ConnBioRead(c.connHandle, out[off:])
+		n := c.lib.bsslConnBioRead(c.connHandle, out[off:])
 		if n <= 0 {
 			break
 		}

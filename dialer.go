@@ -6,8 +6,6 @@ import (
 	"net"
 	"runtime"
 	"sync"
-
-	"github.com/phuslu/chrometls/internal/bssl"
 )
 
 var sharedDialers sync.Map
@@ -32,7 +30,7 @@ type Dialer struct {
 
 type dialerState struct {
 	mu        sync.Mutex
-	lib       *bssl.Lib
+	lib       *bsslLib
 	ctxHandle uintptr
 }
 
@@ -40,7 +38,7 @@ func (s *dialerState) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctxHandle != 0 && s.lib != nil {
-		s.lib.CtxFree(s.ctxHandle)
+		s.lib.bsslCtxFree(s.ctxHandle)
 		s.ctxHandle = 0
 	}
 }
@@ -87,11 +85,11 @@ func (d *Dialer) ensureInit() error {
 	if d.Config != nil {
 		libPath = d.Config.LibraryPath
 	}
-	lib, err := bssl.Load(libPath)
+	lib, err := bsslLoad(libPath)
 	if err != nil {
 		return err
 	}
-	ctx := lib.CtxNew()
+	ctx := lib.bsslCtxNew()
 	if ctx == 0 {
 		return errors.New("chrometls: chrome_tls_ctx_new failed")
 	}

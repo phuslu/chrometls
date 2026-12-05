@@ -1,12 +1,12 @@
 //go:build !((linux && amd64) || (linux && arm64) || (linux && arm) || (darwin && amd64) || (darwin && arm64) || (windows && amd64) || (windows && arm64))
 
-package bssl
+package chrometls
 
 import (
 	"fmt"
 	"runtime"
 )
 
-func embeddedLibraryData() ([]byte, string, error) {
+func bsslEmbeddedLibraryData() ([]byte, string, error) {
 	return nil, "", fmt.Errorf("no embedded chrometls library for %s/%s", runtime.GOOS, runtime.GOARCH)
 }

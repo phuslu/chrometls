@@ -354,9 +354,9 @@ func TestWriteBioPartiallyDrainsWhenOutputSmall(t *testing.T) {
 	plain := bytes.Repeat([]byte{0x5a}, 32*1024)
 	wire := make([]byte, 1)
 	conn.sslMu.Lock()
-	n, out := conn.lib.ConnWriteBio(conn.connHandle, plain, wire)
-	pending := conn.lib.ConnBioPending(conn.connHandle)
-	lastErr := conn.lib.ConnLastError(conn.connHandle)
+	n, out := conn.lib.bsslConnWriteBio(conn.connHandle, plain, wire)
+	pending := conn.lib.bsslConnBioPending(conn.connHandle)
+	lastErr := conn.lib.bsslConnLastError(conn.connHandle)
 	conn.sslMu.Unlock()
 
 	if n <= 0 {
@@ -372,7 +372,7 @@ func TestWriteBioPartiallyDrainsWhenOutputSmall(t *testing.T) {
 	drain := make([]byte, 4096)
 	for pending > 0 {
 		conn.sslMu.Lock()
-		got := conn.lib.ConnBioRead(conn.connHandle, drain)
+		got := conn.lib.bsslConnBioRead(conn.connHandle, drain)
 		conn.sslMu.Unlock()
 		if got <= 0 {
 			t.Fatalf("ConnBioRead failed while draining %d pending bytes", pending)

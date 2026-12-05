@@ -66,7 +66,7 @@ type Config struct {
 
 	// LibraryPath explicitly specifies the path to the chrometls shared library.
 	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir,
-	// ./internal/bssl/lib, the platform-specific embedded library, and OS paths.
+	// local build directories, the platform-specific embedded library, and OS paths.
 	LibraryPath string
 }
 

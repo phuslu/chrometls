@@ -1,4 +1,4 @@
-package bssl
+package chrometls
 
 import "testing"
 
@@ -28,8 +28,8 @@ func TestCombinePackedResult(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := combinePackedResult(tt.r1, tt.r2, tt.pointerSize); got != tt.want {
-				t.Fatalf("combinePackedResult() = %#x, want %#x", got, tt.want)
+			if got := bsslCombinePackedResult(tt.r1, tt.r2, tt.pointerSize); got != tt.want {
+				t.Fatalf("bsslCombinePackedResult() = %#x, want %#x", got, tt.want)
 			}
 		})
 	}
