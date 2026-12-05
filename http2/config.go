@@ -71,7 +71,7 @@ func configFromTransport(h2 *Transport) http2Config {
 		MaxEncoderHeaderTableSize:    h2.MaxEncoderHeaderTableSize,
 		MaxDecoderHeaderTableSize:    h2.MaxDecoderHeaderTableSize,
 		MaxReadFrameSize:             h2.MaxReadFrameSize,
-		MaxUploadBufferPerConnection: h2.MaxReceiveBufferPerConnection,
+		MaxUploadBufferPerConnection: connWindowIncrement(h2.MaxReceiveBufferPerConnection),
 		MaxUploadBufferPerStream:     h2.MaxReceiveBufferPerStream,
 		SendPingTimeout:              h2.ReadIdleTimeout,
 		PingTimeout:                  h2.PingTimeout,
@@ -89,9 +89,28 @@ func configFromTransport(h2 *Transport) http2Config {
 
 	if h2.t1 != nil {
 		fillNetHTTPConfig(&conf, h2.t1.HTTP2)
+		// HTTP2Config documents this field as the total receive window too.
+		// net/http's legacy mapping stores it as a WINDOW_UPDATE increment.
+		if h2.t1.HTTP2 != nil && h2.t1.HTTP2.MaxReceiveBufferPerConnection != 0 {
+			conf.MaxUploadBufferPerConnection = connWindowIncrement(
+				int32(h2.t1.HTTP2.MaxReceiveBufferPerConnection),
+			)
+		}
 	}
 	setConfigDefaults(&conf, false, !h2.DisableChromeFingerprint)
 	return conf
+}
+
+// connWindowIncrement converts the documented total connection receive
+// window into the increment carried by the first WINDOW_UPDATE.
+func connWindowIncrement(total int32) int32 {
+	if total <= 0 {
+		return 0
+	}
+	if total <= initialWindowSize {
+		return 1
+	}
+	return total - initialWindowSize
 }
 
 func setDefault[T ~int | ~int32 | ~uint32 | ~int64](v *T, minval, maxval, defval T) {

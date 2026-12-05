@@ -223,9 +223,11 @@ type Transport struct {
 	// http.Transport; wrapped transports use their ResponseHeaderTimeout.
 	ResponseHeaderTimeout time.Duration
 
-	// MaxReceiveBufferPerConnection is the maximum size of the connection-level
-	// receive flow-control window. Zero uses the active profile default:
-	// 15 MiB for Chrome fingerprint mode and 1 GiB for legacy mode.
+	// MaxReceiveBufferPerConnection is the total size of the connection-level
+	// receive flow-control window. The first WINDOW_UPDATE carries this value
+	// minus the protocol's initial 65535-byte window. Zero uses the active
+	// profile default: 15 MiB for Chrome fingerprint mode and 1 GiB for legacy
+	// mode. Values below 131070 select the profile default.
 	MaxReceiveBufferPerConnection int32
 
 	// MaxReceiveBufferPerStream is the maximum size of the per-stream receive
@@ -483,9 +485,17 @@ func (t *Transport) logf(format string, args ...interface{}) {
 
 func (t *Transport) dialTLS(ctx context.Context, network, addr string, tlsCfg *tls.Config) (net.Conn, error) {
 	if t.DialTLSContext != nil {
-		return t.DialTLSContext(ctx, network, addr, tlsCfg)
+		c, err := t.DialTLSContext(ctx, network, addr, tlsCfg)
+		if err != nil {
+			return nil, err
+		}
+		return validateNegotiatedProtocol(c)
 	} else if t.DialTLS != nil {
-		return t.DialTLS(network, addr, tlsCfg)
+		c, err := t.DialTLS(network, addr, tlsCfg)
+		if err != nil {
+			return nil, err
+		}
+		return validateNegotiatedProtocol(c)
 	}
 
 	tlsCn, err := t.dialTLSWithContext(ctx, network, addr, tlsCfg)
@@ -500,6 +510,24 @@ func (t *Transport) dialTLS(ctx context.Context, network, addr string, tlsCfg *t
 		return nil, errors.New("http2: could not negotiate protocol mutually")
 	}
 	return tlsCn, nil
+}
+
+type negotiatedProtocoler interface {
+	NegotiatedProtocol() string
+}
+
+type tlsConnectionStater interface {
+	TLSConnectionState() tls.ConnectionState
+}
+
+func validateNegotiatedProtocol(c net.Conn) (net.Conn, error) {
+	if np, ok := c.(negotiatedProtocoler); ok {
+		if got := np.NegotiatedProtocol(); got != NextProtoTLS {
+			_ = c.Close()
+			return nil, fmt.Errorf("http2: unexpected ALPN protocol %q; want %q", got, NextProtoTLS)
+		}
+	}
+	return c, nil
 }
 
 // dialTLSWithContext uses tls.Dialer, added in Go 1.15, to open a TLS

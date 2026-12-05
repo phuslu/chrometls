@@ -15,13 +15,17 @@ const ChromeFingerprintVersion = "154.0.8037.49"
 
 // Chromium 154.0.8037.49 HTTP/2 defaults.
 const (
-	chromeHeaderTableSize       = 64 << 10
-	chromeInitialStreamWindow   = 6 << 20
-	chromeInitialSessionWindow  = 15 << 20
-	chromeMaxHeaderListSize     = 256 << 10
-	chromeDefaultMaxFrameSize   = 16 << 10
+	chromeHeaderTableSize      = 64 << 10
+	chromeInitialStreamWindow  = 6 << 20
+	chromeInitialSessionWindow = 15 << 20
+	chromeMaxHeaderListSize    = 256 << 10
+	chromeDefaultMaxFrameSize  = 16 << 10
+	// Chromium caps DATA payloads so the frame header and payload fit in one
+	// TLS record: kMaxSpdyFrameChunkSize = 16 KiB - 9.
+	chromeMaxDataFramePayload   = chromeDefaultMaxFrameSize - frameHeaderLen
 	chromeWindowUpdateDelay     = 5
 	chromePrefacePingIdlePeriod = 10
+	chromeHungInterval          = 10
 )
 
 // RequestPriority controls the RFC 7540 priority carried in the initial

@@ -2,9 +2,13 @@ package chrometls
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -149,6 +153,8 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 	if nd == nil {
 		nd = &net.Dialer{}
 	}
+	_, port, _ := net.SplitHostPort(addr)
+	sessionKey := sessionCacheKey(cfg, port)
 
 	for attempt := 0; ; attempt++ {
 		rawConn, err := nd.DialContext(ctx, network, addr)
@@ -156,7 +162,7 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 			return nil, err
 		}
 
-		conn, err := d.wrap(rawConn, cfg, addr)
+		conn, err := d.wrap(rawConn, cfg, sessionKey)
 		if err != nil {
 			_ = rawConn.Close()
 			return nil, err
@@ -196,11 +202,68 @@ func (d *Dialer) Client(rawConn net.Conn, cfg *Config) (*Conn, error) {
 	}
 	sessionKey := ""
 	if effectiveCfg != nil && effectiveCfg.ServerName != "" {
-		sessionKey = effectiveCfg.ServerName
-	} else if rawConn != nil && rawConn.RemoteAddr() != nil {
-		sessionKey = rawConn.RemoteAddr().String()
+		port := ""
+		if rawConn != nil && rawConn.RemoteAddr() != nil {
+			_, port, _ = net.SplitHostPort(rawConn.RemoteAddr().String())
+		}
+		sessionKey = sessionCacheKey(effectiveCfg, port)
 	}
 	return d.wrap(rawConn, effectiveCfg, sessionKey)
+}
+
+func sessionCacheKey(cfg *Config, port string) string {
+	if cfg == nil || cfg.ServerName == "" {
+		return ""
+	}
+	host := strings.ToLower(cfg.ServerName)
+	server := host
+	if port != "" {
+		server = net.JoinHostPort(host, port)
+	}
+
+	h := sha256.New()
+	writeHashString := func(s string) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(s)))
+		_, _ = h.Write(size[:])
+		_, _ = h.Write([]byte(s))
+	}
+	nextProtos := cfg.NextProtos
+	if nextProtos == nil {
+		nextProtos = []string{"h2", "http/1.1"}
+	}
+	for _, proto := range nextProtos {
+		writeHashString(proto)
+	}
+	var flags byte
+	if cfg.NoPostQuantum {
+		flags |= 1 << 0
+	}
+	if cfg.DisableALPS {
+		flags |= 1 << 1
+	}
+	if cfg.UseOldALPSCodepoint {
+		flags |= 1 << 2
+	}
+	if cfg.DisableECHGrease {
+		flags |= 1 << 3
+	}
+	if cfg.DisableExtensionPermutation {
+		flags |= 1 << 4
+	}
+	if cfg.TLS13Only {
+		flags |= 1 << 5
+	}
+	if cfg.InsecureSkipVerify {
+		flags |= 1 << 6
+	}
+	if cfg.DisableTrustAnchorIDs {
+		flags |= 1 << 7
+	}
+	_, _ = h.Write([]byte{flags})
+	writeHashString(string(cfg.ECHConfigList))
+	writeHashString(string(cfg.effectiveTrustAnchorIDs()))
+	return server + "#" + hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 func (d *Dialer) wrap(rawConn net.Conn, cfg *Config, sessionKey string) (*Conn, error) {

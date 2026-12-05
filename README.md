@@ -177,7 +177,9 @@ transport := &http2.Transport{
 
 All three fields are optional. Zero values retain the active profile defaults.
 Changing either receive-window field changes the default Chrome HTTP/2
-fingerprint; `ResponseHeaderTimeout` does not.
+fingerprint; `ResponseHeaderTimeout` does not. In Chrome fingerprint mode,
+DATA payloads are capped at 16375 bytes so each DATA frame and its 9-byte
+header fit in one TLS record, matching Chromium's `kMaxSpdyFrameChunkSize`.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
 `github.com/phuslu/chrometls/http2`. Its client transport uses the pinned
@@ -288,7 +290,12 @@ Common `Config` fields:
 - `ClientSessionCache` enables TLS session resumption.
 
 Chrome-specific options include post-quantum key exchange, ALPS, ECH GREASE,
-extension permutation, trust anchor IDs, and TLS 1.3-only mode.
+extension permutation, trust anchor IDs, and TLS 1.3-only mode. By default,
+the requested Trust Anchor IDs are generated from the Chromium 154 compiled-in
+Chrome Root Store. Set `DisableTrustAnchorIDs` to omit the extension.
+
+`NewLRUClientSessionCache` follows Chromium's cache semantics: it retains two
+sessions per key and removes TLS 1.3 sessions when they are used.
 
 ## Native Library
 

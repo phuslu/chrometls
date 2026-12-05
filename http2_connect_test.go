@@ -75,6 +75,12 @@ func TestHTTP2ConnectFullDuplex(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT status = %s, want 200 OK", resp.Status)
 	}
+	if resp.TLS == nil {
+		t.Fatal("CONNECT response TLS state is nil")
+	}
+	if got, want := resp.TLS.NegotiatedProtocol, "h2"; got != want {
+		t.Fatalf("CONNECT negotiated protocol = %q, want %q", got, want)
+	}
 
 	got, err := io.ReadAll(resp.Body)
 	if err != nil {
