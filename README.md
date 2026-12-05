@@ -207,8 +207,9 @@ All artifacts are written flat into `native/zig-out/lib/` using the
 platform-qualified name `chrometls-<os>-<arch>.<ext>`. A single target can also
 be built with its named step, for example `zig build linux_arm64`.
 
-Builds default to size-optimized, stripped libraries. Use
-`-Doptimize=debug -Dstrip=false` when debug symbols are required.
+Builds default to speed-optimized, stripped libraries. Use
+`-Doptimize=ReleaseSmall` when minimum artifact size is more important than
+throughput, or `-Doptimize=debug -Dstrip=false` when debug symbols are required.
 
 To rebuild all bundled native libraries and copy them from the build output into
 `internal/bssl/`:
