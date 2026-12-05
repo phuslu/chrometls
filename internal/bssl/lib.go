@@ -90,23 +90,15 @@ type Lib struct {
 }
 
 var (
-	cacheMu         sync.Mutex
-	libMap          = map[string]*Lib{}
-	autoLib         atomic.Pointer[Lib]
-	syscallArgsPool = sync.Pool{New: func() any { return new([5]uintptr) }}
+	cacheMu sync.Mutex
+	libMap  = map[string]*Lib{}
+	autoLib atomic.Pointer[Lib]
 )
 
-// callC avoids the per-call backing-array allocation incurred by an inline
-// variadic purego.SyscallN call. The pooled buffer is safe to reuse because
-// SyscallN copies arguments into its own call frame before entering C.
+// callC dispatches to the lean fixed-arity ABI call where available and falls
+// back to purego.SyscallN on platforms without a local trampoline.
 func callC(fn uintptr, n int, a1, a2, a3, a4, a5 uintptr) (r1, r2, err uintptr) {
-	argsPtr := syscallArgsPool.Get().(*[5]uintptr)
-	args := argsPtr[:]
-	args[0], args[1], args[2], args[3], args[4] = a1, a2, a3, a4, a5
-	r1, r2, err = purego.SyscallN(fn, args[:n]...)
-	*argsPtr = [5]uintptr{}
-	syscallArgsPool.Put(argsPtr)
-	return r1, r2, err
+	return callFast(fn, n, a1, a2, a3, a4, a5)
 }
 
 // Load opens chrometls at the given path (or auto-discovers it when path is empty).
