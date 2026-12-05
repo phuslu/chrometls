@@ -42,6 +42,55 @@ func TestBuildCandidatesDoesNotPrepareEmbeddedLibrary(t *testing.T) {
 	}
 }
 
+func TestExecutableLibraryCandidatesPreferPlatformArtifact(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "chrometls")
+	tests := []struct {
+		goos   string
+		goarch string
+		want   string
+	}{
+		{goos: "linux", goarch: "amd64", want: "chrometls-linux-amd64.so"},
+		{goos: "linux", goarch: "arm64", want: "chrometls-linux-arm64.so"},
+		{goos: "linux", goarch: "arm", want: "chrometls-linux-arm.so"},
+		{goos: "darwin", goarch: "amd64", want: "chrometls-darwin-amd64.dylib"},
+		{goos: "darwin", goarch: "arm64", want: "chrometls-darwin-arm64.dylib"},
+		{goos: "windows", goarch: "amd64", want: "chrometls-windows-amd64.dll"},
+		{goos: "windows", goarch: "arm64", want: "chrometls-windows-arm64.dll"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.goos+"_"+tt.goarch, func(t *testing.T) {
+			candidates := executableLibraryCandidates(exe, tt.goos, tt.goarch)
+			want := "path:" + filepath.Join(filepath.Dir(exe), tt.want)
+			if len(candidates) == 0 {
+				t.Fatal("no executable library candidates")
+			}
+			if candidates[0].key != want {
+				t.Fatalf("first library candidate = %q, want %q", candidates[0].key, want)
+			}
+		})
+	}
+}
+
+func TestBuildCandidatesSearchesPlatformArtifactInLocalDirs(t *testing.T) {
+	t.Setenv("CHROMETLS_LIB_PATH", "")
+	artifact := platformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
+	if artifact == "" {
+		t.Skip("platform has no named library artifact")
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "path:" + filepath.Join(wd, artifact)
+	for _, candidate := range buildCandidates("") {
+		if candidate.key == want {
+			return
+		}
+	}
+	t.Fatalf("local directory candidates do not include %q", want)
+}
+
 func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	if os.Getenv("CHROMETLS_EMBEDDED_HELPER") == "1" {
 		lib, err := Load("")

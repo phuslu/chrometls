@@ -184,12 +184,9 @@ func buildCandidates(explicit string) []libraryCandidate {
 	if env := os.Getenv("CHROMETLS_LIB_PATH"); env != "" {
 		out = append(out, fixedLibraryCandidate(env))
 	}
-	names := defaultLibNames()
+	names := platformLibraryNames(runtime.GOOS, runtime.GOARCH)
 	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		for _, n := range names {
-			out = append(out, fixedLibraryCandidate(filepath.Join(dir, n)))
-		}
+		out = append(out, executableLibraryCandidates(exe, runtime.GOOS, runtime.GOARCH)...)
 	}
 	if wd, err := os.Getwd(); err == nil {
 		plat := runtime.GOOS + "_" + runtime.GOARCH
@@ -212,6 +209,39 @@ func buildCandidates(explicit string) []libraryCandidate {
 		out = append(out, fixedLibraryCandidate(n))
 	}
 	return out
+}
+
+func executableLibraryCandidates(exe, goos, goarch string) []libraryCandidate {
+	names := platformLibraryNames(goos, goarch)
+	dir := filepath.Dir(exe)
+	out := make([]libraryCandidate, 0, len(names))
+	for _, name := range names {
+		out = append(out, fixedLibraryCandidate(filepath.Join(dir, name)))
+	}
+	return out
+}
+
+func platformLibraryNames(goos, goarch string) []string {
+	names := defaultLibNames()
+	if artifact := platformLibraryArtifact(goos, goarch); artifact != "" {
+		names = append([]string{artifact}, names...)
+	}
+	return names
+}
+
+func platformLibraryArtifact(goos, goarch string) string {
+	var ext string
+	switch goos {
+	case "linux":
+		ext = "so"
+	case "darwin":
+		ext = "dylib"
+	case "windows":
+		ext = "dll"
+	default:
+		return ""
+	}
+	return fmt.Sprintf("chrometls-%s-%s.%s", goos, goarch, ext)
 }
 
 func (l *Lib) registerSymbols() error {
