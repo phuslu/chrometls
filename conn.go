@@ -71,6 +71,17 @@ type Conn struct {
 	state   ConnectionState
 }
 
+// ECHRejectedError reports that the server rejected Encrypted ClientHello.
+// RetryConfigList is empty when the server did not supply updated configs and
+// the connection should be retried without ECH.
+type ECHRejectedError struct {
+	RetryConfigList []byte
+}
+
+func (e *ECHRejectedError) Error() string {
+	return "chrometls: ECH rejected by server"
+}
+
 var _ net.Conn = (*Conn)(nil)
 
 func newConn(rawConn net.Conn, lib *bssl.Lib, ctxHandle uintptr, cfg *Config, sessionKey string) (*Conn, error) {
@@ -259,8 +270,12 @@ func (c *Conn) doHandshakeLocked() error {
 		ret := c.lib.ConnHandshake(c.connHandle)
 		outBytes := c.drainBioLocked(wireBufPtr[:])
 		var lastErr string
-		if ret == bssl.ErrFatal {
+		var echRetryConfigs []byte
+		if ret == bssl.ErrFatal || ret == bssl.ErrECHRejected {
 			lastErr = c.lib.ConnLastError(c.connHandle)
+		}
+		if ret == bssl.ErrECHRejected {
+			echRetryConfigs = c.lib.ConnGetECHRetryConfigs(c.connHandle)
 		}
 		c.sslMu.Unlock()
 
@@ -322,6 +337,9 @@ func (c *Conn) doHandshakeLocked() error {
 			if verifyErr != nil {
 				return verifyErr
 			}
+			if ret == bssl.ErrECHRejected {
+				return &ECHRejectedError{RetryConfigList: echRetryConfigs}
+			}
 			return fmt.Errorf("chrometls: tls handshake failed: %s", lastErr)
 		}
 	}
@@ -334,6 +352,7 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 		return nil, nil, alertBadCertificate, errConnClosed
 	}
 	rawCerts, err := c.lib.ConnGetPeerCerts(c.connHandle)
+	echNameOverride := c.lib.ConnGetECHNameOverride(c.connHandle)
 	c.sslMu.Unlock()
 	if err != nil {
 		return nil, nil, alertBadCertificate, err
@@ -353,9 +372,13 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 
 	var verifiedChains [][]*x509.Certificate
 	if !c.cfg.InsecureSkipVerify {
+		verifyName := c.cfg.ServerName
+		if echNameOverride != "" {
+			verifyName = echNameOverride
+		}
 		opts := x509.VerifyOptions{
 			Roots:         c.cfg.RootCAs,
-			DNSName:       c.cfg.ServerName,
+			DNSName:       verifyName,
 			Intermediates: x509.NewCertPool(),
 		}
 		for _, ic := range certs[1:] {

@@ -14,11 +14,12 @@ extern "C" {
 #endif
 
 // Return codes for handshake / read / write / shutdown.
-#define CHROME_TLS_OK           0
-#define CHROME_TLS_WANT_READ   -1
-#define CHROME_TLS_WANT_WRITE  -2
-#define CHROME_TLS_WANT_VERIFY -3
-#define CHROME_TLS_ERR         -4
+#define CHROME_TLS_OK            0
+#define CHROME_TLS_WANT_READ    -1
+#define CHROME_TLS_WANT_WRITE   -2
+#define CHROME_TLS_WANT_VERIFY  -3
+#define CHROME_TLS_ERR          -4
+#define CHROME_TLS_ECH_REJECTED -5
 
 // Configuration flags for chrome_tls_conn_new.
 #define CHROME_TLS_FLAG_NO_POST_QUANTUM  (1u << 0)
@@ -46,6 +47,17 @@ CHROME_TLS_EXPORT void chrome_tls_conn_free(uintptr_t conn_handle);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_set_ech_config(uintptr_t conn_handle,
                                                          const uint8_t* ech,
                                                          int32_t ech_len);
+// If ECH was rejected, returns the ECH public name used to authenticate the
+// fallback handshake. Otherwise returns 0.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_get_ech_name_override(
+    uintptr_t conn_handle,
+    char* out_buf,
+    int32_t cap);
+// Returns authenticated ECH retry configs after CHROME_TLS_ECH_REJECTED.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_get_ech_retry_configs(
+    uintptr_t conn_handle,
+    uint8_t* out_buf,
+    int32_t cap);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_set_session(uintptr_t conn_handle,
                                                       const uint8_t* data,
                                                       int32_t len);

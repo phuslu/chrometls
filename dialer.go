@@ -135,31 +135,48 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 		return nil, err
 	}
 
-	if nd == nil {
-		nd = &net.Dialer{}
-	}
-	rawConn, err := nd.DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, err
-	}
-
 	cfg := config.Clone()
 	host, _, splitErr := net.SplitHostPort(addr)
 	if cfg.ServerName == "" && splitErr == nil {
 		cfg.ServerName = host
 	}
 
-	conn, err := d.wrap(rawConn, cfg, addr)
-	if err != nil {
-		_ = rawConn.Close()
-		return nil, err
+	if nd == nil {
+		nd = &net.Dialer{}
 	}
 
-	if err := conn.HandshakeContext(ctx); err != nil {
-		_ = conn.Close()
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		rawConn, err := nd.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		conn, err := d.wrap(rawConn, cfg, addr)
+		if err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+
+		if err := conn.HandshakeContext(ctx); err != nil {
+			nextECHConfig, retry := echRetryConfigList(cfg.ECHConfigList, err, attempt)
+			if retry {
+				_ = conn.Close()
+				cfg.ECHConfigList = nextECHConfig
+				continue
+			}
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
 	}
-	return conn, nil
+}
+
+func echRetryConfigList(current []byte, err error, attempt int) ([]byte, bool) {
+	var echErr *ECHRejectedError
+	if attempt != 0 || len(current) == 0 || !errors.As(err, &echErr) {
+		return nil, false
+	}
+	return append([]byte(nil), echErr.RetryConfigList...), true
 }
 
 // Client wraps an existing net.Conn as a Chrome-fingerprinted TLS client connection

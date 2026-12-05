@@ -155,6 +155,12 @@ int32_t MapSSLError(ChromeTLSConn* conn, int ret) {
     case SSL_ERROR_ZERO_RETURN:
       return CHROME_TLS_OK;
     default:
+      uint32_t queued_error = ERR_peek_error();
+      if (queued_error != 0 && ERR_GET_LIB(queued_error) == ERR_LIB_SSL &&
+          ERR_GET_REASON(queued_error) == SSL_R_ECH_REJECTED) {
+        CaptureLastError(conn, "ECH rejected");
+        return CHROME_TLS_ECH_REJECTED;
+      }
       CaptureLastError(conn, "boringssl error");
       return CHROME_TLS_ERR;
   }
@@ -369,6 +375,54 @@ int32_t chrome_tls_conn_set_ech_config(uintptr_t conn_handle,
     return CHROME_TLS_ERR;
   }
   return CHROME_TLS_OK;
+}
+
+int32_t chrome_tls_conn_get_ech_name_override(uintptr_t conn_handle,
+                                              char* out_buf,
+                                              int32_t cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl) {
+    return 0;
+  }
+  const char* name = nullptr;
+  size_t len = 0;
+  SSL_get0_ech_name_override(conn->ssl.get(), &name, &len);
+  if (!name || len == 0) {
+    return 0;
+  }
+  if (len > static_cast<size_t>(INT32_MAX)) {
+    return CHROME_TLS_ERR;
+  }
+  int32_t needed = static_cast<int32_t>(len);
+  if (!out_buf || cap < needed) {
+    return needed;
+  }
+  std::memcpy(out_buf, name, len);
+  return needed;
+}
+
+int32_t chrome_tls_conn_get_ech_retry_configs(uintptr_t conn_handle,
+                                              uint8_t* out_buf,
+                                              int32_t cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl) {
+    return 0;
+  }
+  const uint8_t* retry_configs = nullptr;
+  size_t len = 0;
+  SSL_get0_ech_retry_configs(conn->ssl.get(), &retry_configs, &len);
+  if (!retry_configs || len == 0) {
+    return 0;
+  }
+  if (len > static_cast<size_t>(INT32_MAX)) {
+    return CHROME_TLS_ERR;
+  }
+  int32_t needed = static_cast<int32_t>(len);
+  if (!out_buf || cap < needed) {
+    return needed;
+  }
+  std::memcpy(out_buf, retry_configs, len);
+  return needed;
 }
 
 int32_t chrome_tls_conn_set_session(uintptr_t conn_handle,

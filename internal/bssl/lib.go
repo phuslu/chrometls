@@ -15,11 +15,12 @@ import (
 
 // Return codes mirroring native/chrome_tls.h.
 const (
-	OK         int32 = 0
-	WantRead   int32 = -1
-	WantWrite  int32 = -2
-	WantVerify int32 = -3
-	ErrFatal   int32 = -4
+	OK             int32 = 0
+	WantRead       int32 = -1
+	WantWrite      int32 = -2
+	WantVerify     int32 = -3
+	ErrFatal       int32 = -4
+	ErrECHRejected int32 = -5
 )
 
 const (
@@ -63,6 +64,8 @@ type Lib struct {
 	connNew             func(ctx uintptr, sni uintptr, alpn uintptr, alpnLen int32, flags uint32) uintptr
 	connFree            func(conn uintptr)
 	connSetECHConfig    func(conn uintptr, ech uintptr, echLen int32) int32
+	connGetECHName      func(conn uintptr, outBuf uintptr, cap int32) int32
+	connGetECHRetry     func(conn uintptr, outBuf uintptr, cap int32) int32
 	connSetSession      func(conn uintptr, data uintptr, length int32) int32
 	connSetTrustAnchors func(conn uintptr, data uintptr, length int32) int32
 	connSetVerifyResult func(conn uintptr, ok int32, alertCode uint32)
@@ -280,6 +283,8 @@ func (l *Lib) registerSymbols() error {
 		{&l.connNew, "chrome_tls_conn_new", nil},
 		{&l.connFree, "chrome_tls_conn_free", nil},
 		{&l.connSetECHConfig, "chrome_tls_conn_set_ech_config", nil},
+		{&l.connGetECHName, "chrome_tls_conn_get_ech_name_override", nil},
+		{&l.connGetECHRetry, "chrome_tls_conn_get_ech_retry_configs", nil},
 		{&l.connSetSession, "chrome_tls_conn_set_session", nil},
 		{&l.connSetTrustAnchors, "chrome_tls_conn_set_trust_anchors", nil},
 		{nil, "chrome_tls_conn_handshake", &l.connHandshakeAddr},
@@ -345,6 +350,34 @@ func (l *Lib) ConnSetECHConfig(conn uintptr, ech []byte) int32 {
 	r := l.connSetECHConfig(conn, slicePtr(ech), int32(len(ech)))
 	runtime.KeepAlive(ech)
 	return r
+}
+
+func (l *Lib) ConnGetECHNameOverride(conn uintptr) string {
+	need := l.connGetECHName(conn, 0, 0)
+	if need <= 0 {
+		return ""
+	}
+	buf := make([]byte, need)
+	got := l.connGetECHName(conn, slicePtr(buf), int32(len(buf)))
+	runtime.KeepAlive(buf)
+	if got <= 0 || got > int32(len(buf)) {
+		return ""
+	}
+	return string(buf[:got])
+}
+
+func (l *Lib) ConnGetECHRetryConfigs(conn uintptr) []byte {
+	need := l.connGetECHRetry(conn, 0, 0)
+	if need <= 0 {
+		return nil
+	}
+	buf := make([]byte, need)
+	got := l.connGetECHRetry(conn, slicePtr(buf), int32(len(buf)))
+	runtime.KeepAlive(buf)
+	if got <= 0 || got > int32(len(buf)) {
+		return nil
+	}
+	return buf[:got]
 }
 
 func (l *Lib) ConnSetSession(conn uintptr, data []byte) int32 {

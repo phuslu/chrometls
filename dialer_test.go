@@ -746,6 +746,60 @@ func TestSessionResumption(t *testing.T) {
 	}
 }
 
+func TestECHRetryConfigList(t *testing.T) {
+	echErr := &ECHRejectedError{RetryConfigList: []byte("retry-config")}
+	tests := []struct {
+		name    string
+		current []byte
+		err     error
+		attempt int
+		want    []byte
+		retry   bool
+	}{
+		{
+			name:    "first rejection with retry config",
+			current: []byte("initial-config"),
+			err:     echErr,
+			want:    []byte("retry-config"),
+			retry:   true,
+		},
+		{
+			name:    "first rejection without retry config",
+			current: []byte("initial-config"),
+			err:     &ECHRejectedError{},
+			retry:   true,
+		},
+		{
+			name:    "second rejection is final",
+			current: []byte("retry-config"),
+			err:     echErr,
+			attempt: 1,
+		},
+		{
+			name:    "non-ECH error",
+			current: []byte("initial-config"),
+			err:     errors.New("other"),
+		},
+		{
+			name:  "ECH disabled",
+			err:   echErr,
+			retry: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, retry := echRetryConfigList(tt.current, tt.err, tt.attempt)
+			if retry != tt.retry {
+				t.Fatalf("retry = %v, want %v", retry, tt.retry)
+			}
+			if string(got) != string(tt.want) {
+				t.Fatalf("config = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestReadDeadlineAndContextCancel(t *testing.T) {
 	pki := newTestPKI(t, "deadline.example")
 	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
