@@ -24,6 +24,10 @@ const (
 	// BIO pair capacity so ciphertext can be drained without reallocating.
 	networkReadBufSize = 64 * 1024
 	wireBufSize        = 64 * 1024
+	// H2's framer commonly issues small reads. Decrypt into a larger buffer so
+	// one native call can serve several frame fragments.
+	plaintextBufSize     = 64 * 1024
+	smallReadCacheCutoff = 16 * 1024
 )
 
 var (
@@ -58,6 +62,10 @@ type Conn struct {
 	rawInBuf []byte
 	rawInOff int
 	rawEOF   bool
+
+	// Buffered plaintext decrypted ahead of small Read calls.
+	plainBuf []byte
+	plainOff int
 
 	handshakeMu   sync.Mutex
 	handshakeDone atomic.Bool
@@ -467,6 +475,10 @@ func (c *Conn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
+	if c.plainOff < len(c.plainBuf) {
+		return c.copyBufferedPlaintext(p), nil
+	}
+
 	for {
 		c.sslMu.Lock()
 		if c.closed || c.connHandle == 0 {
@@ -476,11 +488,20 @@ func (c *Conn) Read(p []byte) (int, error) {
 		var n int32
 		var sess []byte
 		var outBytes []byte
+		readBuf := p
+		useCache := len(p) < smallReadCacheCutoff
+		if useCache {
+			if cap(c.plainBuf) < plaintextBufSize {
+				c.plainBuf = make([]byte, plaintextBufSize)
+			}
+			c.plainBuf = c.plainBuf[:cap(c.plainBuf)]
+			readBuf = c.plainBuf
+		}
 		if c.lib.SupportsConnReadIO() {
 			wireIn := c.rawInBuf[c.rawInOff:]
 			var consumed int32
 			var drain, sessionReady bool
-			n, consumed, drain, sessionReady = c.lib.ConnReadIO(c.connHandle, wireIn, p)
+			n, consumed, drain, sessionReady = c.lib.ConnReadIO(c.connHandle, wireIn, readBuf)
 			c.rawInOff += int(consumed)
 			if c.rawInOff >= len(c.rawInBuf) {
 				c.rawInBuf = c.rawInBuf[:0]
@@ -494,7 +515,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			}
 		} else {
 			c.feedBufferedLocked()
-			n = c.lib.ConnRead(c.connHandle, p)
+			n = c.lib.ConnRead(c.connHandle, readBuf)
 			sess = c.harvestSessionLocked()
 			outBytes = c.drainBioLocked(nil)
 		}
@@ -516,7 +537,16 @@ func (c *Conn) Read(p []byte) (int, error) {
 		c.storeSession(sess)
 
 		if n > 0 {
+			if useCache {
+				c.plainBuf = c.plainBuf[:n]
+				c.plainOff = 0
+				return c.copyBufferedPlaintext(p), nil
+			}
 			return int(n), nil
+		}
+		if useCache {
+			c.plainBuf = c.plainBuf[:0]
+			c.plainOff = 0
 		}
 		if n == 0 {
 			return 0, io.EOF
@@ -703,6 +733,16 @@ func (c *Conn) SetWriteDeadline(t time.Time) error { return c.rawConn.SetWriteDe
 
 func (c *Conn) hasBufferedInput() bool {
 	return c.rawInOff < len(c.rawInBuf)
+}
+
+func (c *Conn) copyBufferedPlaintext(p []byte) int {
+	n := copy(p, c.plainBuf[c.plainOff:])
+	c.plainOff += n
+	if c.plainOff == len(c.plainBuf) {
+		c.plainBuf = c.plainBuf[:0]
+		c.plainOff = 0
+	}
+	return n
 }
 
 // readRawInput reads directly into the connection's input buffer, avoiding a

@@ -222,6 +222,46 @@ func TestDialTLS13FullDuplexIO(t *testing.T) {
 	}
 }
 
+func TestSmallReadsUseBufferedPlaintext(t *testing.T) {
+	pki := newTestPKI(t, "small-reads.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	dialer := Dialer{Config: &Config{
+		ServerName: "small-reads.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	}}
+	defer dialer.Close()
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	payload := bytes.Repeat([]byte("small-read-cache"), 8*1024)
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(payload)
+		writeErr <- err
+	}()
+
+	got := make([]byte, len(payload))
+	for off := 0; off < len(got); {
+		end := min(off+1024, len(got))
+		if _, err := io.ReadFull(conn, got[off:end]); err != nil {
+			t.Fatal(err)
+		}
+		off = end
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(payload, got) {
+		t.Fatal("echoed payload mismatch")
+	}
+}
+
 func TestPackageDial(t *testing.T) {
 	pki := newTestPKI(t, "dial.example")
 	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
