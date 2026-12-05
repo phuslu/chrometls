@@ -7,7 +7,9 @@ package http2
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/phuslu/chrometls/http2/hpack"
 )
 
 type chromeCaptureConn struct {
@@ -62,6 +66,34 @@ type chromeCaptureAddr struct{}
 
 func (chromeCaptureAddr) Network() string { return "capture" }
 func (chromeCaptureAddr) String() string  { return "capture" }
+
+type negotiatedCaptureConn struct {
+	*chromeCaptureConn
+	protocol string
+}
+
+func (c *negotiatedCaptureConn) NegotiatedProtocol() string { return c.protocol }
+
+func TestDialTLSValidatesCustomALPN(t *testing.T) {
+	raw := &negotiatedCaptureConn{
+		chromeCaptureConn: newChromeCaptureConn(),
+		protocol:          "http/1.1",
+	}
+	tr := &Transport{
+		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+			return raw, nil
+		},
+	}
+	_, err := tr.dialTLS(context.Background(), "tcp", "example.com:443", &tls.Config{})
+	if err == nil || !strings.Contains(err.Error(), `unexpected ALPN protocol "http/1.1"`) {
+		t.Fatalf("dialTLS error = %v, want ALPN mismatch", err)
+	}
+	select {
+	case <-raw.closed:
+	default:
+		t.Fatal("ALPN mismatch did not close the underlying connection")
+	}
+}
 
 func TestChromeInitialFrames(t *testing.T) {
 	conn := newChromeCaptureConn()
@@ -273,6 +305,67 @@ func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 	}
 }
 
+func TestChromeConnectOmitsSyntheticHeaders(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Host: "example.com:443"},
+		Header: http.Header{},
+	}
+
+	headers := make(map[string][]string)
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+		headers[name] = append(headers[name], value)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := headers["user-agent"]; len(got) != 0 {
+		t.Fatalf("CONNECT user-agent = %q, want none", got)
+	}
+	if got := headers["accept-encoding"]; len(got) != 0 {
+		t.Fatalf("CONNECT accept-encoding = %q, want none", got)
+	}
+}
+
+func TestChromeConnectPreservesExplicitUserAgent(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Host: "example.com:443"},
+		Header: http.Header{"User-Agent": {"Chrome/154.0.0.0"}},
+	}
+
+	var userAgent string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+		if name == "user-agent" {
+			userAgent = value
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := userAgent, "Chrome/154.0.0.0"; got != want {
+		t.Fatalf("CONNECT user-agent = %q, want %q", got, want)
+	}
+}
+
+func TestChromeExtendedConnectGetsDefaultUserAgent(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/chat"},
+		Header: http.Header{":protocol": {"websocket"}},
+	}
+
+	var userAgent string
+	if _, err := encodeRequestHeaders(req, false, 0, true, func(name, value string) {
+		if name == "user-agent" {
+			userAgent = value
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := userAgent, defaultUserAgent; got != want {
+		t.Fatalf("extended CONNECT user-agent = %q, want %q", got, want)
+	}
+}
+
 func TestChromeCookieCrumbs(t *testing.T) {
 	req := &http.Request{
 		Method: "GET",
@@ -351,6 +444,182 @@ func TestChromeHeadersFramePriority(t *testing.T) {
 	}
 }
 
+func TestChromeMaxDataFrameSize(t *testing.T) {
+	tests := []struct {
+		name        string
+		disable     bool
+		peerMax     uint32
+		wantPayload int
+	}{
+		{
+			name:        "chrome default",
+			peerMax:     16 << 10,
+			wantPayload: chromeMaxDataFramePayload,
+		},
+		{
+			name:        "chrome caps larger peer setting",
+			peerMax:     64 << 10,
+			wantPayload: chromeMaxDataFramePayload,
+		},
+		{
+			name:        "chrome honors smaller peer setting",
+			peerMax:     8 << 10,
+			wantPayload: 8 << 10,
+		},
+		{
+			name:        "legacy uses peer setting",
+			disable:     true,
+			peerMax:     64 << 10,
+			wantPayload: 64 << 10,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &ClientConn{
+				t:            &Transport{DisableChromeFingerprint: tt.disable},
+				maxFrameSize: tt.peerMax,
+			}
+			if got := cc.maxDataFrameSize(); got != tt.wantPayload {
+				t.Fatalf("maxDataFrameSize() = %d, want %d", got, tt.wantPayload)
+			}
+		})
+	}
+}
+
+func TestChromeAwaitFlowControlCapsDataFrame(t *testing.T) {
+	tr := new(Transport)
+	cc := &ClientConn{
+		t:            tr,
+		maxFrameSize: 64 << 10,
+	}
+	cc.cond = sync.NewCond(&cc.mu)
+	cs := &clientStream{
+		cc:        cc,
+		ctx:       context.Background(),
+		abort:     make(chan struct{}),
+		reqCancel: make(chan struct{}),
+	}
+	got, err := cs.awaitFlowControl(64<<10, cc.maxDataFrameSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != chromeMaxDataFramePayload {
+		t.Fatalf("flow control grant = %d, want %d", got, chromeMaxDataFramePayload)
+	}
+}
+
+func TestChromeUploadDataFrameSize(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	body := bytes.Repeat([]byte("x"), 2*chromeMaxDataFramePayload+10)
+	serverErr := make(chan error, 1)
+	var dataSizes []int
+	go func() {
+		defer close(serverErr)
+		serverConn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer serverConn.Close()
+		preface := make([]byte, len(ClientPreface))
+		if _, err := io.ReadFull(serverConn, preface); err != nil {
+			serverErr <- err
+			return
+		}
+		if !bytes.Equal(preface, []byte(ClientPreface)) {
+			serverErr <- fmt.Errorf("invalid client preface")
+			return
+		}
+		fr := NewFramer(serverConn, serverConn)
+		first, err := fr.ReadFrame()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if _, ok := first.(*SettingsFrame); !ok {
+			serverErr <- fmt.Errorf("first frame = %T, want SETTINGS", first)
+			return
+		}
+		if err := fr.WriteSettings(
+			Setting{ID: SettingInitialWindowSize, Val: 1 << 20},
+			Setting{ID: SettingMaxFrameSize, Val: 64 << 10},
+		); err != nil {
+			serverErr <- err
+			return
+		}
+
+		var streamID uint32
+		for {
+			frame, err := fr.ReadFrame()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			switch frame := frame.(type) {
+			case *HeadersFrame:
+				streamID = frame.StreamID
+			case *DataFrame:
+				if frame.StreamID != streamID {
+					continue
+				}
+				dataSizes = append(dataSizes, len(frame.Data()))
+				if frame.StreamEnded() {
+					var hbuf bytes.Buffer
+					enc := hpack.NewEncoder(&hbuf)
+					if err := enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"}); err != nil {
+						serverErr <- err
+						return
+					}
+					if err := fr.WriteHeaders(HeadersFrameParam{
+						StreamID:      streamID,
+						BlockFragment: hbuf.Bytes(),
+						EndStream:     true,
+						EndHeaders:    true,
+					}); err != nil {
+						serverErr <- err
+						return
+					}
+					serverErr <- nil
+					return
+				}
+			}
+		}
+	}()
+
+	tr := &Transport{
+		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", ln.Addr().String())
+		},
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://example.com/upload", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	tr.CloseIdleConnections()
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	if len(dataSizes) < 3 {
+		t.Fatalf("DATA frame count = %d, want at least 3", len(dataSizes))
+	}
+	for i, size := range dataSizes {
+		if size > chromeMaxDataFramePayload {
+			t.Fatalf("DATA frame %d payload = %d, want <= %d", i, size, chromeMaxDataFramePayload)
+		}
+	}
+}
+
 func TestChromePrefacePing(t *testing.T) {
 	conn := newChromeCaptureConn()
 	tr := new(Transport)
@@ -395,5 +664,20 @@ func TestChromePrefacePing(t *testing.T) {
 	}
 	if got, want := len(conn.Bytes()), initialLen+17; got != want {
 		t.Fatalf("second in-flight PING added bytes: got %d, want %d", got, want)
+	}
+}
+
+func TestChromePingStatus(t *testing.T) {
+	const interval = 10 * time.Second
+	now := time.Now()
+
+	if hung, next := chromePingStatus(now, now.Add(-time.Second), now.Add(-interval), interval); hung || next <= 0 {
+		t.Fatalf("active connection status = hung %v, next %v; want alive with retry", hung, next)
+	}
+	if hung, _ := chromePingStatus(now, now.Add(-interval-time.Second), now.Add(-interval), interval); !hung {
+		t.Fatal("connection without reads for a hung interval was treated as alive")
+	}
+	if hung, _ := chromePingStatus(now, now.Add(-time.Second), now, interval); !hung {
+		t.Fatal("connection with reads before the last check was treated as alive")
 	}
 }

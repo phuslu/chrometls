@@ -53,8 +53,23 @@ func TestTransportReceiveBufferOverrides(t *testing.T) {
 	if !ok {
 		t.Fatalf("second frame = %T, want WINDOW_UPDATE", second)
 	}
-	if got, want := windowUpdate.Increment, uint32(2<<20); got != want {
+	if got, want := windowUpdate.Increment, uint32(2<<20-65535); got != want {
 		t.Fatalf("connection window update = %d, want %d", got, want)
+	}
+}
+
+func TestTransportNestedReceiveBufferUsesTotalWindow(t *testing.T) {
+	tr := &Transport{
+		transportInternal: transportInternal{
+			t1: &http.Transport{
+				HTTP2: &http.HTTP2Config{
+					MaxReceiveBufferPerConnection: 2 << 20,
+				},
+			},
+		},
+	}
+	if got, want := configFromTransport(tr).MaxUploadBufferPerConnection, int32(2<<20-65535); got != want {
+		t.Fatalf("connection window increment = %d, want %d", got, want)
 	}
 }
 

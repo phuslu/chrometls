@@ -655,6 +655,7 @@ func TestClientHelloChromeFingerprint(t *testing.T) {
 	for name, extID := range map[string]uint16{
 		"ALPS (new codepoint)": 0x44cd,
 		"ECH GREASE":           0xfe0d,
+		"Trust Anchor IDs":     0xca34,
 		"SCT":                  0x0012,
 		"OCSP status_request":  0x0005,
 		"SNI":                  0x0000,
@@ -673,6 +674,14 @@ func TestClientHelloChromeFingerprint(t *testing.T) {
 	})
 	if containsU16(chNoPQ.supportedGroups, groupX25519MLKEM768) {
 		t.Errorf("NoPostQuantum=true should omit 0x11ec, got %x", chNoPQ.supportedGroups)
+	}
+	chNoTrustAnchors := captureClientHello(t, &Config{
+		ServerName:            "www.google.com",
+		InsecureSkipVerify:    true,
+		DisableTrustAnchorIDs: true,
+	})
+	if _, ok := chNoTrustAnchors.extData[0xca34]; ok {
+		t.Error("DisableTrustAnchorIDs=true should omit the trust_anchors extension")
 	}
 
 	// Verify Chrome extension permutation produces different orders across handshakes.

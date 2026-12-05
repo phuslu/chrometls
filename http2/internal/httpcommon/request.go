@@ -193,7 +193,9 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 			if param.AddGzipHeader {
 				setHeaderFold(regularHeaders, "accept-encoding", "gzip")
 			}
-			if !hasHeaderFold(regularHeaders, "user-agent") {
+			// Chromium does not synthesize a User-Agent for a regular CONNECT
+			// tunnel. Callers may still provide one explicitly.
+			if !isNormalConnect && !hasHeaderFold(regularHeaders, "user-agent") {
 				setHeaderFold(regularHeaders, "user-agent", param.DefaultUserAgent)
 			}
 			if trailers != "" {
@@ -400,7 +402,8 @@ func IsRequestGzip(method string, header map[string][]string, disableCompression
 	if !disableCompression &&
 		len(header["Accept-Encoding"]) == 0 &&
 		len(header["Range"]) == 0 &&
-		method != "HEAD" {
+		method != "HEAD" &&
+		method != "CONNECT" {
 		// Request gzip only, not deflate. Deflate is ambiguous and
 		// not as universally supported anyway.
 		// See: https://zlib.net/zlib_faq.html#faq39

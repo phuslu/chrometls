@@ -288,6 +288,7 @@ type ClientConn struct {
 
 	lastRead            atomic.Int64
 	prefacePingInFlight atomic.Bool
+	prefacePingSent     atomic.Int64
 	nextPrefacePingID   atomic.Uint64
 }
 
@@ -475,6 +476,12 @@ func (t *Transport) newUserClientConn(c net.Conn) (*ClientConn, error) {
 }
 
 func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook func()) (*ClientConn, error) {
+	if np, ok := c.(negotiatedProtocoler); ok {
+		if got := np.NegotiatedProtocol(); got != NextProtoTLS {
+			_ = c.Close()
+			return nil, fmt.Errorf("http2: unexpected ALPN protocol %q; want %q", got, NextProtoTLS)
+		}
+	}
 	conf := configFromTransport(t)
 	cc := &ClientConn{
 		t:                           t,
@@ -531,7 +538,10 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 	cc.henc.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
 	cc.peerMaxHeaderTableSize = initialHeaderTableSize
 
-	if cs, ok := c.(connectionStater); ok {
+	if cs, ok := c.(tlsConnectionStater); ok {
+		state := cs.TLSConnectionState()
+		cc.tlsState = &state
+	} else if cs, ok := c.(connectionStater); ok {
 		state := cs.ConnectionState()
 		cc.tlsState = &state
 	}
@@ -931,6 +941,7 @@ func (cc *ClientConn) goAwayAndClose(code ErrCode) {
 func (cc *ClientConn) closeForError(err error) {
 	cc.mu.Lock()
 	cc.closed = true
+	cc.prefacePingInFlight.Store(false)
 	for _, cs := range cc.streams {
 		cs.abortStreamLocked(err)
 	}
@@ -1513,9 +1524,36 @@ func (cc *ClientConn) maybeWritePrefacePingLocked() {
 	id := cc.nextPrefacePingID.Add(1)
 	binary.BigEndian.PutUint64(payload[:], id)
 	cc.prefacePingInFlight.Store(true)
+	sent := time.Now()
+	cc.prefacePingSent.Store(sent.UnixNano())
 	if err := cc.fr.WritePing(false, payload); err != nil {
 		cc.prefacePingInFlight.Store(false)
+		cc.prefacePingSent.Store(0)
+		return
 	}
+	time.AfterFunc(time.Duration(chromeHungInterval)*time.Second, cc.checkPrefacePing)
+}
+
+func (cc *ClientConn) checkPrefacePing() {
+	if !cc.prefacePingInFlight.Load() {
+		return
+	}
+	sent := time.Unix(0, cc.prefacePingSent.Load())
+	lastRead := time.Unix(0, cc.lastRead.Load())
+	now := time.Now()
+	hung, next := chromePingStatus(now, lastRead, sent, time.Duration(chromeHungInterval)*time.Second)
+	if hung {
+		cc.closeForLostPing()
+		return
+	}
+	time.AfterFunc(next, cc.checkPrefacePing)
+}
+
+func chromePingStatus(now, lastRead, lastCheck time.Time, interval time.Duration) (hung bool, next time.Duration) {
+	if now.After(lastRead.Add(interval)) || lastRead.Before(lastCheck) {
+		return true, 0
+	}
+	return false, lastRead.Add(interval).Sub(now)
 }
 
 // internal error values; they don't escape to callers
@@ -1584,9 +1622,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 	remainLen := cs.reqBodyContentLength
 	hasContentLen := remainLen != -1
 
-	cc.mu.Lock()
-	maxFrameSize := int(cc.maxFrameSize)
-	cc.mu.Unlock()
+	maxFrameSize := cc.maxDataFrameSize()
 
 	// Scratch buffer for reading into & writing from.
 	scratchLen := cs.frameScratchBufferLen(maxFrameSize)
@@ -1641,7 +1677,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 		remain := buf[:n]
 		for len(remain) > 0 && err == nil {
 			var allowed int32
-			allowed, err = cs.awaitFlowControl(len(remain))
+			allowed, err = cs.awaitFlowControl(len(remain), maxFrameSize)
 			if err != nil {
 				return err
 			}
@@ -1710,11 +1746,11 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 	return err
 }
 
-// awaitFlowControl waits for [1, min(maxBytes, cc.cs.maxFrameSize)] flow
+// awaitFlowControl waits for [1, min(maxBytes, frameSize)] flow
 // control tokens from the server.
 // It returns either the non-zero number of tokens taken or an error
 // if the stream is dead.
-func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) {
+func (cs *clientStream) awaitFlowControl(maxBytes, frameSize int) (taken int32, err error) {
 	cc := cs.cc
 	ctx := cs.ctx
 	cc.mu.Lock()
@@ -1748,11 +1784,27 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 			if take > int32(cc.maxFrameSize) {
 				take = int32(cc.maxFrameSize)
 			}
+			if take > int32(frameSize) {
+				take = int32(frameSize)
+			}
 			cs.flow.take(take)
 			return take, nil
 		}
 		cc.cond.Wait()
 	}
+}
+
+// maxDataFrameSize returns the DATA payload limit used by Chromium. The
+// frame header is included in the 16 KiB TLS record, so payloads must be at
+// most 16375 bytes.
+func (cc *ClientConn) maxDataFrameSize() int {
+	cc.mu.Lock()
+	maxFrameSize := int(cc.maxFrameSize)
+	cc.mu.Unlock()
+	if !cc.t.DisableChromeFingerprint && maxFrameSize > chromeMaxDataFramePayload {
+		maxFrameSize = chromeMaxDataFramePayload
+	}
+	return maxFrameSize
 }
 
 // requires cc.wmu be held.
@@ -2776,6 +2828,7 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if cc.prefacePingInFlight.Load() &&
 			binary.BigEndian.Uint64(f.Data[:]) == cc.nextPrefacePingID.Load() {
 			cc.prefacePingInFlight.Store(false)
+			cc.prefacePingSent.Store(0)
 		}
 		if cc.pendingResets > 0 {
 			// See clientStream.cleanupWriteRequest.

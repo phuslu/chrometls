@@ -13,6 +13,14 @@ type SessionCache interface {
 	Put(sessionKey string, session []byte)
 }
 
+// SingleUseSessionCache extends SessionCache with Chromium's two-slot,
+// pop-on-use semantics for TLS 1.3 sessions.
+type SingleUseSessionCache interface {
+	SessionCache
+	Push(sessionKey string, session []byte, singleUse bool)
+	Pop(sessionKey string) (session []byte, ok bool)
+}
+
 // Config configures Chrome-like TLS handshakes performed via BoringSSL.
 // All network I/O and application data framing remain fully controlled in Go.
 type Config struct {
@@ -55,8 +63,13 @@ type Config struct {
 	// ECHConfigList optionally sets a real ECHConfigList (overrides ECH GREASE).
 	ECHConfigList []byte
 
-	// TrustAnchorIDs optionally sets TLS Requested Trust Anchor IDs wire bytes.
+	// TrustAnchorIDs overrides the encoded TLS Requested Trust Anchor IDs list.
+	// A nil value uses the Chrome 154 compiled-in root store defaults. Use an
+	// empty non-nil slice or DisableTrustAnchorIDs to omit the extension.
 	TrustAnchorIDs []byte
+
+	// DisableTrustAnchorIDs omits the TLS trust_anchors extension.
+	DisableTrustAnchorIDs bool
 
 	// TLS13Only restricts the minimum TLS version to TLS 1.3 (default minimum is TLS 1.2).
 	TLS13Only bool
@@ -68,6 +81,16 @@ type Config struct {
 	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir,
 	// local build directories, the platform-specific embedded library, and OS paths.
 	LibraryPath string
+}
+
+func (c *Config) effectiveTrustAnchorIDs() []byte {
+	if c.DisableTrustAnchorIDs {
+		return nil
+	}
+	if c.TrustAnchorIDs != nil {
+		return c.TrustAnchorIDs
+	}
+	return chromeTrustAnchorIDs
 }
 
 // Clone returns a shallow copy of Config.
@@ -107,11 +130,13 @@ type lruSessionCache struct {
 }
 
 type lruEntry struct {
-	key  string
-	data []byte
+	key    string
+	slots  [2][]byte
+	single [2]bool
 }
 
-// NewLRUClientSessionCache returns an in-memory LRU SessionCache.
+// NewLRUClientSessionCache returns an in-memory LRU SessionCache with Chromium
+// two-slot session entries. Capacity is measured in cache keys.
 // If capacity <= 0, a sensible default (64) is used.
 func NewLRUClientSessionCache(capacity int) SessionCache {
 	if capacity <= 0 {
@@ -125,6 +150,10 @@ func NewLRUClientSessionCache(capacity int) SessionCache {
 }
 
 func (c *lruSessionCache) Get(key string) ([]byte, bool) {
+	return c.Pop(key)
+}
+
+func (c *lruSessionCache) Pop(key string) ([]byte, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	elem, ok := c.items[key]
@@ -132,23 +161,40 @@ func (c *lruSessionCache) Get(key string) ([]byte, bool) {
 		return nil, false
 	}
 	c.order.MoveToFront(elem)
-	src := elem.Value.(*lruEntry).data
-	out := make([]byte, len(src))
-	copy(out, src)
+	entry := elem.Value.(*lruEntry)
+	if entry.slots[0] == nil {
+		c.removeLocked(key)
+		return nil, false
+	}
+	out := append([]byte(nil), entry.slots[0]...)
+	if entry.single[0] {
+		entry.slots[0], entry.single[0] = entry.slots[1], entry.single[1]
+		entry.slots[1], entry.single[1] = nil, false
+		if entry.slots[0] == nil {
+			c.removeLocked(key)
+		}
+	}
 	return out, true
 }
 
 func (c *lruSessionCache) Put(key string, session []byte) {
+	c.Push(key, session, false)
+}
+
+func (c *lruSessionCache) Push(key string, session []byte, singleUse bool) {
 	if len(session) == 0 {
 		return
 	}
-	cp := make([]byte, len(session))
-	copy(cp, session)
+	cp := append([]byte(nil), session...)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.items[key]; ok {
-		elem.Value.(*lruEntry).data = cp
+		entry := elem.Value.(*lruEntry)
+		if entry.slots[0] != nil && entry.single[0] {
+			entry.slots[1], entry.single[1] = entry.slots[0], entry.single[0]
+		}
+		entry.slots[0], entry.single[0] = cp, singleUse
 		c.order.MoveToFront(elem)
 		return
 	}
@@ -159,6 +205,19 @@ func (c *lruSessionCache) Put(key string, session []byte) {
 			delete(c.items, oldest.Value.(*lruEntry).key)
 		}
 	}
-	elem := c.order.PushFront(&lruEntry{key: key, data: cp})
+	elem := c.order.PushFront(&lruEntry{
+		key:    key,
+		slots:  [2][]byte{cp, nil},
+		single: [2]bool{singleUse, false},
+	})
 	c.items[key] = elem
+}
+
+func (c *lruSessionCache) removeLocked(key string) {
+	elem, ok := c.items[key]
+	if !ok {
+		return
+	}
+	c.order.Remove(elem)
+	delete(c.items, key)
 }

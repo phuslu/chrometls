@@ -2,6 +2,7 @@ package chrometls
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -34,6 +35,27 @@ var (
 		New: func() any { return new([wireBufSize]byte) },
 	}
 )
+
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string   { return e.err.Error() }
+func (e *permanentError) Unwrap() error   { return e.err }
+func (e *permanentError) Timeout() bool   { return isTimeout(e.err) }
+func (e *permanentError) Temporary() bool { return false }
+
+func isTimeout(err error) bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+func permanentWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
 
 // Conn represents a TLS connection whose handshake and record crypto are backed
 // by Chrome's BoringSSL (via purego memory BIO) while all network I/O runs natively
@@ -69,6 +91,10 @@ type Conn struct {
 	handshakeMu   sync.Mutex
 	handshakeDone atomic.Bool
 	handshakeErr  error
+
+	// werr is protected by writeMu. Once a ciphertext record cannot be
+	// written completely, the TLS stream cannot be safely reused.
+	werr error
 
 	stateMu sync.RWMutex
 	state   ConnectionState
@@ -147,15 +173,17 @@ func newConn(rawConn net.Conn, lib *bsslLib, ctxHandle uintptr, cfg *Config, ses
 			return nil, fmt.Errorf("chrometls: set ECH config: %s", errMsg)
 		}
 	}
-	if len(cfgCopy.TrustAnchorIDs) > 0 {
-		if lib.bsslConnSetTrustAnchors(handle, cfgCopy.TrustAnchorIDs) != bsslOK {
+	trustAnchorIDs := cfgCopy.effectiveTrustAnchorIDs()
+	if len(trustAnchorIDs) > 0 {
+		if lib.bsslConnSetTrustAnchors(handle, trustAnchorIDs) != bsslOK {
 			errMsg := lib.bsslConnLastError(handle)
 			lib.bsslConnFree(handle)
 			return nil, fmt.Errorf("chrometls: set trust anchors: %s", errMsg)
 		}
 	}
 	if cfgCopy.ClientSessionCache != nil && sessionKey != "" {
-		if sess, ok := cfgCopy.ClientSessionCache.Get(sessionKey); ok && len(sess) > 0 {
+		sess, ok := sessionForHandshake(cfgCopy.ClientSessionCache, sessionKey)
+		if ok && len(sess) > 0 {
 			_ = lib.bsslConnSetSession(handle, sess)
 		}
 	}
@@ -172,6 +200,13 @@ func newConn(rawConn net.Conn, lib *bsslLib, ctxHandle uintptr, cfg *Config, ses
 	}
 	c.cleanup = runtime.AddCleanup(c, lib.bsslConnFree, handle)
 	return c, nil
+}
+
+func sessionForHandshake(cache SessionCache, key string) ([]byte, bool) {
+	if cache, ok := cache.(SingleUseSessionCache); ok {
+		return cache.Pop(key)
+	}
+	return cache.Get(key)
 }
 
 func encodeALPN(protos []string) ([]byte, error) {
@@ -200,6 +235,27 @@ func (c *Conn) ConnectionState() ConnectionState {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
 	return c.state
+}
+
+// NegotiatedProtocol returns the ALPN protocol selected by the handshake.
+func (c *Conn) NegotiatedProtocol() string {
+	return c.ConnectionState().NegotiatedProtocol
+}
+
+// TLSConnectionState returns the negotiated state using crypto/tls's public
+// state shape. It lets HTTP/2 clients populate Response.TLS.
+func (c *Conn) TLSConnectionState() tls.ConnectionState {
+	state := c.ConnectionState()
+	return tls.ConnectionState{
+		Version:            state.Version,
+		HandshakeComplete:  c.handshakeDone.Load() && c.handshakeErr == nil,
+		CipherSuite:        state.CipherSuite,
+		NegotiatedProtocol: state.NegotiatedProtocol,
+		ServerName:         state.ServerName,
+		PeerCertificates:   state.PeerCertificates,
+		VerifiedChains:     state.VerifiedChains,
+		DidResume:          state.DidResume,
+	}
 }
 
 // Handshake runs the Chrome TLS handshake if it has not yet run.
@@ -458,7 +514,7 @@ func (c *Conn) captureStateAfterHandshake() {
 	c.stateMu.Unlock()
 	c.sslMu.Unlock()
 
-	c.storeSession(sess)
+	c.storeSession(sess, ver >= tls.VersionTLS13)
 }
 
 func (c *Conn) harvestSessionLocked() []byte {
@@ -468,10 +524,20 @@ func (c *Conn) harvestSessionLocked() []byte {
 	return c.lib.bsslConnTakeSession(c.connHandle)
 }
 
-func (c *Conn) storeSession(sess []byte) {
+func (c *Conn) storeSession(sess []byte, singleUse bool) {
 	if len(sess) > 0 && c.cfg.ClientSessionCache != nil && c.sessionKey != "" {
-		c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
+		if cache, ok := c.cfg.ClientSessionCache.(SingleUseSessionCache); ok {
+			cache.Push(c.sessionKey, sess, singleUse)
+		} else {
+			c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
+		}
 	}
+}
+
+func (c *Conn) sessionIsSingleUse() bool {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.state.Version >= tls.VersionTLS13
 }
 
 // Read reads decrypted application data from the TLS connection.
@@ -507,9 +573,18 @@ func (c *Conn) Read(p []byte) (int, error) {
 	}
 
 	for {
+		// SSL_read may queue post-handshake output and change the write key.
+		// Hold writeMu across the BoringSSL call and the corresponding network
+		// write so application data cannot overtake that output on the wire.
+		c.writeMu.Lock()
+		if c.werr != nil {
+			c.writeMu.Unlock()
+			return 0, c.werr
+		}
 		c.sslMu.Lock()
 		if c.closed || c.connHandle == 0 {
 			c.sslMu.Unlock()
+			c.writeMu.Unlock()
 			return 0, net.ErrClosed
 		}
 		var n int32
@@ -555,14 +630,16 @@ func (c *Conn) Read(p []byte) (int, error) {
 
 		// Flush any post-handshake responses (e.g. KeyUpdate ACK or TLS alerts).
 		if len(outBytes) > 0 {
-			c.writeMu.Lock()
-			werr := writeFull(c.rawConn, outBytes)
-			c.writeMu.Unlock()
-			if werr != nil && n < 0 {
-				return 0, werr
+			if err := writeFull(c.rawConn, outBytes); err != nil {
+				c.werr = permanentWriteError(err)
 			}
 		}
-		c.storeSession(sess)
+		werr := c.werr
+		c.writeMu.Unlock()
+		c.storeSession(sess, c.sessionIsSingleUse())
+		if werr != nil && n <= 0 {
+			return 0, werr
+		}
 
 		if n > 0 {
 			if useCache {
@@ -620,6 +697,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.werr != nil {
+		return 0, c.werr
+	}
 
 	wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
 	defer wireBufPool.Put(wireBufPtr)
@@ -655,12 +735,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 
 		if len(outBytes) > 0 {
 			if err := writeFull(c.rawConn, outBytes); err != nil {
-				return totalWritten, err
+				c.werr = permanentWriteError(err)
+				return totalWritten, c.werr
 			}
 		}
 		if len(outBytes) == len(wireBufPtr) {
 			if err := c.drainPendingWire(wireBufPtr[:]); err != nil {
-				return totalWritten, err
+				c.werr = permanentWriteError(err)
+				return totalWritten, c.werr
 			}
 		}
 
@@ -675,7 +757,8 @@ func (c *Conn) Write(p []byte) (int, error) {
 			// Rare during write unless renegotiation occurs; yield error rather than deadlock.
 			return totalWritten, errors.New("chrometls: unexpected WANT_READ during write")
 		}
-		return totalWritten, fmt.Errorf("chrometls: tls write failed: %s", lastErr)
+		c.werr = permanentWriteError(fmt.Errorf("chrometls: tls write failed: %s", lastErr))
+		return totalWritten, c.werr
 	}
 	return totalWritten, nil
 }
@@ -698,7 +781,7 @@ func (c *Conn) Close() error {
 	if !c.closed {
 		c.closed = true
 		if c.connHandle != 0 {
-			if writeLocked && c.handshakeDone.Load() && c.handshakeErr == nil {
+			if writeLocked && c.werr == nil && c.handshakeDone.Load() && c.handshakeErr == nil {
 				_ = c.lib.bsslConnShutdown(c.connHandle)
 				wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
 				outBytes = c.drainBioLocked(wireBufPtr[:])
