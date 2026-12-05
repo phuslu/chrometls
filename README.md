@@ -227,6 +227,13 @@ Go allocation rates are effectively equal for the larger transfers. For the
 H2 1 MiB case, chrometls reports approximately 22-25 KiB and 334-338 allocations
 per operation, compared with 22-23 KiB and 334-338 allocations for `crypto/tls`.
 
+After the handshake, chrometls replaces the intermediate BoringSSL BIO pair
+with BIOs over the caller's I/O buffers. Application-data records are sealed
+directly from the pinned BoringSSL record implementation when no control
+record, KeyUpdate acknowledgment, shutdown, or retry state is pending. Other
+cases automatically fall back to `SSL_write`. This removes the old BIO-ring
+copies and the `SSL_write` staging buffer from the normal data path.
+
 Run the HTTP/2 response benchmark with:
 
 ```sh
@@ -234,11 +241,14 @@ go test -run '^$' -bench '^BenchmarkHTTP2Responses$' -benchmem -count=3 -benchti
 ```
 
 The raw TLS full-duplex benchmark, with 512 KiB sent in each direction on one
-connection, reaches approximately 1225 MB/s with chrometls and 1319 MB/s with
-`crypto/tls` (93%). The remaining H2 gap is small for 1 MiB responses after
-flow-control updates are batched. Multiplexed streams still share one TLS
-connection and the serialization required by one BoringSSL connection object,
-while 1 KiB H2 remains dominated by per-request framing and scheduling.
+connection, reaches approximately 1275 MB/s with chrometls and 1310 MB/s with
+`crypto/tls` (97%). A 512 KiB unidirectional write reaches approximately
+1.65 GB/s with chrometls versus 1.23 GB/s with `crypto/tls` because it avoids
+the intermediate write buffer and BIO copies. Tiny request/response round trips
+remain the limiting case: a 1 KiB TLS ping-pong is approximately 15.5 µs with
+chrometls versus 13.8 µs with `crypto/tls`. Multiplexed streams still share one
+TLS connection and the serialization required by one BoringSSL connection
+object.
 
 ## Wrapping an Existing Connection
 

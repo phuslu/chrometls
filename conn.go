@@ -64,6 +64,7 @@ type Conn struct {
 	// Buffered plaintext decrypted ahead of small Read calls.
 	plainBuf []byte
 	plainOff int
+	sslPlain bool
 
 	handshakeMu   sync.Mutex
 	handshakeDone atomic.Bool
@@ -289,6 +290,7 @@ func (c *Conn) doHandshakeLocked() error {
 
 		switch ret {
 		case 1:
+			c.enableDirectIO()
 			c.captureStateAfterHandshake()
 			return nil
 
@@ -339,6 +341,17 @@ func (c *Conn) doHandshakeLocked() error {
 			return fmt.Errorf("chrometls: tls handshake failed: %s", lastErr)
 		}
 	}
+}
+
+func (c *Conn) enableDirectIO() {
+	if !c.lib.bsslSupportsDirectIO() {
+		return
+	}
+	c.sslMu.Lock()
+	if !c.closed && c.connHandle != 0 {
+		_ = c.lib.bsslEnableDirectIO(c.connHandle)
+	}
+	c.sslMu.Unlock()
 }
 
 func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certificate, uint8, error) {
@@ -476,6 +489,22 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if c.plainOff < len(c.plainBuf) {
 		return c.copyBufferedPlaintext(p), nil
 	}
+	if c.lib.bsslSupportsConnReadIO() && !c.hasBufferedInput() && !c.sslPlain {
+		if c.rawEOF {
+			return 0, io.ErrUnexpectedEOF
+		}
+		n, err := c.readRawInput()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				c.rawEOF = true
+				if n == 0 {
+					return 0, io.ErrUnexpectedEOF
+				}
+			} else {
+				return 0, err
+			}
+		}
+	}
 
 	for {
 		c.sslMu.Lock()
@@ -498,8 +527,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if c.lib.bsslSupportsConnReadIO() {
 			wireIn := c.rawInBuf[c.rawInOff:]
 			var consumed int32
-			var drain, sessionReady bool
-			n, consumed, drain, sessionReady = c.lib.bsslConnReadIO(c.connHandle, wireIn, readBuf)
+			var drain, sessionReady, sslPlain bool
+			n, consumed, drain, sessionReady, sslPlain = c.lib.bsslConnReadIO(c.connHandle, wireIn, readBuf)
+			c.sslPlain = sslPlain
 			c.rawInOff += int(consumed)
 			if c.rawInOff >= len(c.rawInBuf) {
 				c.rawInBuf = c.rawInBuf[:0]
@@ -609,7 +639,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 		}
 		var n int32
 		var outBytes []byte
-		if c.lib.bsslSupportsConnWriteBio() {
+		if directN, directOut, ok := c.lib.bsslConnSealApp(c.connHandle, chunk, wireBufPtr[:]); ok {
+			n, outBytes = directN, directOut
+		} else if c.lib.bsslSupportsConnWriteBio() {
 			n, outBytes = c.lib.bsslConnWriteBio(c.connHandle, chunk, wireBufPtr[:])
 		} else {
 			n = c.lib.bsslConnWrite(c.connHandle, chunk)

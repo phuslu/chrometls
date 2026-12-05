@@ -21,6 +21,7 @@ const (
 	bsslWantVerify     int32 = -3
 	bsslErrFatal       int32 = -4
 	bsslErrECHRejected int32 = -5
+	bsslUnavailable    int32 = -6
 )
 
 const (
@@ -28,6 +29,7 @@ const (
 	connReadIOConsumedMask  = 0xfffff
 	connReadIODrainFlag     = uint64(1) << 52
 	connReadIOSessionFlag   = uint64(1) << 53
+	connReadIOPendingFlag   = uint64(1) << 54
 	connWriteBIOWireShift   = 32
 )
 
@@ -86,6 +88,8 @@ type bsslLib struct {
 	connWriteAddr       uintptr
 	connReadIOAddr      uintptr
 	connWriteBioAddr    uintptr
+	connDirectIOAddr    uintptr
+	connSealAppAddr     uintptr
 	connTakeSessionAddr uintptr
 }
 
@@ -319,6 +323,14 @@ func (l *bsslLib) bsslRegisterSymbols() error {
 	// consumes the first, so leave these addresses unset and use the separate
 	// I/O calls there.
 	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if sym, err := bsslLoadSymbol(l.handle,
+			"chrome_tls_conn_enable_direct_io"); err == nil {
+			l.connDirectIOAddr = sym
+		}
+		if sym, err := bsslLoadSymbol(l.handle,
+			"chrome_tls_conn_seal_app_data"); err == nil {
+			l.connSealAppAddr = sym
+		}
 		if sym, err := bsslLoadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
 			l.connReadIOAddr = sym
 		}
@@ -476,9 +488,9 @@ func (l *bsslLib) bsslConnRead(conn uintptr, plainOut []byte) int32 {
 	return int32(uint32(r))
 }
 
-func (l *bsslLib) bsslConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool) {
+func (l *bsslLib) bsslConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool, bool) {
 	if len(plainOut) == 0 {
-		return 0, 0, false, false
+		return 0, 0, false, false, false
 	}
 	if len(wireIn) > int(connReadIOConsumedMask) {
 		wireIn = wireIn[:connReadIOConsumedMask]
@@ -498,11 +510,12 @@ func (l *bsslLib) bsslConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, 
 	packed := bsslPackedSyscallResult(r1, r2)
 	consumed := int32((packed >> connReadIOConsumedShift) & connReadIOConsumedMask)
 	if int(consumed) > len(wireIn) {
-		return bsslErrFatal, 0, false, false
+		return bsslErrFatal, 0, false, false, false
 	}
 	return int32(uint32(packed)), consumed,
 		packed&connReadIODrainFlag != 0,
-		packed&connReadIOSessionFlag != 0
+		packed&connReadIOSessionFlag != 0,
+		packed&connReadIOPendingFlag != 0
 }
 
 func (l *bsslLib) bsslSupportsConnReadIO() bool {
@@ -544,6 +557,43 @@ func (l *bsslLib) bsslConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32
 
 func (l *bsslLib) bsslSupportsConnWriteBio() bool {
 	return l.connWriteBioAddr != 0
+}
+
+func (l *bsslLib) bsslSupportsDirectIO() bool {
+	return l.connDirectIOAddr != 0
+}
+
+func (l *bsslLib) bsslEnableDirectIO(conn uintptr) int32 {
+	r, _, _ := bsslCallC(l.connDirectIOAddr, 1, conn, 0, 0, 0, 0)
+	return int32(uint32(r))
+}
+
+func (l *bsslLib) bsslConnSealApp(conn uintptr, plainIn, wireOut []byte) (int32, []byte, bool) {
+	if len(plainIn) == 0 || len(wireOut) == 0 || l.connSealAppAddr == 0 {
+		return 0, nil, false
+	}
+	r1, r2, _ := bsslCallC(
+		l.connSealAppAddr,
+		5,
+		conn,
+		bsslSlicePtr(plainIn),
+		uintptr(len(plainIn)),
+		bsslSlicePtr(wireOut),
+		uintptr(len(wireOut)),
+	)
+	runtime.KeepAlive(plainIn)
+	runtime.KeepAlive(wireOut)
+
+	packed := bsslPackedSyscallResult(r1, r2)
+	status := int32(uint32(packed))
+	if status == bsslUnavailable {
+		return 0, nil, false
+	}
+	wireLen := int32(uint32(packed >> connWriteBIOWireShift))
+	if wireLen < 0 || int(wireLen) > len(wireOut) {
+		return bsslErrFatal, nil, true
+	}
+	return status, wireOut[:wireLen], true
 }
 
 func (l *bsslLib) bsslConnShutdown(conn uintptr) int32 {

@@ -20,6 +20,7 @@ extern "C" {
 #define CHROME_TLS_WANT_VERIFY  -3
 #define CHROME_TLS_ERR          -4
 #define CHROME_TLS_ECH_REJECTED -5
+#define CHROME_TLS_UNAVAILABLE  -6
 
 // Configuration flags for chrome_tls_conn_new.
 #define CHROME_TLS_FLAG_NO_POST_QUANTUM  (1u << 0)
@@ -42,6 +43,19 @@ CHROME_TLS_EXPORT uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
                                                 int32_t alpn_len,
                                                 uint32_t flags);
 CHROME_TLS_EXPORT void chrome_tls_conn_free(uintptr_t conn_handle);
+
+// Replace the post-handshake BIO pair with direct read/write BIOs that use
+// caller-provided buffers without an intermediate ring buffer.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_enable_direct_io(
+    uintptr_t conn_handle);
+// Seal application data directly without SSL_write's intermediate write
+// buffer. Returns CHROME_TLS_UNAVAILABLE when SSL_write is required.
+CHROME_TLS_EXPORT uint64_t chrome_tls_conn_seal_app_data(
+    uintptr_t conn_handle,
+    const uint8_t* plain_in,
+    int32_t len,
+    uint8_t* wire_out,
+    int32_t wire_cap);
 
 // Optional pre-handshake configuration.
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_set_ech_config(uintptr_t conn_handle,
@@ -105,6 +119,7 @@ CHROME_TLS_EXPORT int32_t chrome_tls_conn_read(uintptr_t conn_handle,
 //   bits 32-51: ciphertext bytes consumed from wire_in
 //   bit 52: network BIO has pending output to drain
 //   bit 53: a serialized session is ready to take
+//   bit 54: SSL has buffered plaintext that can be read without more input
 CHROME_TLS_EXPORT uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
                                                    const uint8_t* wire_in,
                                                    int32_t wire_len,
