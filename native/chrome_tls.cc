@@ -1,5 +1,6 @@
 #include "chrome_tls.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <iterator>
@@ -14,6 +15,11 @@
 #include <openssl/pool.h>
 #include <openssl/ssl.h>
 #include <openssl/stack.h>
+
+// The direct application-record fast path depends on the pinned BoringSSL
+// snapshot. Keep it behind runtime symbol detection and fall back to SSL_write
+// whenever the internal record state is not in the fast-path shape.
+#include <ssl/internal.h>
 
 // Dependency review gate
 // ----------------------
@@ -42,6 +48,9 @@
 //      used by this wrapper.
 //   5. Rebuild every embedded target and run
 //      TestClientHelloChromeFingerprint.
+//   6. Revalidate the internal SSLImpl record-state fields and
+//      bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(), including
+//      TLS 1.2/1.3 round trips and fallback after post-handshake state changes.
 //
 // Treat changes to groups, cipher exclusions, signature preferences, ALPS,
 // extension permutation, or feature defaults as deliberate fingerprint changes,
@@ -114,7 +123,263 @@ struct ChromeTLSConn {
   bool skip_verify = false;
   std::vector<uint8_t> pending_session;
   std::string last_error;
+  bool direct_read = false;
+  bool direct_write = false;
 };
+
+struct DirectReadBioState {
+  const uint8_t *in = nullptr;
+  size_t in_len = 0;
+  size_t in_off = 0;
+  std::vector<uint8_t> pending;
+  size_t pending_off = 0;
+};
+
+int DirectReadBioCreate(BIO *bio) {
+  auto state = std::make_unique<DirectReadBioState>();
+  BIO_set_data(bio, state.release());
+  BIO_set_init(bio, 1);
+  return 1;
+}
+
+int DirectReadBioDestroy(BIO *bio) {
+  delete static_cast<DirectReadBioState *>(BIO_get_data(bio));
+  BIO_set_data(bio, nullptr);
+  BIO_set_init(bio, 0);
+  return 1;
+}
+
+int DirectReadBioRead(BIO *bio, char *out, int out_len) {
+  auto *state = static_cast<DirectReadBioState *>(BIO_get_data(bio));
+  if (!state || !out || out_len <= 0) {
+    return 0;
+  }
+  BIO_clear_retry_flags(bio);
+
+  size_t requested = static_cast<size_t>(out_len);
+  if (state->pending_off < state->pending.size()) {
+    size_t copied =
+        std::min(state->pending.size() - state->pending_off, requested);
+    std::memcpy(out, state->pending.data() + state->pending_off, copied);
+    state->pending_off += copied;
+    if (state->pending_off == state->pending.size()) {
+      state->pending.clear();
+      state->pending_off = 0;
+    }
+    return static_cast<int>(copied);
+  }
+  if (state->in_off < state->in_len) {
+    size_t copied = std::min(state->in_len - state->in_off, requested);
+    std::memcpy(out, state->in + state->in_off, copied);
+    state->in_off += copied;
+    return static_cast<int>(copied);
+  }
+
+  BIO_set_retry_read(bio);
+  return -1;
+}
+
+long DirectReadBioCtrl(BIO * /*bio*/,
+                       int cmd,
+                       long /*num*/,
+                       void * /*ptr*/) {
+  switch (cmd) {
+    case BIO_CTRL_FLUSH:
+      return 1;
+    case BIO_CTRL_PENDING:
+    case BIO_CTRL_WPENDING:
+      return 0;
+    case BIO_CTRL_EOF:
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+const BIO_METHOD *DirectReadBioMethod() {
+  static const BIO_METHOD *method = [] {
+    BIO_METHOD *created =
+        BIO_meth_new(BIO_TYPE_SOURCE_SINK, "chrometls direct read");
+    if (!created ||
+        !BIO_meth_set_create(created, DirectReadBioCreate) ||
+        !BIO_meth_set_destroy(created, DirectReadBioDestroy) ||
+        !BIO_meth_set_read(created, DirectReadBioRead) ||
+        !BIO_meth_set_ctrl(created, DirectReadBioCtrl)) {
+      BIO_meth_free(created);
+      return static_cast<const BIO_METHOD *>(nullptr);
+    }
+    return static_cast<const BIO_METHOD *>(created);
+  }();
+  return method;
+}
+
+struct DirectWriteBioState {
+  uint8_t *out = nullptr;
+  size_t out_cap = 0;
+  size_t out_len = 0;
+  std::vector<uint8_t> pending;
+  size_t pending_off = 0;
+};
+
+int DirectWriteBioCreate(BIO *bio) {
+  auto state = std::make_unique<DirectWriteBioState>();
+  BIO_set_data(bio, state.release());
+  BIO_set_init(bio, 1);
+  return 1;
+}
+
+int DirectWriteBioDestroy(BIO *bio) {
+  delete static_cast<DirectWriteBioState *>(BIO_get_data(bio));
+  BIO_set_data(bio, nullptr);
+  BIO_set_init(bio, 0);
+  return 1;
+}
+
+int DirectWriteBioWrite(BIO *bio,
+                        const char *in,
+                        size_t len,
+                        size_t *out_written) {
+  auto *state = static_cast<DirectWriteBioState *>(BIO_get_data(bio));
+  if (!state || !out_written) {
+    return 0;
+  }
+  BIO_clear_retry_flags(bio);
+  *out_written = 0;
+
+  if (state->out) {
+    size_t available = state->out_cap - state->out_len;
+    size_t copied = std::min(len, available);
+    if (copied > 0) {
+      std::memcpy(state->out + state->out_len, in, copied);
+    }
+    state->out_len += copied;
+    if (copied < len) {
+      state->pending.insert(state->pending.end(), in + copied, in + len);
+    }
+    *out_written = len;
+    return 1;
+  }
+
+  state->pending.insert(state->pending.end(), in, in + len);
+  *out_written = len;
+  return 1;
+}
+
+long DirectWriteBioCtrl(BIO * /*bio*/,
+                        int cmd,
+                        long /*num*/,
+                        void * /*ptr*/) {
+  switch (cmd) {
+    case BIO_CTRL_FLUSH:
+      return 1;
+    case BIO_CTRL_PENDING:
+    case BIO_CTRL_WPENDING:
+      return 0;
+    case BIO_CTRL_EOF:
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+const BIO_METHOD *DirectWriteBioMethod() {
+  static const BIO_METHOD *method = [] {
+    BIO_METHOD *created =
+        BIO_meth_new(BIO_TYPE_SOURCE_SINK, "chrometls direct write");
+    if (!created ||
+        !BIO_meth_set_create(created, DirectWriteBioCreate) ||
+        !BIO_meth_set_destroy(created, DirectWriteBioDestroy) ||
+        !BIO_meth_set_write_ex(created, DirectWriteBioWrite) ||
+        !BIO_meth_set_ctrl(created, DirectWriteBioCtrl)) {
+      BIO_meth_free(created);
+      return static_cast<const BIO_METHOD *>(nullptr);
+    }
+    return static_cast<const BIO_METHOD *>(created);
+  }();
+  return method;
+}
+
+DirectWriteBioState *GetDirectWriteState(ChromeTLSConn *conn) {
+  if (!conn || !conn->direct_write || !conn->ssl) {
+    return nullptr;
+  }
+  BIO *bio = SSL_get_wbio(conn->ssl.get());
+  if (!bio) {
+    return nullptr;
+  }
+  return static_cast<DirectWriteBioState *>(BIO_get_data(bio));
+}
+
+DirectReadBioState *GetDirectReadState(ChromeTLSConn *conn) {
+  if (!conn || !conn->direct_read || !conn->ssl) {
+    return nullptr;
+  }
+  BIO *bio = SSL_get_rbio(conn->ssl.get());
+  if (!bio) {
+    return nullptr;
+  }
+  return static_cast<DirectReadBioState *>(BIO_get_data(bio));
+}
+
+void BeginDirectInput(ChromeTLSConn *conn,
+                      const uint8_t *wire_in,
+                      size_t wire_len) {
+  DirectReadBioState *state = GetDirectReadState(conn);
+  if (!state) {
+    return;
+  }
+  state->in = wire_in;
+  state->in_len = wire_len;
+  state->in_off = 0;
+}
+
+size_t EndDirectInput(ChromeTLSConn *conn) {
+  DirectReadBioState *state = GetDirectReadState(conn);
+  if (!state) {
+    return 0;
+  }
+  size_t consumed = state->in_off;
+  state->in = nullptr;
+  state->in_len = 0;
+  state->in_off = 0;
+  return consumed;
+}
+
+void BeginDirectOutput(ChromeTLSConn *conn,
+                       uint8_t *wire_out,
+                       size_t wire_cap) {
+  DirectWriteBioState *state = GetDirectWriteState(conn);
+  if (!state) {
+    return;
+  }
+  state->out = wire_out;
+  state->out_cap = wire_cap;
+  state->out_len = 0;
+
+  if (state->pending_off < state->pending.size() && wire_cap > 0) {
+    size_t copied = std::min(state->pending.size() - state->pending_off,
+                             static_cast<size_t>(wire_cap));
+    std::memcpy(wire_out, state->pending.data() + state->pending_off, copied);
+    state->pending_off += copied;
+    state->out_len = copied;
+    if (state->pending_off == state->pending.size()) {
+      state->pending.clear();
+      state->pending_off = 0;
+    }
+  }
+}
+
+size_t EndDirectOutput(ChromeTLSConn *conn) {
+  DirectWriteBioState *state = GetDirectWriteState(conn);
+  if (!state) {
+    return 0;
+  }
+  size_t written = state->out_len;
+  state->out = nullptr;
+  state->out_cap = 0;
+  state->out_len = 0;
+  return written;
+}
 
 int GetConnExDataIndex() {
   static const int idx =
@@ -394,6 +659,146 @@ void chrome_tls_conn_free(uintptr_t conn_handle) {
   delete reinterpret_cast<ChromeTLSConn*>(conn_handle);
 }
 
+int32_t chrome_tls_conn_enable_direct_io(uintptr_t conn_handle) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl) {
+    return CHROME_TLS_ERR;
+  }
+  if (conn->direct_read && conn->direct_write) {
+    return CHROME_TLS_OK;
+  }
+
+  const BIO_METHOD* read_method = DirectReadBioMethod();
+  const BIO_METHOD* write_method = DirectWriteBioMethod();
+  if (!read_method || !write_method) {
+    return CHROME_TLS_ERR;
+  }
+  BIO* direct_read_bio = BIO_new(read_method);
+  BIO* direct_write_bio = BIO_new(write_method);
+  if (!direct_read_bio || !direct_write_bio) {
+    BIO_free(direct_read_bio);
+    BIO_free(direct_write_bio);
+    return CHROME_TLS_ERR;
+  }
+
+  auto* direct_read =
+      static_cast<DirectReadBioState*>(BIO_get_data(direct_read_bio));
+  auto* direct_write =
+      static_cast<DirectWriteBioState*>(BIO_get_data(direct_write_bio));
+
+  BIO* old_rbio = SSL_get_rbio(conn->ssl.get());
+  BIO* old_wbio = SSL_get_wbio(conn->ssl.get());
+  if (old_rbio) {
+    size_t pending = BIO_ctrl_pending(old_rbio);
+    if (pending > 0) {
+      direct_read->pending.resize(pending);
+      size_t off = 0;
+      while (off < pending) {
+        int n = BIO_read(old_rbio, direct_read->pending.data() + off,
+                         static_cast<int>(pending - off));
+        if (n <= 0) {
+          break;
+        }
+        off += static_cast<size_t>(n);
+      }
+      direct_read->pending.resize(off);
+    }
+  }
+  if (old_wbio == old_rbio && conn->network_bio) {
+    size_t pending = BIO_ctrl_pending(conn->network_bio.get());
+    if (pending > 0) {
+      direct_write->pending.resize(pending);
+      size_t off = 0;
+      while (off < pending) {
+        int n = BIO_read(conn->network_bio.get(),
+                         direct_write->pending.data() + off,
+                         static_cast<int>(pending - off));
+        if (n <= 0) {
+          break;
+        }
+        off += static_cast<size_t>(n);
+      }
+      direct_write->pending.resize(off);
+    }
+  }
+
+  SSL_set_bio(conn->ssl.get(), direct_read_bio, direct_write_bio);
+  conn->direct_read = true;
+  conn->direct_write = true;
+  return CHROME_TLS_OK;
+}
+
+uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
+                                       const uint8_t* plain_in,
+                                       int32_t len,
+                                       uint8_t* wire_out,
+                                       int32_t wire_cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl ||
+      (!plain_in && len > 0) || len <= 0 || !wire_out || wire_cap <= 0) {
+    return static_cast<uint32_t>(CHROME_TLS_ERR);
+  }
+  if (!conn->direct_write) {
+    return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+  }
+
+  auto* impl = static_cast<bssl::SSLImpl*>(conn->ssl.get());
+  // Control records, pending retries, KeyUpdate ACKs, and shutdown must keep
+  // using SSL_write so that BoringSSL owns their ordering and state updates.
+  if (!impl->s3 || !bssl::ssl_can_write(impl) ||
+      impl->s3->write_shutdown != bssl::ssl_shutdown_none ||
+      !impl->s3->write_buffer.empty() ||
+      impl->s3->unreported_bytes_written != 0 ||
+      !impl->s3->pending_write.empty() || impl->s3->pending_flight ||
+      impl->s3->key_update_pending) {
+    return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+  }
+
+  DirectWriteBioState* direct = GetDirectWriteState(conn);
+  if (!direct || direct->pending_off < direct->pending.size()) {
+    return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+  }
+
+  size_t max_fragment = impl->max_send_fragment;
+  if (max_fragment == 0 ||
+      max_fragment > SSL3_RT_MAX_PLAIN_LENGTH) {
+    max_fragment = SSL3_RT_MAX_PLAIN_LENGTH;
+  }
+
+  const uint8_t* input = plain_in;
+  size_t input_left = static_cast<size_t>(len);
+  size_t output_off = 0;
+  size_t plain_written = 0;
+  const size_t seal_overhead = SSL_max_seal_overhead(conn->ssl.get());
+  while (input_left > 0) {
+    size_t fragment = std::min(input_left, max_fragment);
+    size_t output_cap = static_cast<size_t>(wire_cap) - output_off;
+    if (fragment + seal_overhead > output_cap) {
+      if (plain_written == 0) {
+        return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+      }
+      break;
+    }
+
+    size_t record_len = 0;
+    ERR_clear_error();
+    if (!bssl::tls_seal_record(impl, wire_out + output_off, &record_len,
+                               output_cap, SSL3_RT_APPLICATION_DATA, input,
+                               fragment)) {
+      CaptureLastError(conn, "failed to seal application data");
+      return static_cast<uint32_t>(CHROME_TLS_ERR) |
+             (static_cast<uint64_t>(output_off) << 32);
+    }
+    input += fragment;
+    input_left -= fragment;
+    output_off += record_len;
+    plain_written += fragment;
+  }
+
+  return static_cast<uint32_t>(plain_written) |
+         (static_cast<uint64_t>(output_off) << 32);
+}
+
 int32_t chrome_tls_conn_set_ech_config(uintptr_t conn_handle,
                                        const uint8_t* ech,
                                        int32_t ech_len) {
@@ -593,6 +998,20 @@ int32_t chrome_tls_conn_bio_read(uintptr_t conn_handle,
   if (!conn || !conn->network_bio || !wire_out || cap <= 0) {
     return CHROME_TLS_ERR;
   }
+  DirectWriteBioState* direct = GetDirectWriteState(conn);
+  if (direct && direct->pending_off < direct->pending.size()) {
+    size_t copied = std::min(direct->pending.size() - direct->pending_off,
+                             static_cast<size_t>(cap));
+    std::memcpy(wire_out, direct->pending.data() + direct->pending_off,
+                copied);
+    direct->pending_off += copied;
+    if (direct->pending_off == direct->pending.size()) {
+      direct->pending.clear();
+      direct->pending_off = 0;
+    }
+    return static_cast<int32_t>(copied);
+  }
+
   int n = BIO_read(conn->network_bio.get(), wire_out, cap);
   if (n <= 0) {
     if (BIO_should_retry(conn->network_bio.get())) {
@@ -609,6 +1028,10 @@ int32_t chrome_tls_conn_bio_pending(uintptr_t conn_handle) {
     return 0;
   }
   size_t pending = BIO_ctrl_pending(conn->network_bio.get());
+  DirectWriteBioState* direct = GetDirectWriteState(conn);
+  if (direct) {
+    pending += direct->pending.size() - direct->pending_off;
+  }
   if (pending > static_cast<size_t>(INT32_MAX)) {
     return INT32_MAX;
   }
@@ -643,7 +1066,9 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
   }
 
   uint32_t consumed = 0;
-  if (wire_len > 0) {
+  if (conn->direct_read) {
+    BeginDirectInput(conn, wire_in, static_cast<size_t>(wire_len));
+  } else if (wire_len > 0) {
     int fed = BIO_write(conn->network_bio.get(), wire_in, wire_len);
     if (fed < 0 ||
         (fed == 0 && !BIO_should_retry(conn->network_bio.get()))) {
@@ -662,9 +1087,11 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
                      plain_cap - plain_total);
     if (n > 0) {
       plain_total += n;
+      DirectReadBioState* direct = GetDirectReadState(conn);
       if (plain_total < plain_cap &&
           (SSL_pending(conn->ssl.get()) > 0 ||
-           BIO_ctrl_pending(conn->network_bio.get()) >= kReadBatchThreshold)) {
+           BIO_ctrl_pending(conn->network_bio.get()) >= kReadBatchThreshold ||
+           (direct && direct->in_off < direct->in_len))) {
         continue;
       }
       break;
@@ -678,11 +1105,19 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
     result = plain_total;
   }
 
+  if (conn->direct_read) {
+    consumed = static_cast<uint32_t>(EndDirectInput(conn));
+  }
+
   uint64_t packed = static_cast<uint32_t>(result);
   packed |= static_cast<uint64_t>(consumed) << 32;
-  packed |= static_cast<uint64_t>(BIO_ctrl_pending(conn->network_bio.get()) > 0)
+  DirectWriteBioState* direct = GetDirectWriteState(conn);
+  packed |= static_cast<uint64_t>(
+                BIO_ctrl_pending(conn->network_bio.get()) > 0 ||
+                (direct && direct->pending_off < direct->pending.size()))
             << 52;
   packed |= static_cast<uint64_t>(!conn->pending_session.empty()) << 53;
+  packed |= static_cast<uint64_t>(SSL_pending(conn->ssl.get()) > 0) << 54;
   return packed;
 }
 
@@ -719,8 +1154,14 @@ uint64_t chrome_tls_conn_write_bio(uintptr_t conn_handle,
   }
 
   ERR_clear_error();
+  BeginDirectOutput(conn, wire_out, static_cast<size_t>(wire_cap));
   int n = SSL_write(conn->ssl.get(), plain_in, len);
   int32_t result = n > 0 ? n : MapSSLError(conn, n);
+  size_t direct_written = EndDirectOutput(conn);
+  if (conn->direct_write) {
+    return static_cast<uint32_t>(result) |
+           (static_cast<uint64_t>(direct_written) << 32);
+  }
 
   // A single SSL_write may leave more output than the caller's buffer can
   // hold, particularly when control records were already pending. Drain what
