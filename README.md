@@ -189,6 +189,12 @@ architecture. On Linux it is loaded from a sealed `memfd` through
 `memfd` loading is unavailable, it falls back to a file in the user's cache
 directory that is verified by SHA-256.
 
+To rebuild all bundled native libraries and refresh the embedded copies:
+
+```sh
+python3 native/build.py --embed
+```
+
 For custom deployments, override the library with `Config.LibraryPath` or
 `CHROMETLS_LIB_PATH`. `CHROMETLS_CACHE_DIR` changes the fallback cache
 location.

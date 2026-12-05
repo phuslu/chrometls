@@ -11,6 +11,7 @@ Supports cross-compilation via `zig cc` / `zig c++` for:
   - windows_arm64 (aarch64-windows-gnu     -> chrometls-windows-arm64.dll)
 
 Falls back to system `cc` / `c++` for native host builds when `zig` is absent.
+Use `--embed` to rebuild all preset platforms and refresh internal/bssl.
 """
 
 import argparse
@@ -320,6 +321,11 @@ def main():
         help="Preset platform(s): all, or comma-separated list of "
         + ", ".join(PLATFORMS.keys()),
     )
+    parser.add_argument(
+        "--embed",
+        action="store_true",
+        help="Build all platforms and refresh the libraries embedded by internal/bssl",
+    )
     parser.add_argument("--no-asm", action="store_true", help="Disable BoringSSL assembly")
     parser.add_argument("--system-cc", action="store_true", help="Use system CC/CXX instead of zig")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
@@ -335,7 +341,11 @@ def main():
     build_dir = Path(args.build_dir)
     obj_dir = Path(args.obj_dir)
 
-    if args.platform:
+    if args.embed:
+        if args.platform or args.output or args.target:
+            sys.exit("--embed cannot be combined with --platform, --output, or --target")
+        selected = list(PLATFORMS.keys())
+    elif args.platform:
         if args.platform == "all":
             selected = list(PLATFORMS.keys())
         else:
@@ -348,6 +358,7 @@ def main():
         if args.output and len(selected) > 1:
             sys.exit("-o/--output cannot be combined with multiple platforms")
 
+    if args.embed or args.platform:
         for plat in selected:
             spec = PLATFORMS[plat]
             out_path = (
@@ -366,6 +377,10 @@ def main():
                 jobs_count=args.jobs,
                 label=plat,
             )
+            if args.embed:
+                embedded_path = BSSL_DIR / spec["filename"]
+                shutil.copy2(out_path, embedded_path)
+                print(f"[embed] Updated {embedded_path}")
         return
 
     target_os = detect_target_os(args.target)
