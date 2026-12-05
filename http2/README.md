@@ -108,7 +108,18 @@ transport := &http2.Transport{
 `http.Request.Header` is a map, so it cannot retain the original header order.
 The transport uses a common Chromium navigation order for known headers and a
 stable case-insensitive order for the remainder. Applications that need exact
-ordering can attach per-request metadata:
+ordering can attach per-request metadata. `RequestOptions.Priority` overrides
+the transport-level priority:
+
+```go
+transport := &http2.Transport{
+	DefaultRequestPriority: http2.RequestPriorityHighest,
+}
+```
+
+The zero value of `DefaultRequestPriority` selects Chromium's
+`RequestPriorityLowest`. Setting HIGHEST changes the fingerprint and is not the
+Chromium default.
 
 ```go
 ctx := http2.WithRequestOptions(req.Context(), http2.RequestOptions{

@@ -73,6 +73,17 @@ func requestOptionsFromContext(ctx context.Context) RequestOptions {
 	return opts
 }
 
+func (t *Transport) requestPriority(ctx context.Context) RequestPriority {
+	opts := requestOptionsFromContext(ctx)
+	if opts.Priority != RequestPriorityDefault {
+		return opts.Priority
+	}
+	if t.DefaultRequestPriority != RequestPriorityDefault {
+		return t.DefaultRequestPriority
+	}
+	return RequestPriorityDefault
+}
+
 func effectiveRequestPriority(p RequestPriority) RequestPriority {
 	if p == RequestPriorityDefault {
 		return RequestPriorityLowest

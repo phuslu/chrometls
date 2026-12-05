@@ -444,6 +444,51 @@ func TestChromeHeadersFramePriority(t *testing.T) {
 	}
 }
 
+func TestTransportRequestPriorityPrecedence(t *testing.T) {
+	highTransport := &Transport{DefaultRequestPriority: RequestPriorityHighest}
+	if got, want := highTransport.requestPriority(context.Background()), RequestPriorityHighest; got != want {
+		t.Fatalf("transport priority = %v, want %v", got, want)
+	}
+
+	ctx := WithRequestOptions(context.Background(), RequestOptions{Priority: RequestPriorityLowest})
+	if got, want := highTransport.requestPriority(ctx), RequestPriorityLowest; got != want {
+		t.Fatalf("request priority = %v, want %v", got, want)
+	}
+
+	if got, want := new(Transport).requestPriority(context.Background()), RequestPriorityDefault; got != want {
+		t.Fatalf("default transport priority = %v, want %v", got, want)
+	}
+}
+
+func TestChromeConfiguredDefaultHeaderPriority(t *testing.T) {
+	conn := newChromeCaptureConn()
+	tr := &Transport{DefaultRequestPriority: RequestPriorityHighest}
+	cc, err := tr.newClientConn(conn, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.close()
+
+	initialLen := len(conn.Bytes())
+	priority := cc.priorityDeps.onStreamCreation(1, tr.requestPriority(context.Background()))
+	cc.wmu.Lock()
+	err = cc.writeHeaders(1, true, int(cc.maxFrameSize), []byte{0x82}, priority)
+	cc.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fr := NewFramer(io.Discard, bytes.NewReader(conn.Bytes()[initialLen:]))
+	frame, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := frame.(*HeadersFrame)
+	if got, want := headers.Priority.Weight, uint8(255); got != want {
+		t.Fatalf("configured priority weight = %d, want %d", got, want)
+	}
+}
+
 func TestChromeMaxDataFrameSize(t *testing.T) {
 	tests := []struct {
 		name        string

@@ -56,6 +56,15 @@ type Transport struct {
 	// values, but doing so changes the fingerprint.
 	DisableChromeFingerprint bool
 
+	// DefaultRequestPriority controls the RFC 7540 priority used when a request
+	// does not provide RequestOptions.Priority. RequestPriorityDefault selects
+	// Chromium's DEFAULT_PRIORITY, which is RequestPriorityLowest.
+	//
+	// Per-request RequestOptions.Priority takes precedence. Set it to
+	// RequestPriorityLowest to override a non-default transport setting.
+	// This field is ignored when DisableChromeFingerprint is true.
+	DefaultRequestPriority RequestPriority
+
 	// DialTLSContext specifies an optional dial function with context for
 	// creating TLS connections for requests.
 	//
