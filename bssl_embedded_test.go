@@ -1,4 +1,4 @@
-package bssl
+package chrometls
 
 import (
 	"os"
@@ -10,11 +10,11 @@ import (
 	"unsafe"
 )
 
-const embeddedMemfdHelperEnv = "CHROMETLS_EMBEDDED_MEMFD_HELPER"
+const bsslEmbeddedMemfdHelperEnv = "CHROMETLS_EMBEDDED_MEMFD_HELPER"
 
 func TestEmbeddedLibraryPermissions(t *testing.T) {
 	t.Setenv("CHROMETLS_CACHE_DIR", t.TempDir())
-	path, err := embeddedLibraryPath()
+	path, err := bsslEmbeddedLibraryPath()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestBuildCandidatesDoesNotPrepareEmbeddedLibrary(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("CHROMETLS_CACHE_DIR", cacheDir)
 
-	_ = buildCandidates("")
+	_ = bsslBuildCandidates("")
 
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
@@ -59,7 +59,7 @@ func TestExecutableLibraryCandidatesUseOnlyPlatformArtifact(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.goos+"_"+tt.goarch, func(t *testing.T) {
-			candidates := executableLibraryCandidates(exe, tt.goos, tt.goarch)
+			candidates := bsslExecutableLibraryCandidates(exe, tt.goos, tt.goarch)
 			want := "path:" + filepath.Join(filepath.Dir(exe), tt.want)
 			if len(candidates) != 1 {
 				t.Fatalf("executable library candidates = %d, want 1", len(candidates))
@@ -73,7 +73,7 @@ func TestExecutableLibraryCandidatesUseOnlyPlatformArtifact(t *testing.T) {
 
 func TestBuildCandidatesSearchesPlatformArtifactInLocalDirs(t *testing.T) {
 	t.Setenv("CHROMETLS_LIB_PATH", "")
-	artifact := platformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
+	artifact := bsslPlatformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
 	if artifact == "" {
 		t.Skip("platform has no named library artifact")
 	}
@@ -83,7 +83,7 @@ func TestBuildCandidatesSearchesPlatformArtifactInLocalDirs(t *testing.T) {
 	}
 
 	want := "path:" + filepath.Join(wd, artifact)
-	for _, candidate := range buildCandidates("") {
+	for _, candidate := range bsslBuildCandidates("") {
 		if candidate.key == want {
 			return
 		}
@@ -92,11 +92,11 @@ func TestBuildCandidatesSearchesPlatformArtifactInLocalDirs(t *testing.T) {
 }
 
 func TestEmbeddedLibraryFilenameMatchesPlatformArtifact(t *testing.T) {
-	_, filename, err := embeddedLibraryData()
+	_, filename, err := bsslEmbeddedLibraryData()
 	if err != nil {
 		t.Skip(err)
 	}
-	want := platformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
+	want := bsslPlatformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
 	if want == "" {
 		t.Skip("platform has no named library artifact")
 	}
@@ -107,7 +107,7 @@ func TestEmbeddedLibraryFilenameMatchesPlatformArtifact(t *testing.T) {
 
 func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	if os.Getenv("CHROMETLS_EMBEDDED_HELPER") == "1" {
-		lib, err := Load("")
+		lib, err := bsslLoad("")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +115,7 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 			t.Fatal("embedded library was not loaded")
 		}
 		if unsafe.Sizeof(uintptr(0)) == 8 &&
-			(!lib.SupportsConnReadIO() || !lib.SupportsConnWriteBio()) {
+			(!lib.bsslSupportsConnReadIO() || !lib.bsslSupportsConnWriteBio()) {
 			t.Fatal("64-bit embedded library is missing combined I/O symbols")
 		}
 		return
@@ -127,7 +127,7 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	}
 	cmd := exec.Command(exe, "-test.run=^TestEmbeddedLibraryZeroConfig$")
 	cmd.Dir = t.TempDir()
-	cmd.Env = cleanHelperEnv(os.Environ())
+	cmd.Env = bsslCleanHelperEnv(os.Environ())
 	cmd.Env = append(cmd.Env,
 		"CHROMETLS_EMBEDDED_HELPER=1",
 		"CHROMETLS_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"),
@@ -138,14 +138,14 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	}
 }
 
-func cleanHelperEnv(env []string) []string {
+func bsslCleanHelperEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		switch {
 		case strings.HasPrefix(entry, "CHROMETLS_LIB_PATH="):
 		case strings.HasPrefix(entry, "CHROMETLS_CACHE_DIR="):
 		case strings.HasPrefix(entry, "CHROMETLS_EMBEDDED_HELPER="):
-		case strings.HasPrefix(entry, embeddedMemfdHelperEnv+"="):
+		case strings.HasPrefix(entry, bsslEmbeddedMemfdHelperEnv+"="):
 		default:
 			out = append(out, entry)
 		}

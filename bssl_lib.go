@@ -1,4 +1,4 @@
-package bssl
+package chrometls
 
 import (
 	"errors"
@@ -15,12 +15,12 @@ import (
 
 // Return codes mirroring native/chrome_tls.h.
 const (
-	OK             int32 = 0
-	WantRead       int32 = -1
-	WantWrite      int32 = -2
-	WantVerify     int32 = -3
-	ErrFatal       int32 = -4
-	ErrECHRejected int32 = -5
+	bsslOK             int32 = 0
+	bsslWantRead       int32 = -1
+	bsslWantWrite      int32 = -2
+	bsslWantVerify     int32 = -3
+	bsslErrFatal       int32 = -4
+	bsslErrECHRejected int32 = -5
 )
 
 const (
@@ -31,7 +31,7 @@ const (
 	connWriteBIOWireShift   = 32
 )
 
-func combinePackedResult(r1, r2, pointerSize uintptr) uint64 {
+func bsslCombinePackedResult(r1, r2, pointerSize uintptr) uint64 {
 	if pointerSize == 4 {
 		// 32-bit AAPCS returns a uint64 in r0/r1. purego exposes these as r1/r2.
 		return uint64(uint32(r1)) | uint64(uint32(r2))<<32
@@ -39,23 +39,23 @@ func combinePackedResult(r1, r2, pointerSize uintptr) uint64 {
 	return uint64(r1)
 }
 
-func packedSyscallResult(r1, r2 uintptr) uint64 {
-	return combinePackedResult(r1, r2, unsafe.Sizeof(uintptr(0)))
+func bsslPackedSyscallResult(r1, r2 uintptr) uint64 {
+	return bsslCombinePackedResult(r1, r2, unsafe.Sizeof(uintptr(0)))
 }
 
 // Flags mirroring native/chrome_tls.h.
 const (
-	FlagNoPostQuantum uint32 = 1 << 0
-	FlagNoALPS        uint32 = 1 << 1
-	FlagNoECHGrease   uint32 = 1 << 2
-	FlagNoPermuteExt  uint32 = 1 << 3
-	FlagSkipVerify    uint32 = 1 << 4
-	FlagTLS13Only     uint32 = 1 << 5
-	FlagUseOldALPS    uint32 = 1 << 6
+	bsslFlagNoPostQuantum uint32 = 1 << 0
+	bsslFlagNoALPS        uint32 = 1 << 1
+	bsslFlagNoECHGrease   uint32 = 1 << 2
+	bsslFlagNoPermuteExt  uint32 = 1 << 3
+	bsslFlagSkipVerify    uint32 = 1 << 4
+	bsslFlagTLS13Only     uint32 = 1 << 5
+	bsslFlagUseOldALPS    uint32 = 1 << 6
 )
 
-// Lib holds the dynamically loaded chrome_tls C ABI function pointers.
-type Lib struct {
+// bsslLib holds the dynamically loaded chrome_tls C ABI function pointers.
+type bsslLib struct {
 	handle uintptr
 
 	ctxNew  func() uintptr
@@ -91,19 +91,19 @@ type Lib struct {
 
 var (
 	cacheMu sync.Mutex
-	libMap  = map[string]*Lib{}
-	autoLib atomic.Pointer[Lib]
+	libMap  = map[string]*bsslLib{}
+	autoLib atomic.Pointer[bsslLib]
 )
 
-// callC dispatches to the lean fixed-arity ABI call where available and falls
+// bsslCallC dispatches to the lean fixed-arity ABI call where available and falls
 // back to purego.SyscallN on platforms without a local trampoline.
-func callC(fn uintptr, n int, a1, a2, a3, a4, a5 uintptr) (r1, r2, err uintptr) {
-	return callFast(fn, n, a1, a2, a3, a4, a5)
+func bsslCallC(fn uintptr, n int, a1, a2, a3, a4, a5 uintptr) (r1, r2, err uintptr) {
+	return bsslCallFast(fn, n, a1, a2, a3, a4, a5)
 }
 
 // Load opens chrometls at the given path (or auto-discovers it when path is empty).
 // Successful auto-discovery is cached for the life of the process.
-func Load(path string) (*Lib, error) {
+func bsslLoad(path string) (*bsslLib, error) {
 	if path == "" {
 		if lib := autoLib.Load(); lib != nil {
 			return lib, nil
@@ -119,7 +119,7 @@ func Load(path string) (*Lib, error) {
 		}
 	}
 
-	candidates := buildCandidates(path)
+	candidates := bsslBuildCandidates(path)
 
 	for _, c := range candidates {
 		if lib, ok := libMap[c.key]; ok {
@@ -133,7 +133,7 @@ func Load(path string) (*Lib, error) {
 
 	var errs []error
 	for _, c := range candidates {
-		lib, err := loadLibraryCandidate(c)
+		lib, err := bsslLoadLibraryCandidate(c)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -154,66 +154,66 @@ func Load(path string) (*Lib, error) {
 	)
 }
 
-type libraryCandidate struct {
+type bsslLibraryCandidate struct {
 	key     string
-	prepare func() (preparedLibrary, error)
+	prepare func() (bsslPreparedLibrary, error)
 }
 
-type preparedLibrary struct {
+type bsslPreparedLibrary struct {
 	path  string
 	close func()
 }
 
-func (p *preparedLibrary) Close() {
+func (p *bsslPreparedLibrary) bsslClose() {
 	if p.close != nil {
 		p.close()
 	}
 }
 
-func fixedLibraryCandidate(path string) libraryCandidate {
-	return libraryCandidate{
+func bsslFixedLibraryCandidate(path string) bsslLibraryCandidate {
+	return bsslLibraryCandidate{
 		key: "path:" + path,
-		prepare: func() (preparedLibrary, error) {
-			return preparedLibrary{path: path}, nil
+		prepare: func() (bsslPreparedLibrary, error) {
+			return bsslPreparedLibrary{path: path}, nil
 		},
 	}
 }
 
-func loadLibraryCandidate(candidate libraryCandidate) (*Lib, error) {
+func bsslLoadLibraryCandidate(candidate bsslLibraryCandidate) (*bsslLib, error) {
 	prepared, err := candidate.prepare()
 	if err != nil {
 		return nil, fmt.Errorf("prepare %q: %w", candidate.key, err)
 	}
-	defer prepared.Close()
+	defer prepared.bsslClose()
 
-	handle, err := openLibrary(prepared.path)
+	handle, err := bsslOpenLibrary(prepared.path)
 	if err != nil {
 		return nil, fmt.Errorf("dlopen %q (%s): %w", candidate.key, prepared.path, err)
 	}
-	lib := &Lib{handle: handle}
-	if err := lib.registerSymbols(); err != nil {
+	lib := &bsslLib{handle: handle}
+	if err := lib.bsslRegisterSymbols(); err != nil {
 		return nil, fmt.Errorf("dlsym %q (%s): %w", candidate.key, prepared.path, err)
 	}
 	return lib, nil
 }
 
-func buildCandidates(explicit string) []libraryCandidate {
+func bsslBuildCandidates(explicit string) []bsslLibraryCandidate {
 	if explicit != "" {
-		return []libraryCandidate{fixedLibraryCandidate(explicit)}
+		return []bsslLibraryCandidate{bsslFixedLibraryCandidate(explicit)}
 	}
-	var out []libraryCandidate
+	var out []bsslLibraryCandidate
 	if env := os.Getenv("CHROMETLS_LIB_PATH"); env != "" {
-		out = append(out, fixedLibraryCandidate(env))
+		out = append(out, bsslFixedLibraryCandidate(env))
 	}
-	names := platformLibraryNames(runtime.GOOS, runtime.GOARCH)
+	names := bsslPlatformLibraryNames(runtime.GOOS, runtime.GOARCH)
 	if exe, err := os.Executable(); err == nil {
-		out = append(out, executableLibraryCandidates(exe, runtime.GOOS, runtime.GOARCH)...)
+		out = append(out, bsslExecutableLibraryCandidates(exe, runtime.GOOS, runtime.GOARCH)...)
 	}
 	if wd, err := os.Getwd(); err == nil {
 		plat := runtime.GOOS + "_" + runtime.GOARCH
 		for _, sub := range []string{
-			filepath.Join("internal", "bssl", "lib", plat),
-			filepath.Join("internal", "bssl", "lib"),
+			filepath.Join("native", "zig-out", "lib", plat),
+			filepath.Join("native", "zig-out", "lib"),
 			filepath.Join("build", plat),
 			"build",
 			filepath.Join("zig-out", "lib", plat),
@@ -221,35 +221,35 @@ func buildCandidates(explicit string) []libraryCandidate {
 			".",
 		} {
 			for _, n := range names {
-				out = append(out, fixedLibraryCandidate(filepath.Join(wd, sub, n)))
+				out = append(out, bsslFixedLibraryCandidate(filepath.Join(wd, sub, n)))
 			}
 		}
 	}
-	out = append(out, embeddedLibraryCandidates()...)
+	out = append(out, bsslEmbeddedLibraryCandidates()...)
 	for _, n := range names {
-		out = append(out, fixedLibraryCandidate(n))
+		out = append(out, bsslFixedLibraryCandidate(n))
 	}
 	return out
 }
 
-func executableLibraryCandidates(exe, goos, goarch string) []libraryCandidate {
-	names := platformLibraryNames(goos, goarch)
+func bsslExecutableLibraryCandidates(exe, goos, goarch string) []bsslLibraryCandidate {
+	names := bsslPlatformLibraryNames(goos, goarch)
 	dir := filepath.Dir(exe)
-	out := make([]libraryCandidate, 0, len(names))
+	out := make([]bsslLibraryCandidate, 0, len(names))
 	for _, name := range names {
-		out = append(out, fixedLibraryCandidate(filepath.Join(dir, name)))
+		out = append(out, bsslFixedLibraryCandidate(filepath.Join(dir, name)))
 	}
 	return out
 }
 
-func platformLibraryNames(goos, goarch string) []string {
-	if artifact := platformLibraryArtifact(goos, goarch); artifact != "" {
+func bsslPlatformLibraryNames(goos, goarch string) []string {
+	if artifact := bsslPlatformLibraryArtifact(goos, goarch); artifact != "" {
 		return []string{artifact}
 	}
 	return nil
 }
 
-func platformLibraryArtifact(goos, goarch string) string {
+func bsslPlatformLibraryArtifact(goos, goarch string) string {
 	var ext string
 	switch goos {
 	case "linux":
@@ -264,9 +264,9 @@ func platformLibraryArtifact(goos, goarch string) string {
 	return fmt.Sprintf("chrometls-%s-%s.%s", goos, goarch, ext)
 }
 
-func (l *Lib) registerSymbols() error {
+func (l *bsslLib) bsslRegisterSymbols() error {
 	register := func(fptr any, name string, addr *uintptr) error {
-		sym, err := loadSymbol(l.handle, name)
+		sym, err := bsslLoadSymbol(l.handle, name)
 		if err != nil {
 			return err
 		}
@@ -319,52 +319,52 @@ func (l *Lib) registerSymbols() error {
 	// consumes the first, so leave these addresses unset and use the separate
 	// I/O calls there.
 	if unsafe.Sizeof(uintptr(0)) == 8 {
-		if sym, err := loadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
+		if sym, err := bsslLoadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
 			l.connReadIOAddr = sym
 		}
-		if sym, err := loadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
+		if sym, err := bsslLoadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
 			l.connWriteBioAddr = sym
 		}
 	}
 	return nil
 }
 
-func slicePtr(b []byte) uintptr {
+func bsslSlicePtr(b []byte) uintptr {
 	if len(b) == 0 {
 		return 0
 	}
 	return uintptr(unsafe.Pointer(&b[0]))
 }
 
-func (l *Lib) CtxNew() uintptr       { return l.ctxNew() }
-func (l *Lib) CtxFree(ctx uintptr)   { l.ctxFree(ctx) }
-func (l *Lib) ConnFree(conn uintptr) { l.connFree(conn) }
+func (l *bsslLib) bsslCtxNew() uintptr       { return l.ctxNew() }
+func (l *bsslLib) bsslCtxFree(ctx uintptr)   { l.ctxFree(ctx) }
+func (l *bsslLib) bsslConnFree(conn uintptr) { l.connFree(conn) }
 
-func (l *Lib) ConnNew(ctx uintptr, sni string, alpnWire []byte, flags uint32) uintptr {
+func (l *bsslLib) bsslConnNew(ctx uintptr, sni string, alpnWire []byte, flags uint32) uintptr {
 	var sniBuf []byte
 	if sni != "" {
 		sniBuf = make([]byte, len(sni)+1)
 		copy(sniBuf, sni)
 	}
-	h := l.connNew(ctx, slicePtr(sniBuf), slicePtr(alpnWire), int32(len(alpnWire)), flags)
+	h := l.connNew(ctx, bsslSlicePtr(sniBuf), bsslSlicePtr(alpnWire), int32(len(alpnWire)), flags)
 	runtime.KeepAlive(sniBuf)
 	runtime.KeepAlive(alpnWire)
 	return h
 }
 
-func (l *Lib) ConnSetECHConfig(conn uintptr, ech []byte) int32 {
-	r := l.connSetECHConfig(conn, slicePtr(ech), int32(len(ech)))
+func (l *bsslLib) bsslConnSetECHConfig(conn uintptr, ech []byte) int32 {
+	r := l.connSetECHConfig(conn, bsslSlicePtr(ech), int32(len(ech)))
 	runtime.KeepAlive(ech)
 	return r
 }
 
-func (l *Lib) ConnGetECHNameOverride(conn uintptr) string {
+func (l *bsslLib) bsslConnGetECHNameOverride(conn uintptr) string {
 	need := l.connGetECHName(conn, 0, 0)
 	if need <= 0 {
 		return ""
 	}
 	buf := make([]byte, need)
-	got := l.connGetECHName(conn, slicePtr(buf), int32(len(buf)))
+	got := l.connGetECHName(conn, bsslSlicePtr(buf), int32(len(buf)))
 	runtime.KeepAlive(buf)
 	if got <= 0 || got > int32(len(buf)) {
 		return ""
@@ -372,13 +372,13 @@ func (l *Lib) ConnGetECHNameOverride(conn uintptr) string {
 	return string(buf[:got])
 }
 
-func (l *Lib) ConnGetECHRetryConfigs(conn uintptr) []byte {
+func (l *bsslLib) bsslConnGetECHRetryConfigs(conn uintptr) []byte {
 	need := l.connGetECHRetry(conn, 0, 0)
 	if need <= 0 {
 		return nil
 	}
 	buf := make([]byte, need)
-	got := l.connGetECHRetry(conn, slicePtr(buf), int32(len(buf)))
+	got := l.connGetECHRetry(conn, bsslSlicePtr(buf), int32(len(buf)))
 	runtime.KeepAlive(buf)
 	if got <= 0 || got > int32(len(buf)) {
 		return nil
@@ -386,24 +386,24 @@ func (l *Lib) ConnGetECHRetryConfigs(conn uintptr) []byte {
 	return buf[:got]
 }
 
-func (l *Lib) ConnSetSession(conn uintptr, data []byte) int32 {
-	r := l.connSetSession(conn, slicePtr(data), int32(len(data)))
+func (l *bsslLib) bsslConnSetSession(conn uintptr, data []byte) int32 {
+	r := l.connSetSession(conn, bsslSlicePtr(data), int32(len(data)))
 	runtime.KeepAlive(data)
 	return r
 }
 
-func (l *Lib) ConnSetTrustAnchors(conn uintptr, data []byte) int32 {
-	r := l.connSetTrustAnchors(conn, slicePtr(data), int32(len(data)))
+func (l *bsslLib) bsslConnSetTrustAnchors(conn uintptr, data []byte) int32 {
+	r := l.connSetTrustAnchors(conn, bsslSlicePtr(data), int32(len(data)))
 	runtime.KeepAlive(data)
 	return r
 }
 
-func (l *Lib) ConnHandshake(conn uintptr) int32 {
-	r, _, _ := callC(l.connHandshakeAddr, 1, conn, 0, 0, 0, 0)
+func (l *bsslLib) bsslConnHandshake(conn uintptr) int32 {
+	r, _, _ := bsslCallC(l.connHandshakeAddr, 1, conn, 0, 0, 0, 0)
 	return int32(uint32(r))
 }
 
-func (l *Lib) ConnSetVerifyResult(conn uintptr, ok bool, alertCode uint8) {
+func (l *bsslLib) bsslConnSetVerifyResult(conn uintptr, ok bool, alertCode uint8) {
 	var v int32
 	if ok {
 		v = 1
@@ -411,7 +411,7 @@ func (l *Lib) ConnSetVerifyResult(conn uintptr, ok bool, alertCode uint8) {
 	l.connSetVerifyResult(conn, v, uint32(alertCode))
 }
 
-func (l *Lib) ConnGetPeerCerts(conn uintptr) ([][]byte, error) {
+func (l *bsslLib) bsslConnGetPeerCerts(conn uintptr) ([][]byte, error) {
 	need := l.connGetPeerCerts(conn, 0, 0)
 	if need < 0 {
 		return nil, errors.New("chrome_tls_conn_get_peer_certs failed")
@@ -420,7 +420,7 @@ func (l *Lib) ConnGetPeerCerts(conn uintptr) ([][]byte, error) {
 		return nil, nil
 	}
 	buf := make([]byte, need)
-	got := l.connGetPeerCerts(conn, slicePtr(buf), int32(len(buf)))
+	got := l.connGetPeerCerts(conn, bsslSlicePtr(buf), int32(len(buf)))
 	runtime.KeepAlive(buf)
 	if got < 0 || got > int32(len(buf)) {
 		return nil, errors.New("chrome_tls_conn_get_peer_certs truncated")
@@ -444,121 +444,121 @@ func (l *Lib) ConnGetPeerCerts(conn uintptr) ([][]byte, error) {
 	return certs, nil
 }
 
-func (l *Lib) ConnBioWrite(conn uintptr, wireIn []byte) int32 {
+func (l *bsslLib) bsslConnBioWrite(conn uintptr, wireIn []byte) int32 {
 	if len(wireIn) == 0 {
 		return 0
 	}
-	r, _, _ := callC(l.connBioWriteAddr, 3, conn, slicePtr(wireIn), uintptr(len(wireIn)), 0, 0)
+	r, _, _ := bsslCallC(l.connBioWriteAddr, 3, conn, bsslSlicePtr(wireIn), uintptr(len(wireIn)), 0, 0)
 	runtime.KeepAlive(wireIn)
 	return int32(uint32(r))
 }
 
-func (l *Lib) ConnBioRead(conn uintptr, wireOut []byte) int32 {
+func (l *bsslLib) bsslConnBioRead(conn uintptr, wireOut []byte) int32 {
 	if len(wireOut) == 0 {
 		return 0
 	}
-	r, _, _ := callC(l.connBioReadAddr, 3, conn, slicePtr(wireOut), uintptr(len(wireOut)), 0, 0)
+	r, _, _ := bsslCallC(l.connBioReadAddr, 3, conn, bsslSlicePtr(wireOut), uintptr(len(wireOut)), 0, 0)
 	runtime.KeepAlive(wireOut)
 	return int32(uint32(r))
 }
 
-func (l *Lib) ConnBioPending(conn uintptr) int32 {
-	r, _, _ := callC(l.connBioPendingAddr, 1, conn, 0, 0, 0, 0)
+func (l *bsslLib) bsslConnBioPending(conn uintptr) int32 {
+	r, _, _ := bsslCallC(l.connBioPendingAddr, 1, conn, 0, 0, 0, 0)
 	return int32(uint32(r))
 }
 
-func (l *Lib) ConnRead(conn uintptr, plainOut []byte) int32 {
+func (l *bsslLib) bsslConnRead(conn uintptr, plainOut []byte) int32 {
 	if len(plainOut) == 0 {
 		return 0
 	}
-	r, _, _ := callC(l.connReadAddr, 3, conn, slicePtr(plainOut), uintptr(len(plainOut)), 0, 0)
+	r, _, _ := bsslCallC(l.connReadAddr, 3, conn, bsslSlicePtr(plainOut), uintptr(len(plainOut)), 0, 0)
 	runtime.KeepAlive(plainOut)
 	return int32(uint32(r))
 }
 
-func (l *Lib) ConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool) {
+func (l *bsslLib) bsslConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool) {
 	if len(plainOut) == 0 {
 		return 0, 0, false, false
 	}
 	if len(wireIn) > int(connReadIOConsumedMask) {
 		wireIn = wireIn[:connReadIOConsumedMask]
 	}
-	r1, r2, _ := callC(
+	r1, r2, _ := bsslCallC(
 		l.connReadIOAddr,
 		5,
 		conn,
-		slicePtr(wireIn),
+		bsslSlicePtr(wireIn),
 		uintptr(len(wireIn)),
-		slicePtr(plainOut),
+		bsslSlicePtr(plainOut),
 		uintptr(len(plainOut)),
 	)
 	runtime.KeepAlive(wireIn)
 	runtime.KeepAlive(plainOut)
 
-	packed := packedSyscallResult(r1, r2)
+	packed := bsslPackedSyscallResult(r1, r2)
 	consumed := int32((packed >> connReadIOConsumedShift) & connReadIOConsumedMask)
 	if int(consumed) > len(wireIn) {
-		return ErrFatal, 0, false, false
+		return bsslErrFatal, 0, false, false
 	}
 	return int32(uint32(packed)), consumed,
 		packed&connReadIODrainFlag != 0,
 		packed&connReadIOSessionFlag != 0
 }
 
-func (l *Lib) SupportsConnReadIO() bool {
+func (l *bsslLib) bsslSupportsConnReadIO() bool {
 	return l.connReadIOAddr != 0
 }
 
-func (l *Lib) ConnWrite(conn uintptr, plainIn []byte) int32 {
+func (l *bsslLib) bsslConnWrite(conn uintptr, plainIn []byte) int32 {
 	if len(plainIn) == 0 {
 		return 0
 	}
-	r, _, _ := callC(l.connWriteAddr, 3, conn, slicePtr(plainIn), uintptr(len(plainIn)), 0, 0)
+	r, _, _ := bsslCallC(l.connWriteAddr, 3, conn, bsslSlicePtr(plainIn), uintptr(len(plainIn)), 0, 0)
 	runtime.KeepAlive(plainIn)
 	return int32(uint32(r))
 }
 
-func (l *Lib) ConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte) {
+func (l *bsslLib) bsslConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte) {
 	if len(plainIn) == 0 || len(wireOut) == 0 {
 		return 0, nil
 	}
-	r1, r2, _ := callC(
+	r1, r2, _ := bsslCallC(
 		l.connWriteBioAddr,
 		5,
 		conn,
-		slicePtr(plainIn),
+		bsslSlicePtr(plainIn),
 		uintptr(len(plainIn)),
-		slicePtr(wireOut),
+		bsslSlicePtr(wireOut),
 		uintptr(len(wireOut)),
 	)
 	runtime.KeepAlive(plainIn)
 	runtime.KeepAlive(wireOut)
 
-	packed := packedSyscallResult(r1, r2)
+	packed := bsslPackedSyscallResult(r1, r2)
 	wireLen := int32(uint32(packed >> connWriteBIOWireShift))
 	if wireLen < 0 || int(wireLen) > len(wireOut) {
-		return ErrFatal, nil
+		return bsslErrFatal, nil
 	}
 	return int32(uint32(packed)), wireOut[:wireLen]
 }
 
-func (l *Lib) SupportsConnWriteBio() bool {
+func (l *bsslLib) bsslSupportsConnWriteBio() bool {
 	return l.connWriteBioAddr != 0
 }
 
-func (l *Lib) ConnShutdown(conn uintptr) int32 {
+func (l *bsslLib) bsslConnShutdown(conn uintptr) int32 {
 	return l.connShutdown(conn)
 }
 
-func (l *Lib) ConnVersion(conn uintptr) uint16 {
+func (l *bsslLib) bsslConnVersion(conn uintptr) uint16 {
 	return uint16(l.connVersion(conn))
 }
 
-func (l *Lib) ConnCipherID(conn uintptr) uint16 {
+func (l *bsslLib) bsslConnCipherID(conn uintptr) uint16 {
 	return uint16(l.connCipherID(conn))
 }
 
-func (l *Lib) ConnGetALPN(conn uintptr) string {
+func (l *bsslLib) bsslConnGetALPN(conn uintptr) string {
 	var buf [256]byte
 	n := l.connGetALPN(conn, uintptr(unsafe.Pointer(&buf[0])), int32(len(buf)))
 	runtime.KeepAlive(&buf)
@@ -569,7 +569,7 @@ func (l *Lib) ConnGetALPN(conn uintptr) string {
 		return string(buf[:n])
 	}
 	dyn := make([]byte, n)
-	got := l.connGetALPN(conn, slicePtr(dyn), int32(len(dyn)))
+	got := l.connGetALPN(conn, bsslSlicePtr(dyn), int32(len(dyn)))
 	runtime.KeepAlive(dyn)
 	if got <= 0 {
 		return ""
@@ -577,18 +577,18 @@ func (l *Lib) ConnGetALPN(conn uintptr) string {
 	return string(dyn[:got])
 }
 
-func (l *Lib) ConnDidResume(conn uintptr) bool {
+func (l *bsslLib) bsslConnDidResume(conn uintptr) bool {
 	return l.connDidResume(conn) != 0
 }
 
-func (l *Lib) ConnTakeSession(conn uintptr) []byte {
-	r, _, _ := callC(l.connTakeSessionAddr, 3, conn, 0, 0, 0, 0)
+func (l *bsslLib) bsslConnTakeSession(conn uintptr) []byte {
+	r, _, _ := bsslCallC(l.connTakeSessionAddr, 3, conn, 0, 0, 0, 0)
 	need := int32(uint32(r))
 	if need <= 0 {
 		return nil
 	}
 	buf := make([]byte, need)
-	r, _, _ = callC(l.connTakeSessionAddr, 3, conn, slicePtr(buf), uintptr(len(buf)), 0, 0)
+	r, _, _ = bsslCallC(l.connTakeSessionAddr, 3, conn, bsslSlicePtr(buf), uintptr(len(buf)), 0, 0)
 	got := int32(uint32(r))
 	runtime.KeepAlive(buf)
 	if got <= 0 {
@@ -597,7 +597,7 @@ func (l *Lib) ConnTakeSession(conn uintptr) []byte {
 	return buf[:got]
 }
 
-func (l *Lib) ConnLastError(conn uintptr) string {
+func (l *bsslLib) bsslConnLastError(conn uintptr) string {
 	var buf [512]byte
 	n := l.connLastError(conn, uintptr(unsafe.Pointer(&buf[0])), int32(len(buf)))
 	runtime.KeepAlive(&buf)

@@ -1,4 +1,4 @@
-package bssl
+package chrometls
 
 import (
 	"bytes"
@@ -11,27 +11,27 @@ import (
 	"strings"
 )
 
-func embeddedCacheLibraryCandidate() libraryCandidate {
-	return libraryCandidate{
+func bsslEmbeddedCacheLibraryCandidate() bsslLibraryCandidate {
+	return bsslLibraryCandidate{
 		key: "embedded:cache",
-		prepare: func() (preparedLibrary, error) {
-			path, err := embeddedLibraryPath()
+		prepare: func() (bsslPreparedLibrary, error) {
+			path, err := bsslEmbeddedLibraryPath()
 			if err != nil {
-				return preparedLibrary{}, err
+				return bsslPreparedLibrary{}, err
 			}
-			return preparedLibrary{path: path}, nil
+			return bsslPreparedLibrary{path: path}, nil
 		},
 	}
 }
 
-func embeddedLibraryPath() (string, error) {
-	library, filename, err := embeddedLibraryData()
+func bsslEmbeddedLibraryPath() (string, error) {
+	library, filename, err := bsslEmbeddedLibraryData()
 	if err != nil {
 		return "", err
 	}
 
 	digest := sha256.Sum256(library)
-	cacheDir, err := embeddedCacheDir()
+	cacheDir, err := bsslEmbeddedCacheDir()
 	if err != nil {
 		return "", err
 	}
@@ -40,7 +40,7 @@ func embeddedLibraryPath() (string, error) {
 		cacheDir,
 		strings.TrimSuffix(filename, ext)+"-"+hex.EncodeToString(digest[:16])+ext,
 	)
-	if fileHasDigest(target, digest) {
+	if bsslFileHasDigest(target, digest) {
 		_ = os.Chmod(target, 0o700)
 		return target, nil
 	}
@@ -71,7 +71,7 @@ func embeddedLibraryPath() (string, error) {
 		return "", fmt.Errorf("close embedded library cache: %w", err)
 	}
 	if err := os.Rename(tmpName, target); err != nil {
-		if fileHasDigest(target, digest) {
+		if bsslFileHasDigest(target, digest) {
 			return target, nil
 		}
 		return "", fmt.Errorf("install embedded library cache: %w", err)
@@ -79,7 +79,7 @@ func embeddedLibraryPath() (string, error) {
 	return target, nil
 }
 
-func embeddedCacheDir() (string, error) {
+func bsslEmbeddedCacheDir() (string, error) {
 	if dir := os.Getenv("CHROMETLS_CACHE_DIR"); dir != "" {
 		return dir, nil
 	}
@@ -90,7 +90,7 @@ func embeddedCacheDir() (string, error) {
 	return filepath.Join(dir, "chrometls"), nil
 }
 
-func fileHasDigest(path string, want [sha256.Size]byte) bool {
+func bsslFileHasDigest(path string, want [sha256.Size]byte) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false

@@ -221,6 +221,11 @@ architecture. On Linux it is loaded from a sealed `memfd` through
 `memfd` loading is unavailable, it falls back to a file in the user's cache
 directory that is verified by SHA-256.
 
+The Go loader, platform-specific embedding files, and embedded artifacts are
+kept as flat `bssl_*` files in the repository root. Their package-level symbols
+are unexported so the `chrometls` implementation can use them directly without
+adding public API.
+
 The native libraries are built with Zig from the `native` directory. Build the
 host library:
 
@@ -243,8 +248,8 @@ Builds default to speed-optimized, stripped libraries. Use
 `-Doptimize=ReleaseSmall` when minimum artifact size is more important than
 throughput, or `-Doptimize=debug -Dstrip=false` when debug symbols are required.
 
-To rebuild all bundled native libraries and copy them from the build output into
-`internal/bssl/`:
+To rebuild all bundled native libraries and flatten them into the repository
+root as `bssl_chrometls-<os>-<arch>.<ext>`:
 
 ```sh
 zig build embed
