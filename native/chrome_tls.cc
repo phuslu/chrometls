@@ -15,6 +15,38 @@
 #include <openssl/ssl.h>
 #include <openssl/stack.h>
 
+// Dependency review gate
+// ----------------------
+// naiveproxy intentionally carries a matched Chromium, BoringSSL, and Brotli
+// snapshot. Moving the naiveproxy submodule therefore moves all three at once,
+// and a routine dependency bump can silently change the ClientHello wire shape.
+//
+// Last audited snapshot:
+//   naiveproxy 6acbded5dc48d0c5abcb08364c6bcdbf451329b1
+//   Chromium   154.0.8037.49
+//   BoringSSL  ac39ea6853833c1f18fd23614091d11855e71752
+//   Brotli     cfa184a997ac19454d5a3ae97f6d600aac2445a6
+//
+// Before accepting a submodule update, re-audit these compatibility anchors:
+//   1. SSLClientSocketImpl::SSLContext::SSLContext() and
+//      SSLClientSocketImpl::Init() in
+//      naiveproxy/src/net/socket/ssl_client_socket_impl.cc.
+//   2. SSLContextConfig defaults in
+//      naiveproxy/src/net/ssl/ssl_config_service.cc and the feature defaults
+//      for kAlpsForHttp2, kTlsGreaseSigalgs, kUseNewAlpsCodepointHttp2, and
+//      kTLSTrustAnchorIDs in naiveproxy/src/net/base/features.cc.
+//   3. The empty HTTP/2 ALPS settings in
+//      naiveproxy/src/net/http/http_network_session.cc.
+//   4. ConfigureCertificateCompression() in
+//      naiveproxy/src/net/ssl/cert_compression.cc and the Brotli/BoringSSL APIs
+//      used by this wrapper.
+//   5. Rebuild every embedded target and run
+//      TestClientHelloChromeFingerprint.
+//
+// Treat changes to groups, cipher exclusions, signature preferences, ALPS,
+// extension permutation, or feature defaults as deliberate fingerprint changes,
+// not as routine build maintenance.
+
 namespace {
 
 constexpr size_t kBioPairSize = 64 * 1024;

@@ -27,6 +27,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# Moving the naiveproxy submodule also moves its Chromium, BoringSSL, and Brotli
+# snapshot. Follow the dependency review gate in native/chrome_tls.cc before
+# changing the submodule commit or refreshing embedded libraries.
 BSSL_ROOT = ROOT / "naiveproxy" / "src" / "third_party" / "boringssl" / "src"
 BROTLI_ROOT = ROOT / "naiveproxy" / "src" / "third_party" / "brotli"
 NATIVE_DIR = ROOT / "native"

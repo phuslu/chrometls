@@ -572,6 +572,9 @@ func containsGREASE(list []uint16) bool {
 	return false
 }
 
+// TestClientHelloChromeFingerprint is a dependency-bump tripwire. A naiveproxy
+// update can change Chromium/BoringSSL defaults; update the assertions only
+// together with the dependency review in native/chrome_tls.cc.
 func TestClientHelloChromeFingerprint(t *testing.T) {
 	ch := captureClientHello(t, &Config{
 		ServerName:         "www.google.com",

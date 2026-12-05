@@ -133,6 +133,8 @@ const brotli_srcs = [_][]const u8{
     "dec/static_init.c",
 };
 
+// Moving the naiveproxy submodule also moves its Chromium, BoringSSL, and Brotli
+// snapshot. Follow the dependency review gate in native/chrome_tls.cc.
 const bssl_root = "../naiveproxy/src/third_party/boringssl/src";
 const brotli_root = "../naiveproxy/src/third_party/brotli";
 
