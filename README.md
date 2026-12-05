@@ -144,6 +144,38 @@ resp, err := client.Get("https://www.google.com/")
 
 HTTP/2 framing is handled by Go's HTTP/2 implementation.
 
+## Performance
+
+The following results represent a representative loopback benchmark and are
+intended as a regression reference, not a universal throughput guarantee.
+Measurements used
+Go 1.27.4 on Linux/arm64 with four CPUs, TLS 1.3 with ECDSA P-256
+certificates, persistent connections, and the same Go `net/http` server for
+both clients. H1 uses persistent HTTP/1.1 connections; H2 uses
+`golang.org/x/net/http2.Transport` for both clients. Values are medians from
+three two-second benchmark runs.
+
+| Protocol | Response | Concurrency | chrometls | crypto/tls | Relative |
+|---|---:|---:|---:|---:|---:|
+| HTTP/1.1 | 1 KiB | 1 | 12.55 MB/s | 14.10 MB/s | 89% |
+| HTTP/1.1 | 1 KiB | 4 | 41.1 MB/s | 47.2 MB/s | 87% |
+| HTTP/1.1 | 1 MiB | 1 | 980 MB/s | 1009 MB/s | 97% |
+| HTTP/1.1 | 1 MiB | 4 | 2428 MB/s | 2650 MB/s | 92% |
+| HTTP/2 | 1 KiB | 1 | 7.34 MB/s | 8.33 MB/s | 88% |
+| HTTP/2 | 1 KiB | 4 | 19.4 MB/s | 21.6 MB/s | 90% |
+| HTTP/2 | 1 MiB | 1 | 503 MB/s | 552 MB/s | 91% |
+| HTTP/2 | 1 MiB | 4 | 586 MB/s | 763 MB/s | 77% |
+
+Go allocation rates are effectively equal for the larger transfers. For the
+H2 1 MiB case, chrometls reports approximately 15.1 KiB and 337 allocations per
+operation, compared with 14.9 KiB and 337 allocations for `crypto/tls`.
+
+The raw TLS full-duplex benchmark, with 512 KiB sent in each direction on one
+connection, reaches approximately 1225 MB/s with chrometls and 1319 MB/s with
+`crypto/tls` (93%). The remaining H2 gap primarily reflects multiplexed streams
+sharing one TLS connection and the serialization required by one BoringSSL
+connection object.
+
 ## Wrapping an Existing Connection
 
 `Dialer.Client` wraps an existing `net.Conn`, which is useful with SOCKS5, HTTP
