@@ -1,5 +1,4 @@
 build/
-native/.build/
 native/.zig-cache/
 internal/bssl/lib/
 zig-out/
