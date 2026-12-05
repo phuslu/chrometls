@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,12 +49,12 @@ func benchmarkHTTP2(
 	newDial func() func(context.Context, string, string) (net.Conn, error),
 	threshold int32,
 	workers int,
+	responseSize int,
 ) {
 	b.Helper()
-	const responseSize = 1 << 20
 	payload := make([]byte, responseSize)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "1048576")
+		w.Header().Set("Content-Length", strconv.Itoa(responseSize))
 		_, _ = w.Write(payload)
 	}))
 	server.EnableHTTP2 = true
@@ -75,7 +76,7 @@ func benchmarkHTTP2(
 	defer client.CloseIdleConnections()
 	url := server.URL + "/"
 
-	b.SetBytes(responseSize)
+	b.SetBytes(int64(responseSize))
 	b.ReportAllocs()
 	b.ResetTimer()
 
@@ -187,7 +188,7 @@ func BenchmarkHTTP2WindowUpdate(b *testing.B) {
 					return func(ctx context.Context, network, addr string) (net.Conn, error) {
 						return dialer.DialContext(ctx, network, addr)
 					}
-				}, threshold, workers)
+				}, threshold, workers, 1<<20)
 			})
 			b.Run("crypto_tls/"+name+"/"+map[int]string{1: "1", 4: "4"}[workers], func(b *testing.B) {
 				stats := new(http2IOStats)
@@ -201,7 +202,44 @@ func BenchmarkHTTP2WindowUpdate(b *testing.B) {
 							},
 						}).DialContext(ctx, network, addr)
 					}
-				}, threshold, workers)
+				}, threshold, workers, 1<<20)
+			})
+		}
+	}
+}
+
+func BenchmarkHTTP2Responses(b *testing.B) {
+	const threshold = 256 << 10
+	for _, responseSize := range []int{1 << 10, 1 << 20} {
+		for _, workers := range []int{1, 4} {
+			name := map[int]string{1 << 10: "1K", 1 << 20: "1M"}[responseSize]
+			workersName := map[int]string{1: "1", 4: "4"}[workers]
+			b.Run("chrometls/"+name+"/"+workersName, func(b *testing.B) {
+				stats := new(http2IOStats)
+				dialer := chrometls.Dialer{Config: &chrometls.Config{
+					NextProtos:         []string{"h2"},
+					InsecureSkipVerify: true,
+				}}
+				defer dialer.Close()
+				benchmarkHTTP2(b, stats, func() func(context.Context, string, string) (net.Conn, error) {
+					return func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return dialer.DialContext(ctx, network, addr)
+					}
+				}, threshold, workers, responseSize)
+			})
+			b.Run("crypto_tls/"+name+"/"+workersName, func(b *testing.B) {
+				stats := new(http2IOStats)
+				benchmarkHTTP2(b, stats, func() func(context.Context, string, string) (net.Conn, error) {
+					return func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return (&tls.Dialer{
+							NetDialer: &net.Dialer{},
+							Config: &tls.Config{
+								NextProtos:         []string{"h2"},
+								InsecureSkipVerify: true,
+							},
+						}).DialContext(ctx, network, addr)
+					}
+				}, threshold, workers, responseSize)
 			})
 		}
 	}

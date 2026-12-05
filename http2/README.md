@@ -40,12 +40,12 @@ The checked-in `BenchmarkHTTP2WindowUpdate` compares thresholds from 4 KiB to
 
 | Threshold | chrometls, 1 request | chrometls, 4 requests | TLS writes/op, 1 request |
 |---|---:|---:|---:|
-| 4 KiB | 403 MB/s | 472 MB/s | 129 |
-| 64 KiB | 503 MB/s | 600 MB/s | 17 |
-| 128 KiB | 547 MB/s | 616 MB/s | 9 |
-| 256 KiB | 533 MB/s | 654 MB/s | 5 |
-| 512 KiB | 552 MB/s | 659 MB/s | 3 |
-| 1 MiB | 552 MB/s | 666 MB/s | 2 |
+| 4 KiB | 410 MB/s | 465 MB/s | 129 |
+| 64 KiB | 518 MB/s | 589 MB/s | 17 |
+| 128 KiB | 523 MB/s | 608 MB/s | 9 |
+| 256 KiB | 533 MB/s | 641 MB/s | 5 |
+| 512 KiB | 547 MB/s | 664 MB/s | 3 |
+| 1 MiB | 574 MB/s | 672 MB/s | 2 |
 
 The curve has mostly flattened by 256 KiB. The 1 MiB row is also biased by the
 1 MiB response size, so 256 KiB is the more conservative throughput setting for
