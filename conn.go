@@ -28,11 +28,7 @@ const (
 
 var (
 	errConnClosed = errors.New("chrometls: connection closed")
-
-	networkReadBufPool = sync.Pool{
-		New: func() any { return new([networkReadBufSize]byte) },
-	}
-	wireBufPool = sync.Pool{
+	wireBufPool   = sync.Pool{
 		New: func() any { return new([wireBufSize]byte) },
 	}
 )
@@ -253,11 +249,8 @@ func (c *Conn) doHandshakeLocked() error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	netBufPtr := networkReadBufPool.Get().(*[networkReadBufSize]byte)
-	defer networkReadBufPool.Put(netBufPtr)
 	wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
 	defer wireBufPool.Put(wireBufPtr)
-	netBuf := netBufPtr[:]
 	var verifyErr error
 
 	for {
@@ -315,10 +308,7 @@ func (c *Conn) doHandshakeLocked() error {
 			if c.hasBufferedInput() {
 				continue
 			}
-			n, err := c.rawConn.Read(netBuf)
-			if n > 0 {
-				c.appendRawInput(netBuf[:n])
-			}
+			n, err := c.readRawInput()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					c.rawEOF = true
@@ -477,10 +467,6 @@ func (c *Conn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	netBufPtr := networkReadBufPool.Get().(*[networkReadBufSize]byte)
-	defer networkReadBufPool.Put(netBufPtr)
-	netBuf := netBufPtr[:]
-
 	for {
 		c.sslMu.Lock()
 		if c.closed || c.connHandle == 0 {
@@ -544,10 +530,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			if c.rawEOF {
 				return 0, io.ErrUnexpectedEOF
 			}
-			rn, rerr := c.rawConn.Read(netBuf)
-			if rn > 0 {
-				c.appendRawInput(netBuf[:rn])
-			}
+			rn, rerr := c.readRawInput()
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
 					c.rawEOF = true
@@ -722,13 +705,29 @@ func (c *Conn) hasBufferedInput() bool {
 	return c.rawInOff < len(c.rawInBuf)
 }
 
-func (c *Conn) appendRawInput(b []byte) {
-	if c.rawInOff >= len(c.rawInBuf) {
-		c.rawInBuf = append(c.rawInBuf[:0], b...)
+// readRawInput reads directly into the connection's input buffer, avoiding a
+// second copy through a pooled staging buffer. The caller must hold readMu.
+func (c *Conn) readRawInput() (int, error) {
+	if c.rawInOff > 0 {
+		copy(c.rawInBuf, c.rawInBuf[c.rawInOff:])
+		c.rawInBuf = c.rawInBuf[:len(c.rawInBuf)-c.rawInOff]
 		c.rawInOff = 0
-		return
 	}
-	c.rawInBuf = append(c.rawInBuf, b...)
+	if len(c.rawInBuf) == cap(c.rawInBuf) {
+		size := 2 * cap(c.rawInBuf)
+		if size < networkReadBufSize {
+			size = networkReadBufSize
+		}
+		buf := make([]byte, len(c.rawInBuf), size)
+		copy(buf, c.rawInBuf)
+		c.rawInBuf = buf
+	}
+
+	length := len(c.rawInBuf)
+	c.rawInBuf = c.rawInBuf[:cap(c.rawInBuf)]
+	n, err := c.rawConn.Read(c.rawInBuf[length:])
+	c.rawInBuf = c.rawInBuf[:length+n]
+	return n, err
 }
 
 func (c *Conn) feedBufferedLocked() {

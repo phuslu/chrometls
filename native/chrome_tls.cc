@@ -50,6 +50,7 @@
 namespace {
 
 constexpr size_t kBioPairSize = 64 * 1024;
+constexpr size_t kReadBatchThreshold = 16 * 1024;
 
 // Mirrors DecompressBrotliCert() in
 // naiveproxy/src/net/ssl/cert_compression.cc.
@@ -653,8 +654,29 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
   }
 
   ERR_clear_error();
-  int n = SSL_read(conn->ssl.get(), plain_out, plain_cap);
-  int32_t result = n > 0 ? n : MapSSLError(conn, n);
+  int32_t plain_total = 0;
+  int32_t result = CHROME_TLS_WANT_READ;
+  while (plain_total < plain_cap) {
+    ERR_clear_error();
+    int n = SSL_read(conn->ssl.get(), plain_out + plain_total,
+                     plain_cap - plain_total);
+    if (n > 0) {
+      plain_total += n;
+      if (plain_total < plain_cap &&
+          (SSL_pending(conn->ssl.get()) > 0 ||
+           BIO_ctrl_pending(conn->network_bio.get()) >= kReadBatchThreshold)) {
+        continue;
+      }
+      break;
+    }
+    if (plain_total == 0) {
+      result = MapSSLError(conn, n);
+    }
+    break;
+  }
+  if (plain_total > 0) {
+    result = plain_total;
+  }
 
   uint64_t packed = static_cast<uint32_t>(result);
   packed |= static_cast<uint64_t>(consumed) << 32;
