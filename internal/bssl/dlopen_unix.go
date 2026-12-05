@@ -11,7 +11,3 @@ func openLibrary(path string) (uintptr, error) {
 func loadSymbol(handle uintptr, name string) (uintptr, error) {
 	return purego.Dlsym(handle, name)
 }
-
-func defaultLibNames() []string {
-	return []string{"libchrometls.so", "libchrometls.dylib"}
-}

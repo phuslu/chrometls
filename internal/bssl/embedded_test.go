@@ -42,7 +42,7 @@ func TestBuildCandidatesDoesNotPrepareEmbeddedLibrary(t *testing.T) {
 	}
 }
 
-func TestExecutableLibraryCandidatesPreferPlatformArtifact(t *testing.T) {
+func TestExecutableLibraryCandidatesUseOnlyPlatformArtifact(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "chrometls")
 	tests := []struct {
 		goos   string
@@ -61,11 +61,11 @@ func TestExecutableLibraryCandidatesPreferPlatformArtifact(t *testing.T) {
 		t.Run(tt.goos+"_"+tt.goarch, func(t *testing.T) {
 			candidates := executableLibraryCandidates(exe, tt.goos, tt.goarch)
 			want := "path:" + filepath.Join(filepath.Dir(exe), tt.want)
-			if len(candidates) == 0 {
-				t.Fatal("no executable library candidates")
+			if len(candidates) != 1 {
+				t.Fatalf("executable library candidates = %d, want 1", len(candidates))
 			}
 			if candidates[0].key != want {
-				t.Fatalf("first library candidate = %q, want %q", candidates[0].key, want)
+				t.Fatalf("library candidate = %q, want %q", candidates[0].key, want)
 			}
 		})
 	}

@@ -222,11 +222,10 @@ func executableLibraryCandidates(exe, goos, goarch string) []libraryCandidate {
 }
 
 func platformLibraryNames(goos, goarch string) []string {
-	names := defaultLibNames()
 	if artifact := platformLibraryArtifact(goos, goarch); artifact != "" {
-		names = append([]string{artifact}, names...)
+		return []string{artifact}
 	}
-	return names
+	return nil
 }
 
 func platformLibraryArtifact(goos, goarch string) string {
