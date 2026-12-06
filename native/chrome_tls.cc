@@ -24,32 +24,34 @@
 
 // Dependency review gate
 // ----------------------
-// naiveproxy intentionally carries a matched Chromium, BoringSSL, and Brotli
-// snapshot. Moving the naiveproxy submodule therefore moves all three at once,
-// and a routine dependency bump can silently change the ClientHello wire shape.
+// Keep CHROMIUM_VERSION, third_party/boringssl, and third_party/brotli aligned
+// with the same Chromium release (via tools/sync_chromium.py). Moving these
+// pins can silently change the ClientHello wire shape.
 //
 // Last audited snapshot:
-//   naiveproxy 6acbded5dc48d0c5abcb08364c6bcdbf451329b1
 //   Chromium   154.0.8037.49
 //   BoringSSL  ac39ea6853833c1f18fd23614091d11855e71752
 //   Brotli     cfa184a997ac19454d5a3ae97f6d600aac2445a6
 //
-// Before accepting a submodule update, re-audit these compatibility anchors:
+// Before accepting a Chromium/BoringSSL update, re-audit these compatibility
+// anchors in upstream Chromium (chromium/src):
 //   1. SSLClientSocketImpl::SSLContext::SSLContext() and
 //      SSLClientSocketImpl::Init() in
-//      naiveproxy/src/net/socket/ssl_client_socket_impl.cc.
+//      net/socket/ssl_client_socket_impl.cc.
 //   2. SSLContextConfig defaults in
-//      naiveproxy/src/net/ssl/ssl_config_service.cc and the feature defaults
+//      net/ssl/ssl_config_service.cc and the feature defaults
 //      for kAlpsForHttp2, kTlsGreaseSigalgs, kUseNewAlpsCodepointHttp2, and
-//      kTLSTrustAnchorIDs in naiveproxy/src/net/base/features.cc.
+//      kTLSTrustAnchorIDs in net/base/features.cc.
 //   3. The empty HTTP/2 ALPS settings in
-//      naiveproxy/src/net/http/http_network_session.cc.
+//      net/http/http_network_session.cc.
 //   4. ConfigureCertificateCompression() in
-//      naiveproxy/src/net/ssl/cert_compression.cc and the Brotli/BoringSSL APIs
+//      net/ssl/cert_compression.cc and the Brotli/BoringSSL APIs
 //      used by this wrapper.
-//   5. Rebuild every embedded target and run
+//   5. Regenerate chrome_defaults.go and chrome_trust_anchors.go from
+//      net/data/ssl/chrome_root_store/ when the Chrome Root Store changes.
+//   6. Rebuild every embedded target and run
 //      TestClientHelloChromeFingerprint.
-//   6. Revalidate the internal SSLImpl record-state fields and
+//   7. Revalidate the internal SSLImpl record-state fields and
 //      bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(), including
 //      TLS 1.2/1.3 round trips and fallback after post-handshake state changes.
 //
@@ -64,7 +66,7 @@ constexpr size_t kReadBatchThreshold = 16 * 1024;
 constexpr size_t kMaxPendingSessions = 4;
 
 // Mirrors DecompressBrotliCert() in
-// naiveproxy/src/net/ssl/cert_compression.cc.
+// chromium/src/net/ssl/cert_compression.cc.
 int DecompressBrotliCert(SSL* /*ssl*/,
                          CRYPTO_BUFFER** out,
                          size_t uncompressed_len,
@@ -492,9 +494,9 @@ uintptr_t chrome_tls_ctx_new(void) {
 
   // Mirror the SSL_CTX defaults established by
   // SSLClientSocketImpl::SSLContext::SSLContext() in
-  // naiveproxy/src/net/socket/ssl_client_socket_impl.cc and
+  // chromium/src/net/socket/ssl_client_socket_impl.cc and
   // ConfigureCertificateCompression() in
-  // naiveproxy/src/net/ssl/cert_compression.cc, using Chromium 154 defaults.
+  // chromium/src/net/ssl/cert_compression.cc, using Chromium 154 defaults.
   SSL_CTX_set_grease_enabled(ctx->ssl_ctx.get(), 1);
   SSL_CTX_set_grease_sigalgs_enabled(ctx->ssl_ctx.get(), 1);
   SSL_CTX_set_reverify_on_resume(ctx->ssl_ctx.get(), 1);
@@ -555,7 +557,7 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
 
   // In normal mode, mirror kDefaultSSLSupportedGroups from
   // SSLContextConfig::SSLContextConfig() in
-  // naiveproxy/src/net/ssl/ssl_config_service.cc. NO_POST_QUANTUM is a
+  // chromium/src/net/ssl/ssl_config_service.cc. NO_POST_QUANTUM is a
   // chrometls extension that removes X25519MLKEM768 from that list.
   if ((flags & CHROME_TLS_FLAG_NO_POST_QUANTUM) != 0) {
     static const uint16_t kGroupsNoPQ[] = {
@@ -590,7 +592,7 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
   }
 
   // Mirror connection-level TLS setup from
-  // naiveproxy/src/net/socket/ssl_client_socket_impl.cc,
+  // chromium/src/net/socket/ssl_client_socket_impl.cc,
   // SSLClientSocketImpl::Init(). Chromium feature-gated choices affected by
   // the CHROME_TLS_FLAG_* options are documented in chrome_tls.h.
   uint16_t min_ver = (flags & CHROME_TLS_FLAG_TLS13_ONLY) ? TLS1_3_VERSION
@@ -607,14 +609,14 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
   // Mirror the default cipher exclusions in
-  // naiveproxy/src/net/socket/ssl_client_socket_impl.cc,
+  // chromium/src/net/socket/ssl_client_socket_impl.cc,
   // SSLClientSocketImpl::Init().
   if (!SSL_set_strict_cipher_list(ssl, "ALL:!aPSK:!ECDSA+SHA1:!3DES")) {
     return 0;
   }
 
   // Mirror kVerifyPrefs in
-  // naiveproxy/src/net/socket/ssl_client_socket_impl.cc,
+  // chromium/src/net/socket/ssl_client_socket_impl.cc,
   // SSLClientSocketImpl::Init().
   static const uint16_t kVerifyPrefs[] = {
       SSL_SIGN_ML_DSA_44,

@@ -1,3 +1,6 @@
-[submodule "naiveproxy"]
-	path = naiveproxy
-	url = https://github.com/klzgrad/naiveproxy
+[submodule "third_party/brotli"]
+	path = third_party/brotli
+	url = https://github.com/google/brotli
+[submodule "third_party/boringssl"]
+	path = third_party/boringssl
+	url = https://github.com/google/boringssl

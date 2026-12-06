@@ -157,10 +157,11 @@ const brotli_srcs = [_][]const u8{
     "dec/static_init.c",
 };
 
-// Moving the naiveproxy submodule also moves its Chromium, BoringSSL, and Brotli
-// snapshot. Follow the dependency review gate in native/chrome_tls.cc.
-const bssl_root = "../naiveproxy/src/third_party/boringssl/src";
-const brotli_root = "../naiveproxy/src/third_party/brotli";
+// Keep CHROMIUM_VERSION, third_party/boringssl, and third_party/brotli aligned
+// with the same Chromium release. Follow the dependency review gate in
+// native/chrome_tls.cc.
+const bssl_root = "../third_party/boringssl";
+const brotli_root = "../third_party/brotli/c";
 const embedded_dir = "..";
 
 fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
@@ -181,7 +182,7 @@ fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
 }
 
 fn readProjectVersion(b: *std.Build) !ProjectVersion {
-    const bytes = try readSourcesJson(b, "../naiveproxy/CHROMIUM_VERSION");
+    const bytes = try readSourcesJson(b, "../CHROMIUM_VERSION");
     const text = std.mem.trim(u8, bytes, " \t\r\n");
     var it = std.mem.splitScalar(u8, text, '.');
     const major = try std.fmt.parseUnsigned(u16, it.next() orelse return error.InvalidVersion, 10);
@@ -406,7 +407,7 @@ pub fn build(b: *std.Build) !void {
     const is_debug = std.mem.eql(u8, optimize_tag, "Debug") or std.mem.eql(u8, optimize_tag, "debug");
     const strip = b.option(bool, "strip", "Strip debug symbols from output library") orelse !is_debug;
 
-    // Parse BoringSSL's official gen/sources.json directly from naiveproxy submodule.
+    // Parse BoringSSL's official gen/sources.json directly from the boringssl submodule.
     const sources_bytes = try readSourcesJson(b, bssl_root ++ "/gen/sources.json");
     const parsed = try std.json.parseFromSlice(SourcesJson, b.allocator, sources_bytes, .{
         .ignore_unknown_fields = true,

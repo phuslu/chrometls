@@ -405,7 +405,11 @@ Builds default to speed-optimized, stripped libraries. Use
 `-Doptimize=ReleaseSmall` when minimum artifact size is more important than
 throughput, or `-Doptimize=debug -Dstrip=false` when debug symbols are required.
 
-Native artifacts derive their version from `naiveproxy/CHROMIUM_VERSION`.
+Native artifacts derive their version from `CHROMIUM_VERSION`, and compile
+BoringSSL and Brotli directly from the `third_party/boringssl` and
+`third_party/brotli` submodules. Use `tools/sync_chromium.py` to sync a
+Chromium release tag (updating `CHROMIUM_VERSION`, submodule pins, Chrome Root
+Store trust anchor data, and downloading the Chromium `net/` audit files).
 Windows DLLs embed a standard `VERSIONINFO` resource containing the four-part
 file/product version, product name, file description, and copyright. Darwin
 dylibs set `LC_ID_DYLIB` `current_version` to the stable Chromium major/minor
