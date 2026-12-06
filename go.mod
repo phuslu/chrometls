@@ -1,7 +1,8 @@
 module github.com/phuslu/chrometls
 
-go 1.25.0
+go 1.27.0
 
-require github.com/ebitengine/purego v0.11.3
-
-require golang.org/x/text v0.40.0
+require (
+	github.com/ebitengine/purego v0.11.3
+	golang.org/x/text v0.44.0
+)
