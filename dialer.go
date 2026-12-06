@@ -151,9 +151,7 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 		cfg.ServerName = host
 	}
 
-	if nd == nil {
-		nd = &net.Dialer{}
-	}
+	nd = dialerWithTCPFingerprint(nd, cfg.DisableTCPFingerprint)
 
 	for attempt := 0; ; attempt++ {
 		rawConn, err := nd.DialContext(ctx, network, addr)

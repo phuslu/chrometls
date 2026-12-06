@@ -76,6 +76,11 @@ type Config struct {
 	// TLS13Only restricts the minimum TLS version to TLS 1.3 (default minimum is TLS 1.2).
 	TLS13Only bool
 
+	// DisableTCPFingerprint disables local TCP/IP socket tuning. By default,
+	// Dialer applies Chrome-compatible TTL, MSS, and window-scale settings for
+	// the current platform before connecting.
+	DisableTCPFingerprint bool
+
 	// ClientSessionCache enables TLS session resumption across connections.
 	ClientSessionCache SessionCache
 

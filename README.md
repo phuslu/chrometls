@@ -88,6 +88,42 @@ conn, err := dialer.DialContext(ctx, "tcp", "example.com:443")
 Call `Close` when the dialer is no longer needed. Existing connections remain
 valid after the dialer is closed.
 
+## TCP fingerprints
+
+Chrome inherits the host TCP/IP stack's TTL, MSS, receive window scaling, and
+TCP option ordering. `Dialer` applies representative Chrome-on-Linux,
+Chrome-on-Windows, or Chrome-on-macOS socket settings before connecting. The
+platform is selected at build time, so the TCP fingerprint always comes from
+the matching local network stack.
+
+TCP fingerprinting is enabled by default. It can be disabled when diagnosing
+socket behaviour:
+
+```go
+config := &chrometls.Config{
+	DisableTCPFingerprint: true,
+}
+```
+
+An existing `net.Dialer.Control` or `ControlContext` is preserved and runs
+after the built-in TCP fingerprint control.
+
+The controls are intentionally best-effort:
+
+- Linux sets TTL/hop limit, `TCP_MAXSEG`, and `TCP_WINDOW_CLAMP`.
+  `TCP_WINDOW_CLAMP` selects the requested scale only when
+  `max(tcp_rmem[2], rmem_max)` is at least `65535 << WindowScale`; otherwise
+  the kernel selects a smaller scale.
+- macOS sets TTL/hop limit and approximates window scaling through `SO_RCVBUF`.
+  XNU does not let `TCP_MAXSEG` change the MSS in the outgoing SYN.
+- Windows sets TTL/hop limit. Winsock has no documented per-socket MSS or
+  window-scale override; those fields are left to the native Windows stack.
+
+Because each profile is built only for its matching host, TCP option ordering,
+IP ID selection, SYN retransmission, and other stack-specific behaviour come
+from the same kernel as local Chrome. Exact values can still vary with OS
+version, interface MTU, and kernel network sysctls.
+
 To validate native-library loading during process startup, call `Init` before
 serving traffic:
 
