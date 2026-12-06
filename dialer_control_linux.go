@@ -7,7 +7,9 @@ import (
 	"syscall"
 )
 
-// controlTCPFingerprint adjusts the local Linux stack before connect.
+// TCPDialerControl adjusts the local Linux stack before connect. Dialer
+// installs it automatically; it is exported for callers that manage their own
+// net.Dialer.
 //
 // Review gates:
 //   - Keep this implementation Linux-only. A Linux socket cannot acquire the
@@ -33,7 +35,7 @@ import (
 //   - The Linux TCP option order and non-tunable SYN fields are expected to
 //     match local Chrome because both use this same kernel. Do not emulate a
 //     different OS here.
-func controlTCPFingerprint(network, address string, c syscall.RawConn) error {
+func TCPDialerControl(network, address string, c syscall.RawConn) error {
 	return applyTCPFingerprintLinux(
 		network, address, c, tcpFingerprintProfile{ttl: 64, mtu: 1500, windowScale: 7},
 	)

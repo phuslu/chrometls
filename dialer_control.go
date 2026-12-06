@@ -53,7 +53,7 @@ func tcpFingerprintIPVersion(network, address string) (ipv6, ok bool) {
 // option.
 //
 // Review gates:
-//   - Keep the platform implementation of controlTCPFingerprint in exactly one
+//   - Keep the platform implementation of TCPDialerControl in exactly one
 //     build-tagged file. Multiple definitions break compilation; an untagged
 //     definition would silently replace the local-platform guarantee.
 //   - Preserve net.Dialer semantics: ControlContext takes precedence over
@@ -73,7 +73,7 @@ func dialerWithTCPFingerprint(nd *net.Dialer, disabled bool) *net.Dialer {
 		return nd
 	}
 	if nd == nil {
-		return &net.Dialer{Control: controlTCPFingerprint}
+		return &net.Dialer{Control: TCPDialerControl}
 	}
 
 	cloned := *nd
@@ -83,7 +83,7 @@ func dialerWithTCPFingerprint(nd *net.Dialer, disabled bool) *net.Dialer {
 		cloned.ControlContext = func(
 			ctx context.Context, network, address string, c syscall.RawConn,
 		) error {
-			if err := controlTCPFingerprint(network, address, c); err != nil {
+			if err := TCPDialerControl(network, address, c); err != nil {
 				return err
 			}
 			return userControl(ctx, network, address, c)
@@ -91,13 +91,13 @@ func dialerWithTCPFingerprint(nd *net.Dialer, disabled bool) *net.Dialer {
 	case cloned.Control != nil:
 		userControl := cloned.Control
 		cloned.Control = func(network, address string, c syscall.RawConn) error {
-			if err := controlTCPFingerprint(network, address, c); err != nil {
+			if err := TCPDialerControl(network, address, c); err != nil {
 				return err
 			}
 			return userControl(network, address, c)
 		}
 	default:
-		cloned.Control = controlTCPFingerprint
+		cloned.Control = TCPDialerControl
 	}
 	return &cloned
 }

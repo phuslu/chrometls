@@ -7,7 +7,9 @@ import (
 	"syscall"
 )
 
-// controlTCPFingerprint adjusts the local Windows stack before connect.
+// TCPDialerControl adjusts the local Windows stack before connect. Dialer
+// installs it automatically; it is exported for callers that manage their own
+// net.Dialer.
 //
 // Review gates:
 //   - Winsock documents IP_TTL and IPV6_UNICAST_HOPS as settable. Do not add
@@ -27,7 +29,7 @@ import (
 //     settings. Dialer must remain per-socket and work without elevation.
 //   - Preserve the same-kernel guarantee: Windows option order, IP ID policy,
 //     and retransmit behaviour must come from Windows itself.
-func controlTCPFingerprint(network, address string, c syscall.RawConn) error {
+func TCPDialerControl(network, address string, c syscall.RawConn) error {
 	ipv6, ok := tcpFingerprintIPVersion(network, address)
 	if !ok {
 		return nil

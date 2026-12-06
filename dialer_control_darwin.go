@@ -7,7 +7,9 @@ import (
 	"syscall"
 )
 
-// controlTCPFingerprint adjusts the local macOS stack before connect.
+// TCPDialerControl adjusts the local macOS stack before connect. Dialer
+// installs it automatically; it is exported for callers that manage their own
+// net.Dialer.
 //
 // Review gates:
 //   - Do not add TCP_MAXSEG as an attempted SYN MSS override. XNU's outgoing
@@ -33,7 +35,7 @@ import (
 //     hop options, which do not affect the SYN.
 //   - Keep this file Darwin-only. Native XNU supplies MSS, TCP option order,
 //     IP ID policy, and retransmit behaviour for local Chrome.
-func controlTCPFingerprint(network, address string, c syscall.RawConn) error {
+func TCPDialerControl(network, address string, c syscall.RawConn) error {
 	ipv6, ok := tcpFingerprintIPVersion(network, address)
 	if !ok {
 		return nil

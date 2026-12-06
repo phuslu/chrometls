@@ -45,9 +45,9 @@ func newTCPFingerprintSocket(t *testing.T, family int) int {
 	return fd
 }
 
-func TestTCPFingerprintControlIPv4(t *testing.T) {
+func TestTCPDialerControlIPv4(t *testing.T) {
 	fd := newTCPFingerprintSocket(t, syscall.AF_INET)
-	if err := controlTCPFingerprint(
+	if err := TCPDialerControl(
 		"tcp4", "127.0.0.1:443", tcpFingerprintRawConn{fd: fd},
 	); err != nil {
 		t.Fatal(err)
@@ -59,9 +59,9 @@ func TestTCPFingerprintControlIPv4(t *testing.T) {
 	)
 }
 
-func TestTCPFingerprintControlIPv6(t *testing.T) {
+func TestTCPDialerControlIPv6(t *testing.T) {
 	fd := newTCPFingerprintSocket(t, syscall.AF_INET6)
-	if err := controlTCPFingerprint(
+	if err := TCPDialerControl(
 		"tcp6", "[::1]:443", tcpFingerprintRawConn{fd: fd},
 	); err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func assertTCPFingerprintSocketOption(t *testing.T, fd, level, option, want int)
 	}
 }
 
-func TestTCPFingerprintControlDualStackIPv4(t *testing.T) {
+func TestTCPDialerControlDualStackIPv4(t *testing.T) {
 	for _, addr := range []string{"127.0.0.1:443", "[::ffff:127.0.0.1]:443"} {
 		t.Run(addr, func(t *testing.T) {
 			fd := newTCPFingerprintSocket(t, syscall.AF_INET6)
@@ -94,7 +94,9 @@ func TestTCPFingerprintControlDualStackIPv4(t *testing.T) {
 				t.Skipf("dual-stack IPv6 unavailable: %v", err)
 			}
 
-			if err := controlTCPFingerprint("tcp6", addr, tcpFingerprintRawConn{fd: fd}); err != nil {
+			if err := TCPDialerControl(
+				"tcp6", addr, tcpFingerprintRawConn{fd: fd},
+			); err != nil {
 				t.Fatal(err)
 			}
 			assertTCPFingerprintSocketOption(t, fd, syscall.IPPROTO_IP, syscall.IP_TTL, 64)
@@ -106,7 +108,7 @@ func TestTCPFingerprintControlDualStackIPv4(t *testing.T) {
 	}
 }
 
-func TestTCPFingerprintControlDualStackDialSYN(t *testing.T) {
+func TestTCPDialerControlDualStackDialSYN(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -126,18 +128,20 @@ func TestTCPFingerprintControlDualStackDialSYN(t *testing.T) {
 	got := dialAndObserveSYN(t, ln.(*net.TCPListener), &net.Dialer{
 		Timeout:   5 * time.Second,
 		LocalAddr: &net.TCPAddr{IP: net.IPv6zero},
-		Control:   controlTCPFingerprint,
+		Control:   TCPDialerControl,
 	}, "tcp")
 	if got.synMSS() != 1460 {
 		t.Errorf("dual-stack IPv4 SYN MSS = %d, want 1460", got.synMSS())
 	}
 }
 
-func TestTCPFingerprintControlBestEffort(t *testing.T) {
+func TestTCPDialerControlBestEffort(t *testing.T) {
 	// AF_UNIX sockets reject IP_TTL, TCP_MAXSEG, and TCP_WINDOW_CLAMP.
 	unixFD := newTCPFingerprintSocket(t, syscall.AF_UNIX)
-	if err := controlTCPFingerprint("tcp4", "127.0.0.1:443", tcpFingerprintRawConn{fd: unixFD}); err != nil {
-		t.Fatalf("controlTCPFingerprint on unsupported socket = %v, want nil", err)
+	if err := TCPDialerControl(
+		"tcp4", "127.0.0.1:443", tcpFingerprintRawConn{fd: unixFD},
+	); err != nil {
+		t.Fatalf("TCPDialerControl on unsupported socket = %v, want nil", err)
 	}
 
 	// MPTCP sockets on Linux also reject IP_TTL/TCP_MAXSEG/TCP_WINDOW_CLAMP.
@@ -158,23 +162,23 @@ func TestTCPFingerprintControlBestEffort(t *testing.T) {
 
 	d := &net.Dialer{
 		Timeout: 5 * time.Second,
-		Control: controlTCPFingerprint,
+		Control: TCPDialerControl,
 	}
 	d.SetMultipathTCP(true)
 	client, err := d.Dial("tcp", ln.Addr().String())
 	if err != nil {
-		t.Fatalf("MPTCP dial with controlTCPFingerprint failed: %v", err)
+		t.Fatalf("MPTCP dial with TCPDialerControl failed: %v", err)
 	}
 	_ = client.Close()
 	<-done
 }
 
-func TestTCPFingerprintControlIgnoresNonTCP(t *testing.T) {
+func TestTCPDialerControlIgnoresNonTCP(t *testing.T) {
 	fd := newTCPFingerprintSocket(t, syscall.AF_INET)
-	if err := controlTCPFingerprint(
+	if err := TCPDialerControl(
 		"udp4", "127.0.0.1:53", tcpFingerprintRawConn{fd: fd},
 	); err != nil {
-		t.Fatalf("controlTCPFingerprint(udp4) = %v, want nil", err)
+		t.Fatalf("TCPDialerControl(udp4) = %v, want nil", err)
 	}
 }
 
@@ -203,7 +207,7 @@ func TestDialerWithTCPFingerprintUserOverrideLinux(t *testing.T) {
 	)
 }
 
-func TestTCPFingerprintControlAffectsSYN(t *testing.T) {
+func TestTCPDialerControlAffectsSYN(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +218,7 @@ func TestTCPFingerprintControlAffectsSYN(t *testing.T) {
 
 	got := dialAndObserveSYN(t, ln.(*net.TCPListener), &net.Dialer{
 		Timeout: 5 * time.Second,
-		Control: controlTCPFingerprint,
+		Control: TCPDialerControl,
 	}, "tcp4")
 	if got.synMSS() != 1460 {
 		t.Errorf("SYN MSS = %d, want 1460", got.synMSS())

@@ -73,6 +73,7 @@ multiple connections.
 dialer := chrometls.Dialer{
 	NetDialer: &net.Dialer{
 		Timeout: 10 * time.Second,
+		Control: chrometls.TCPDialerControl,
 	},
 	Config: &chrometls.Config{
 		ServerName:         "example.com",
@@ -84,6 +85,9 @@ defer dialer.Close()
 
 conn, err := dialer.DialContext(ctx, "tcp", "example.com:443")
 ```
+
+`TCPDialerControl` applies the local platform TCP fingerprint and can also
+be used directly with a plain `net.Dialer`.
 
 Call `Close` when the dialer is no longer needed. Existing connections remain
 valid after the dialer is closed.

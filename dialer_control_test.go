@@ -100,16 +100,16 @@ func TestTCPFingerprintIPVersion(t *testing.T) {
 	}
 }
 
-func TestControlTCPFingerprintNilRawConn(t *testing.T) {
-	if err := controlTCPFingerprint("udp4", "127.0.0.1:53", nil); err != nil {
-		t.Fatalf("controlTCPFingerprint(udp4, nil) = %v, want nil", err)
+func TestTCPDialerControlNilRawConn(t *testing.T) {
+	if err := TCPDialerControl("udp4", "127.0.0.1:53", nil); err != nil {
+		t.Fatalf("TCPDialerControl(udp4, nil) = %v, want nil", err)
 	}
 	if !hasLocalTCPFingerprintProfile() {
 		return
 	}
 	for _, network := range []string{"tcp4", "tcp6"} {
-		if err := controlTCPFingerprint(network, "127.0.0.1:443", nil); err == nil {
-			t.Errorf("controlTCPFingerprint(%q, nil) = nil, want error", network)
+		if err := TCPDialerControl(network, "127.0.0.1:443", nil); err == nil {
+			t.Errorf("TCPDialerControl(%q, nil) = nil, want error", network)
 		}
 	}
 }
