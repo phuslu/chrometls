@@ -1,0 +1,32 @@
+1 VERSIONINFO
+ FILEVERSION CHROMETLS_VERSION_MAJOR,CHROMETLS_VERSION_MINOR,CHROMETLS_VERSION_BUILD,CHROMETLS_VERSION_PATCH
+ PRODUCTVERSION CHROMETLS_VERSION_MAJOR,CHROMETLS_VERSION_MINOR,CHROMETLS_VERSION_BUILD,CHROMETLS_VERSION_PATCH
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x1L
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS 0x40004L
+ FILETYPE 0x2L
+ FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "phuslu"
+      VALUE "FileDescription", "Chrome-compatible TLS native library"
+      VALUE "FileVersion", CHROMETLS_VERSION_STRING
+      VALUE "InternalName", "chrometls"
+      VALUE "LegalCopyright", "Copyright (c) 2026 phuslu"
+      VALUE "OriginalFilename", "chrometls.dll"
+      VALUE "ProductName", "chrometls"
+      VALUE "ProductVersion", CHROMETLS_VERSION_STRING
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

@@ -17,6 +17,24 @@ const CrossTarget = struct {
     query: std.Target.Query,
 };
 
+const ProjectVersion = struct {
+    major: u16,
+    minor: u16,
+    build: u16,
+    patch: u16,
+    text: []const u8,
+
+    fn darwin(self: ProjectVersion) std.SemanticVersion {
+        // LC_ID_DYLIB stores xxxx.yy.zz. Chromium's 8037 build component
+        // cannot be represented, so expose the stable major/minor ABI line.
+        return .{
+            .major = self.major,
+            .minor = self.minor,
+            .patch = 0,
+        };
+    }
+};
+
 const cross_targets = [_]CrossTarget{
     .{
         .name = "linux_amd64",
@@ -162,6 +180,24 @@ fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
     return std.fs.cwd().readFileAlloc(b.allocator, path, 4 * 1024 * 1024);
 }
 
+fn readProjectVersion(b: *std.Build) !ProjectVersion {
+    const bytes = try readSourcesJson(b, "../naiveproxy/CHROMIUM_VERSION");
+    const text = std.mem.trim(u8, bytes, " \t\r\n");
+    var it = std.mem.splitScalar(u8, text, '.');
+    const major = try std.fmt.parseUnsigned(u16, it.next() orelse return error.InvalidVersion, 10);
+    const minor = try std.fmt.parseUnsigned(u16, it.next() orelse return error.InvalidVersion, 10);
+    const build_number = try std.fmt.parseUnsigned(u16, it.next() orelse return error.InvalidVersion, 10);
+    const patch = try std.fmt.parseUnsigned(u16, it.next() orelse return error.InvalidVersion, 10);
+    if (it.next() != null) return error.InvalidVersion;
+    return .{
+        .major = major,
+        .minor = minor,
+        .build = build_number,
+        .patch = patch,
+        .text = text,
+    };
+}
+
 fn emptyStringList() std.ArrayListUnmanaged([]const u8) {
     const List = std.ArrayListUnmanaged([]const u8);
     // Zig 0.17 requires the explicit `.empty` initializer.
@@ -175,6 +211,7 @@ fn buildChromeTLSLib(
     srcs: SourcesJson,
     no_asm: bool,
     strip: bool,
+    version: ProjectVersion,
 ) !*std.Build.Step.Compile {
     const is_windows = target.result.os.tag == .windows;
     const is_macos = target.result.os.tag == .macos;
@@ -208,6 +245,9 @@ fn buildChromeTLSLib(
         l.linkLibCpp();
         break :blk l;
     };
+    if (is_macos) {
+        lib.version = version.darwin();
+    }
 
     lib.root_module.addIncludePath(b.path(bssl_root ++ "/include"));
     lib.root_module.addIncludePath(b.path(bssl_root));
@@ -330,6 +370,19 @@ fn buildChromeTLSLib(
     } else if (is_windows) {
         lib.root_module.linkSystemLibrary("ws2_32", .{});
         lib.root_module.linkSystemLibrary("advapi32", .{});
+
+        var rc_flags = emptyStringList();
+        try rc_flags.appendSlice(b.allocator, &.{
+            b.fmt("-DCHROMETLS_VERSION_MAJOR={d}", .{version.major}),
+            b.fmt("-DCHROMETLS_VERSION_MINOR={d}", .{version.minor}),
+            b.fmt("-DCHROMETLS_VERSION_BUILD={d}", .{version.build}),
+            b.fmt("-DCHROMETLS_VERSION_PATCH={d}", .{version.patch}),
+            b.fmt("-DCHROMETLS_VERSION_STRING=\"{s}\"", .{version.text}),
+        });
+        lib.root_module.addWin32ResourceFile(.{
+            .file = b.path("version.rc"),
+            .flags = rc_flags.items,
+        });
     }
 
     return lib;
@@ -359,9 +412,10 @@ pub fn build(b: *std.Build) !void {
         .ignore_unknown_fields = true,
     });
     const srcs = parsed.value;
+    const version = try readProjectVersion(b);
 
     // Default step: build for host or user-specified -Dtarget.
-    const default_lib = try buildChromeTLSLib(b, target, optimize, srcs, no_asm, strip);
+    const default_lib = try buildChromeTLSLib(b, target, optimize, srcs, no_asm, strip, version);
     const host_install = b.addInstallFileWithDir(
         default_lib.getEmittedBin(),
         .{ .custom = "lib" },
@@ -381,7 +435,7 @@ pub fn build(b: *std.Build) !void {
 
     for (cross_targets) |ct| {
         const resolved = b.resolveTargetQuery(ct.query);
-        const cross_lib = try buildChromeTLSLib(b, resolved, optimize, srcs, no_asm, strip);
+        const cross_lib = try buildChromeTLSLib(b, resolved, optimize, srcs, no_asm, strip, version);
         const install = b.addInstallFileWithDir(
             cross_lib.getEmittedBin(),
             .{ .custom = "lib" },

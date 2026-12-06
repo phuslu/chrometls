@@ -354,6 +354,14 @@ Builds default to speed-optimized, stripped libraries. Use
 `-Doptimize=ReleaseSmall` when minimum artifact size is more important than
 throughput, or `-Doptimize=debug -Dstrip=false` when debug symbols are required.
 
+Native artifacts derive their version from `naiveproxy/CHROMIUM_VERSION`.
+Windows DLLs embed a standard `VERSIONINFO` resource containing the four-part
+file/product version, product name, file description, and copyright. Darwin
+dylibs set `LC_ID_DYLIB` `current_version` to the stable Chromium major/minor
+line (for example, `154.0.0`); Mach-O cannot represent the 8037 build component
+in that load command. A standalone dylib has no standard Product Name or
+Copyright slot, so those fields are only embedded in the Windows resource.
+
 To rebuild all bundled native libraries and flatten them into the repository
 root as `chrometls-<os>-<arch>.<ext>`:
 
