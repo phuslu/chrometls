@@ -20,7 +20,9 @@ func (p tcpFingerprintProfile) validate() error {
 	if p.ttl < 1 || p.ttl > 255 {
 		return fmt.Errorf("chrometls: TCP fingerprint TTL %d is outside 1..255", p.ttl)
 	}
-	if p.mtu != 0 && p.mtu <= 60 {
+	// Minimum non-zero MTU must leave at least Linux's TCP_MIN_MSS (88 bytes)
+	// after a 60-byte IPv6+TCP header.
+	if p.mtu != 0 && p.mtu < 148 {
 		return fmt.Errorf("chrometls: TCP fingerprint MTU %d is too small", p.mtu)
 	}
 	if p.windowScale > 14 {

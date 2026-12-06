@@ -15,13 +15,16 @@ import (
 //     does not change the advertised option. Adding it requires packet-capture
 //     evidence from a supported macOS release and a comment updating this gate.
 //   - XNU chooses at least tcp_win_scale (currently 3) and derives the requested
-//     scale from SO_RCVBUF when the buffer is user-sized. A value in
-//     (65536<<(n-1), 65536<<n] selects n for the usual n >= 3 range.
-//     Verify this formula against XNU tcp_get_max_rwinscale before changing the
+//     scale from SO_RCVBUF when the buffer is user-sized by looping while
+//     (TCP_MAXWIN << scale) < limit (with TCP_MAXWIN == 65535). A value in
+//     (65535<<(n-1), 65535<<n] selects n for the usual n >= 3 range.
+//     Verify this formula against XNU tcp_set_max_rwinscale before changing the
 //     profile or socket-option value.
-//   - SO_RCVBUF both influences window scaling and caps the receive socket
-//     buffer. It is an intentional fingerprint/throughput tradeoff, not merely
-//     a window-scale setter. Do not remove the cap note from user-facing docs.
+//   - SO_RCVBUF sets SB_USRSIZE and clears SB_AUTOSIZE, fixing the per-socket
+//     receive buffer ceiling (sb_hiwat) and disabling XNU receive-buffer
+//     auto-tuning. It is an intentional fingerprint/throughput tradeoff, not
+//     merely a window-scale setter. Do not remove the cap note from user-facing
+//     docs.
 //   - Apply each independent socket option on a best-effort basis and ignore
 //     per-option setsockopt failures (such as ENOBUFS when kern.ipc.maxsockbuf
 //     is smaller than the requested SO_RCVBUF), while still returning structural

@@ -108,14 +108,21 @@ config := &chrometls.Config{
 An existing `net.Dialer.Control` or `ControlContext` is preserved and runs
 after the built-in TCP fingerprint control.
 
-The controls are intentionally best-effort:
+The controls are intentionally best-effort: per-option `setsockopt` failures
+(for example on MPTCP sockets, restricted sandboxes, or lower kernel buffer
+limits) are ignored so dialing continues with host defaults.
 
-- Linux sets TTL/hop limit, `TCP_MAXSEG`, and `TCP_WINDOW_CLAMP`.
+- Linux sets TTL/hop limit, `TCP_MAXSEG`, and `TCP_WINDOW_CLAMP` (`65535 << 7`).
+  Linux derives the advertised window scale from `ilog2(space) - 15`, so
   `TCP_WINDOW_CLAMP` selects the requested scale only when
-  `max(tcp_rmem[2], rmem_max)` is at least `65535 << WindowScale`; otherwise
-  the kernel selects a smaller scale.
-- macOS sets TTL/hop limit and approximates window scaling through `SO_RCVBUF`.
-  XNU does not let `TCP_MAXSEG` change the MSS in the outgoing SYN.
+  `max(tcp_rmem[2], rmem_max)` is at least `1 << (15 + WindowScale)` (4 MiB for
+  the default scale of 7); otherwise the kernel selects a smaller scale.
+- macOS sets TTL/hop limit and approximates window scaling through `SO_RCVBUF`
+  (`65535 << 6`, ~4 MiB). Setting `SO_RCVBUF` fixes the per-socket receive
+  buffer ceiling and disables XNU receive-buffer auto-tuning as an intentional
+  fingerprint/throughput tradeoff; if the kernel rejects the size (such as a
+  lower `kern.ipc.maxsockbuf`), the socket keeps the OS default. XNU does not
+  let `TCP_MAXSEG` change the MSS in the outgoing SYN.
 - Windows sets TTL/hop limit. Winsock has no documented per-socket MSS or
   window-scale override; those fields are left to the native Windows stack.
 

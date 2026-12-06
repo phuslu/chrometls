@@ -3,9 +3,11 @@
 package chrometls
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +35,10 @@ func newTCPFingerprintSocket(t *testing.T, family int) int {
 	t.Helper()
 	fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
+		if family == syscall.AF_INET6 &&
+			(errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+			t.Skipf("IPv6 unavailable: %v", err)
+		}
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = syscall.Close(fd) })
@@ -83,14 +89,7 @@ func assertTCPFingerprintSocketOption(t *testing.T, fd, level, option, want int)
 func TestTCPFingerprintControlDualStackIPv4(t *testing.T) {
 	for _, addr := range []string{"127.0.0.1:443", "[::ffff:127.0.0.1]:443"} {
 		t.Run(addr, func(t *testing.T) {
-			fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-			if err != nil {
-				if errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT) {
-					t.Skipf("IPv6 unavailable: %v", err)
-				}
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = syscall.Close(fd) })
+			fd := newTCPFingerprintSocket(t, syscall.AF_INET6)
 			if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 0); err != nil {
 				t.Skipf("dual-stack IPv6 unavailable: %v", err)
 			}
@@ -179,33 +178,29 @@ func TestTCPFingerprintControlIgnoresNonTCP(t *testing.T) {
 	}
 }
 
-func TestDialerWithTCPFingerprintChainsUserControl(t *testing.T) {
-	var userCalled bool
-	userControl := func(_, _ string, _ syscall.RawConn) error {
-		userCalled = true
-		return nil
+func TestDialerWithTCPFingerprintUserOverrideLinux(t *testing.T) {
+	original := &net.Dialer{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var setErr error
+			if err := c.Control(func(fd uintptr) {
+				setErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TTL, 32)
+			}); err != nil {
+				return err
+			}
+			return setErr
+		},
 	}
-	original := &net.Dialer{Control: userControl}
 	got := dialerWithTCPFingerprint(original, false)
-	if got == original {
-		t.Fatal("dialerWithTCPFingerprint mutated the caller's dialer")
-	}
 
 	fd := newTCPFingerprintSocket(t, syscall.AF_INET)
 	if err := got.Control("tcp4", "127.0.0.1:443", tcpFingerprintRawConn{fd: fd}); err != nil {
 		t.Fatal(err)
 	}
-	if !userCalled {
-		t.Fatal("user Control callback was not called")
-	}
-	assertTCPFingerprintSocketOption(t, fd, syscall.IPPROTO_IP, syscall.IP_TTL, 64)
-}
-
-func TestDialerWithTCPFingerprintCanBeDisabled(t *testing.T) {
-	got := dialerWithTCPFingerprint(nil, true)
-	if got.Control != nil || got.ControlContext != nil {
-		t.Fatalf("disabled dialer has controls: %+v", got)
-	}
+	assertTCPFingerprintSocketOption(t, fd, syscall.IPPROTO_IP, syscall.IP_TTL, 32)
+	assertTCPFingerprintSocketOption(t, fd, syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, 1460)
+	assertTCPFingerprintSocketOption(
+		t, fd, syscall.IPPROTO_TCP, syscall.TCP_WINDOW_CLAMP, 65535<<7,
+	)
 }
 
 func TestTCPFingerprintControlAffectsSYN(t *testing.T) {
@@ -214,6 +209,8 @@ func TestTCPFingerprintControlAffectsSYN(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+
+	const tcpiOptWScale = 4
 
 	got := dialAndObserveSYN(t, ln.(*net.TCPListener), &net.Dialer{
 		Timeout: 5 * time.Second,
@@ -224,6 +221,37 @@ func TestTCPFingerprintControlAffectsSYN(t *testing.T) {
 	}
 	if got.sndWScale > 7 {
 		t.Errorf("peer window scale = %d, want at most 7", got.sndWScale)
+	}
+	if wscaleSysctl, err := os.ReadFile("/proc/sys/net/ipv4/tcp_window_scaling"); err == nil &&
+		bytes.Equal(bytes.TrimSpace(wscaleSysctl), []byte("1")) {
+		if got.options&tcpiOptWScale == 0 {
+			t.Errorf("TCP_INFO options = 0x%x, want TCPI_OPT_WSCALE set", got.options)
+		}
+		if got.sndWScale == 0 {
+			t.Errorf("peer window scale = 0, want 1..7 when tcp_window_scaling=1")
+		}
+	}
+
+	// Verify TCP_WINDOW_CLAMP actively lowers the advertised SYN window scale
+	// and that mtu == 0 omits TCP_MAXSEG instead of setting a negative MSS.
+	baseline := dialAndObserveSYN(t, ln.(*net.TCPListener), &net.Dialer{
+		Timeout: 5 * time.Second,
+	}, "tcp4")
+	clamped := dialAndObserveSYN(t, ln.(*net.TCPListener), &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			return applyTCPFingerprintLinux(
+				network, address, c, tcpFingerprintProfile{ttl: 64, mtu: 0, windowScale: 5},
+			)
+		},
+	}, "tcp4")
+	if baseline.synMSS() > 1460 && clamped.synMSS() <= 1460 {
+		t.Errorf("mtu=0 unexpectedly clamped SYN MSS to %d (baseline %d)", clamped.synMSS(), baseline.synMSS())
+	}
+	if baseline.options&tcpiOptWScale != 0 && baseline.sndWScale > 5 {
+		if clamped.sndWScale != 5 {
+			t.Errorf("clamped peer window scale = %d, want 5 (baseline %d)", clamped.sndWScale, baseline.sndWScale)
+		}
 	}
 }
 
