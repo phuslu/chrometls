@@ -1,8 +1,10 @@
 package chrometls
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/x509"
+	"slices"
 	"sync"
 )
 
@@ -99,15 +101,9 @@ func (c *Config) Clone() *Config {
 		return &Config{}
 	}
 	cp := *c
-	if c.NextProtos != nil {
-		cp.NextProtos = append([]string(nil), c.NextProtos...)
-	}
-	if c.ECHConfigList != nil {
-		cp.ECHConfigList = append([]byte(nil), c.ECHConfigList...)
-	}
-	if c.TrustAnchorIDs != nil {
-		cp.TrustAnchorIDs = append([]byte(nil), c.TrustAnchorIDs...)
-	}
+	cp.NextProtos = slices.Clone(c.NextProtos)
+	cp.ECHConfigList = bytes.Clone(c.ECHConfigList)
+	cp.TrustAnchorIDs = bytes.Clone(c.TrustAnchorIDs)
 	return &cp
 }
 
@@ -166,7 +162,7 @@ func (c *lruSessionCache) Pop(key string) ([]byte, bool) {
 		c.removeLocked(key)
 		return nil, false
 	}
-	out := append([]byte(nil), entry.slots[0]...)
+	out := bytes.Clone(entry.slots[0])
 	if entry.single[0] {
 		entry.slots[0], entry.single[0] = entry.slots[1], entry.single[1]
 		entry.slots[1], entry.single[1] = nil, false
@@ -185,7 +181,7 @@ func (c *lruSessionCache) Push(key string, session []byte, singleUse bool) {
 	if len(session) == 0 {
 		return
 	}
-	cp := append([]byte(nil), session...)
+	cp := bytes.Clone(session)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

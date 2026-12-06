@@ -17,7 +17,6 @@ func benchmarkFullDuplex(b *testing.B, conn net.Conn) {
 	got := make([]byte, len(payload))
 	b.SetBytes(int64(2 * len(payload)))
 	b.ReportAllocs()
-	b.ResetTimer()
 
 	for b.Loop() {
 		errCh := make(chan error, 1)
@@ -40,7 +39,6 @@ func benchmarkPingPong(b *testing.B, conn net.Conn, size int) {
 	got := make([]byte, size)
 	b.SetBytes(int64(2 * size))
 	b.ReportAllocs()
-	b.ResetTimer()
 	for b.Loop() {
 		if _, err := conn.Write(payload); err != nil {
 			b.Fatal(err)
@@ -212,7 +210,6 @@ func benchmarkEncryptOnly(b *testing.B, conn io.Writer, size int) {
 	payload := make([]byte, size)
 	b.SetBytes(int64(size))
 	b.ReportAllocs()
-	b.ResetTimer()
 	for b.Loop() {
 		if _, err := conn.Write(payload); err != nil {
 			b.Fatal(err)
@@ -303,17 +300,13 @@ func startSourceTLSServer(t testing.TB, pki *testPKI) (string, func()) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer conn.Close()
 				payload := make([]byte, 64*1024)
 				for {
@@ -321,9 +314,9 @@ func startSourceTLSServer(t testing.TB, pki *testPKI) (string, func()) {
 						return
 					}
 				}
-			}()
+			})
 		}
-	}()
+	})
 
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
@@ -344,22 +337,18 @@ func startSinkTLSServer(t testing.TB, pki *testPKI) (string, func()) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer conn.Close()
 				_, _ = io.Copy(io.Discard, conn)
-			}()
+			})
 		}
-	}()
+	})
 
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
@@ -372,7 +361,6 @@ func benchmarkReadOnly(b *testing.B, conn io.Reader, size int) {
 	buf := make([]byte, size)
 	b.SetBytes(int64(size))
 	b.ReportAllocs()
-	b.ResetTimer()
 	for b.Loop() {
 		if _, err := io.ReadFull(conn, buf); err != nil {
 			b.Fatal(err)
@@ -385,7 +373,6 @@ func benchmarkWriteOnly(b *testing.B, conn io.Writer, size int) {
 	payload := make([]byte, size)
 	b.SetBytes(int64(size))
 	b.ReportAllocs()
-	b.ResetTimer()
 	for b.Loop() {
 		if _, err := conn.Write(payload); err != nil {
 			b.Fatal(err)

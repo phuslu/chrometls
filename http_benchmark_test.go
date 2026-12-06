@@ -23,12 +23,11 @@ func benchmarkHTTP1(
 ) {
 	b.Helper()
 	payload := make([]byte, responseSize)
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTestServer(b, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(responseSize))
 		_, _ = w.Write(payload)
 	}))
 	server.StartTLS()
-	defer server.Close()
 
 	dial := newDial()
 	transport := &http.Transport{
@@ -49,9 +48,7 @@ func benchmarkHTTP1(
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for next.Add(1) <= int64(b.N) {
 				resp, err := client.Get(url)
 				if err != nil {
@@ -68,9 +65,10 @@ func benchmarkHTTP1(
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
+	b.StopTimer()
 }
 
 func BenchmarkHTTP1Responses(b *testing.B) {

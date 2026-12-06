@@ -53,13 +53,12 @@ func benchmarkHTTP2(
 ) {
 	b.Helper()
 	payload := make([]byte, responseSize)
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTestServer(b, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(responseSize))
 		_, _ = w.Write(payload)
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
-	defer server.Close()
 
 	dial := newDial()
 	transport := &http2.Transport{
@@ -84,9 +83,7 @@ func benchmarkHTTP2(
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for next.Add(1) <= int64(b.N) {
 				resp, err := client.Get(url)
 				if err != nil {
@@ -103,9 +100,10 @@ func benchmarkHTTP2(
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
+	b.StopTimer()
 
 	b.ReportMetric(float64(stats.reads.Load())/float64(b.N), "reads/op")
 	b.ReportMetric(float64(stats.readBytes.Load())/float64(stats.reads.Load()), "read-B/call")
@@ -118,13 +116,12 @@ func TestHTTP2WindowUpdateThreshold(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "4194304")
 		_, _ = w.Write(payload)
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
-	defer server.Close()
 
 	dialer := chrometls.Dialer{Config: &chrometls.Config{
 		NextProtos:         []string{"h2"},

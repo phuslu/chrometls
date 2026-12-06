@@ -1,6 +1,7 @@
 package chrometls
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -145,7 +146,7 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 	}
 
 	cfg := config.Clone()
-	host, _, splitErr := net.SplitHostPort(addr)
+	host, port, splitErr := net.SplitHostPort(addr)
 	if cfg.ServerName == "" && splitErr == nil {
 		cfg.ServerName = host
 	}
@@ -153,7 +154,6 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 	if nd == nil {
 		nd = &net.Dialer{}
 	}
-	_, port, _ := net.SplitHostPort(addr)
 
 	for attempt := 0; ; attempt++ {
 		rawConn, err := nd.DialContext(ctx, network, addr)
@@ -183,11 +183,14 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 }
 
 func echRetryConfigList(current []byte, err error, attempt int) ([]byte, bool) {
-	var echErr *ECHRejectedError
-	if attempt != 0 || len(current) == 0 || !errors.As(err, &echErr) {
+	if attempt != 0 || len(current) == 0 {
 		return nil, false
 	}
-	return append([]byte(nil), echErr.RetryConfigList...), true
+	echErr, ok := errors.AsType[*ECHRejectedError](err)
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(echErr.RetryConfigList), true
 }
 
 // Client wraps an existing net.Conn as a Chrome-fingerprinted TLS client connection

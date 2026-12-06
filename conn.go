@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -45,9 +46,14 @@ func (e *permanentError) Unwrap() error   { return e.err }
 func (e *permanentError) Timeout() bool   { return isTimeout(e.err) }
 func (e *permanentError) Temporary() bool { return false }
 
+type timeoutError interface {
+	error
+	Timeout() bool
+}
+
 func isTimeout(err error) bool {
-	var timeout interface{ Timeout() bool }
-	return errors.As(err, &timeout) && timeout.Timeout()
+	timeout, ok := errors.AsType[timeoutError](err)
+	return ok && timeout.Timeout()
 }
 
 func permanentWriteError(err error) error {
@@ -156,7 +162,7 @@ func newConn(rawConn net.Conn, lib *bsslLib, ctxHandle uintptr, cfg *Config, ses
 	}
 
 	sni := cfgCopy.ServerName
-	if ip := net.ParseIP(sni); ip != nil {
+	if _, err := netip.ParseAddr(sni); err == nil {
 		// RFC 6066 §3: literal IP addresses must not be sent in SNI.
 		sni = ""
 	}
@@ -478,12 +484,10 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 }
 
 func x509AlertCode(err error) uint8 {
-	var unknownAuth x509.UnknownAuthorityError
-	if errors.As(err, &unknownAuth) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
 		return alertUnknownCA
 	}
-	var certInvalid x509.CertificateInvalidError
-	if errors.As(err, &certInvalid) && certInvalid.Reason == x509.Expired {
+	if certInvalid, ok := errors.AsType[x509.CertificateInvalidError](err); ok && certInvalid.Reason == x509.Expired {
 		return alertCertificateExpired
 	}
 	return alertBadCertificate
@@ -865,10 +869,7 @@ func (c *Conn) drainPendingWire(wireBuf []byte) error {
 			c.sslMu.Unlock()
 			return nil
 		}
-		if int(pending) > len(wireBuf) {
-			pending = int32(len(wireBuf))
-		}
-		n := c.lib.bsslConnBioRead(c.connHandle, wireBuf[:pending])
+		n := c.lib.bsslConnBioRead(c.connHandle, wireBuf[:min(int(pending), len(wireBuf))])
 		c.sslMu.Unlock()
 		if n <= 0 {
 			return errors.New("chrometls: failed to drain pending TLS output")
@@ -908,10 +909,7 @@ func (c *Conn) readRawInput() (int, error) {
 		c.rawInOff = 0
 	}
 	if len(c.rawInBuf) == cap(c.rawInBuf) {
-		size := 2 * cap(c.rawInBuf)
-		if size < networkReadBufSize {
-			size = networkReadBufSize
-		}
+		size := max(2*cap(c.rawInBuf), networkReadBufSize)
 		buf := make([]byte, len(c.rawInBuf), size)
 		copy(buf, c.rawInBuf)
 		c.rawInBuf = buf

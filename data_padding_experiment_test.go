@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 
@@ -70,13 +71,13 @@ func appendTLSRecords(wire []byte, records []tlsRecordMetric, p []byte) ([]byte,
 func (c *recordCaptureConn) snapshotWrites() []tlsRecordMetric {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]tlsRecordMetric(nil), c.records...)
+	return slices.Clone(c.records)
 }
 
 func (c *recordCaptureConn) snapshotReads() []tlsRecordMetric {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]tlsRecordMetric(nil), c.reads...)
+	return slices.Clone(c.reads)
 }
 
 func TestClientOnlyTLSPaddingExperiment(t *testing.T) {
@@ -102,7 +103,7 @@ func TestClientOnlyTLSPaddingExperiment(t *testing.T) {
 	}
 
 	var baseline, split, padded, browserLike []tlsRecordMetric
-	for i := 0; i < runs; i++ {
+	for range runs {
 		baseline = append(baseline, runTLSPaddingExperiment(t, bodySize, nil)...)
 		split = append(split, runTLSPaddingExperiment(t, bodySize, splitPolicy)...)
 		padded = append(padded, runTLSPaddingExperiment(t, bodySize, paddedPolicy)...)
@@ -233,7 +234,7 @@ func runTLSPaddingExperiment(t *testing.T, bodySize int, policy *http2.DataPaddi
 			return conn, nil
 		},
 	}
-	req, err := http.NewRequest(http.MethodConnect, "https://example.com:443", bytes.NewReader(bytes.Repeat([]byte{0x16}, bodySize)))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodConnect, "https://example.com:443", bytes.NewReader(bytes.Repeat([]byte{0x16}, bodySize)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +311,7 @@ func runRealH2Shape(t *testing.T, method, target string, body []byte) ([]tlsReco
 		},
 	}
 	defer tr.CloseIdleConnections()
-	req, err := http.NewRequest(method, target, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), method, target, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}

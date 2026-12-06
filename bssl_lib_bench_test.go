@@ -7,7 +7,6 @@ func BenchmarkLoadCached(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
 
 	for b.Loop() {
 		if _, err := bsslLoad(""); err != nil {

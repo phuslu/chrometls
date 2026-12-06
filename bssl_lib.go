@@ -1,6 +1,7 @@
 package chrometls
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -443,7 +444,7 @@ func (l *bsslLib) bsslConnGetPeerCerts(conn uintptr) ([][]byte, error) {
 		if off+4 > int(got) {
 			return nil, errors.New("malformed peer cert buffer")
 		}
-		n := int(uint32(buf[off]) | uint32(buf[off+1])<<8 | uint32(buf[off+2])<<16 | uint32(buf[off+3])<<24)
+		n := int(binary.LittleEndian.Uint32(buf[off:]))
 		off += 4
 		if off+n > int(got) {
 			return nil, errors.New("malformed peer cert entry")
@@ -661,8 +662,6 @@ func (l *bsslLib) bsslConnLastError(conn uintptr) string {
 	if n <= 0 {
 		return "unknown boringssl error"
 	}
-	if int(n) > len(buf)-1 {
-		n = int32(len(buf) - 1)
-	}
+	n = min(n, int32(len(buf)-1))
 	return string(buf[:n])
 }

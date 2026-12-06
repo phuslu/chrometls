@@ -11,15 +11,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,22 +98,18 @@ func startEchoTLSServer(t testing.TB, pki *testPKI, nextProtos []string) (string
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func(conn net.Conn) {
-				defer wg.Done()
-				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
-			}(c)
+			wg.Go(func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			})
 		}
-	}()
+	})
 
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
@@ -309,41 +306,39 @@ func TestReadAbruptEOFReturnsUnexpectedEOF(t *testing.T) {
 }
 
 func TestCloseDuringBlockedWrite(t *testing.T) {
-	pki := newTestPKI(t, "pipe.example")
-	conn, _, cleanup := startPipeTLSClient(t, pki)
-	defer cleanup()
+	if _, err := bsslLoad(""); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		pki := newTestPKI(t, "pipe.example")
+		conn, _, cleanup := startPipeTLSClient(t, pki)
+		defer cleanup()
 
-	writeDone := make(chan error, 1)
-	go func() {
-		_, err := conn.Write(make([]byte, 1024*1024))
-		writeDone <- err
-	}()
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := conn.Write(make([]byte, 1024*1024))
+			writeDone <- err
+		}()
 
-	deadline := time.Now().Add(time.Second)
-	for conn.writeMu.TryLock() {
-		conn.writeMu.Unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("Write did not block on the underlying connection")
+		synctest.Wait()
+
+		start := time.Now()
+		if err := conn.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
 		}
-		time.Sleep(time.Millisecond)
-	}
-
-	start := time.Now()
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close failed: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
-		t.Fatalf("Close waited for blocked Write: %v", elapsed)
-	}
-
-	select {
-	case err := <-writeDone:
-		if err == nil {
-			t.Fatal("blocked Write unexpectedly succeeded after Close")
+		if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+			t.Fatalf("Close waited for blocked Write: %v", elapsed)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("Write remained blocked after Close")
-	}
+
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				t.Fatal("blocked Write unexpectedly succeeded after Close")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Write remained blocked after Close")
+		}
+	})
 }
 
 func TestWriteBioPartiallyDrainsWhenOutputSmall(t *testing.T) {
@@ -600,24 +595,6 @@ func parseClientHello(t *testing.T, hs []byte) *parsedClientHello {
 	return out
 }
 
-func containsU16(list []uint16, target uint16) bool {
-	for _, v := range list {
-		if v == target {
-			return true
-		}
-	}
-	return false
-}
-
-func containsGREASE(list []uint16) bool {
-	for _, v := range list {
-		if isGREASE(v) {
-			return true
-		}
-	}
-	return false
-}
-
 // TestClientHelloChromeFingerprint is a dependency-bump tripwire. A naiveproxy
 // update can change Chromium/BoringSSL defaults; update the assertions only
 // together with the dependency review in native/chrome_tls.cc.
@@ -627,27 +604,26 @@ func TestClientHelloChromeFingerprint(t *testing.T) {
 		InsecureSkipVerify: true,
 	})
 
-	if !containsGREASE(ch.ciphers) {
+	if !slices.ContainsFunc(ch.ciphers, isGREASE) {
 		t.Errorf("expected GREASE cipher suite in ClientHello, got %x", ch.ciphers)
 	}
-	if !containsGREASE(ch.extOrder) {
+	if !slices.ContainsFunc(ch.extOrder, isGREASE) {
 		t.Errorf("expected GREASE extension in ClientHello, got %x", ch.extOrder)
 	}
-	if !containsGREASE(ch.supportedGroups) {
+	if !slices.ContainsFunc(ch.supportedGroups, isGREASE) {
 		t.Errorf("expected GREASE group in supported_groups, got %x", ch.supportedGroups)
 	}
 
-	// X25519MLKEM768 = 0x11ec
-	const groupX25519MLKEM768 uint16 = 0x11ec
-	if !containsU16(ch.supportedGroups, groupX25519MLKEM768) {
+	const groupX25519MLKEM768 = uint16(tls.X25519MLKEM768)
+	if !slices.Contains(ch.supportedGroups, groupX25519MLKEM768) {
 		t.Errorf("expected X25519MLKEM768 (0x11ec) in supported_groups, got %x", ch.supportedGroups)
 	}
-	if !containsU16(ch.keyShareGroups, groupX25519MLKEM768) {
+	if !slices.Contains(ch.keyShareGroups, groupX25519MLKEM768) {
 		t.Errorf("expected X25519MLKEM768 (0x11ec) in key_share, got %x", ch.keyShareGroups)
 	}
 
 	// Brotli cert compression = ext 0x001b, alg 2
-	if !containsU16(ch.certCompAlgs, 0x0002) {
+	if !slices.Contains(ch.certCompAlgs, 0x0002) {
 		t.Errorf("expected Brotli cert compression (0x0002), got %x", ch.certCompAlgs)
 	}
 
@@ -672,7 +648,7 @@ func TestClientHelloChromeFingerprint(t *testing.T) {
 		InsecureSkipVerify: true,
 		NoPostQuantum:      true,
 	})
-	if containsU16(chNoPQ.supportedGroups, groupX25519MLKEM768) {
+	if slices.Contains(chNoPQ.supportedGroups, groupX25519MLKEM768) {
 		t.Errorf("NoPostQuantum=true should omit 0x11ec, got %x", chNoPQ.supportedGroups)
 	}
 	chNoTrustAnchors := captureClientHello(t, &Config{
@@ -686,17 +662,48 @@ func TestClientHelloChromeFingerprint(t *testing.T) {
 
 	// Verify Chrome extension permutation produces different orders across handshakes.
 	sameCount := 0
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		ch2 := captureClientHello(t, &Config{
 			ServerName:         "www.google.com",
 			InsecureSkipVerify: true,
 		})
-		if fmt.Sprintf("%x", ch.extOrder) == fmt.Sprintf("%x", ch2.extOrder) {
+		if slices.Equal(ch.extOrder, ch2.extOrder) {
 			sameCount++
 		}
 	}
 	if sameCount == 5 {
 		t.Errorf("expected permuted ClientHello extensions across connections, all 5 identical: %x", ch.extOrder)
+	}
+}
+
+func TestConfigClonePreservesEmptyNonNilSlices(t *testing.T) {
+	cfg := &Config{
+		ServerName:         "www.google.com",
+		InsecureSkipVerify: true,
+		NextProtos:         []string{},
+		ECHConfigList:      []byte{},
+		TrustAnchorIDs:     []byte{},
+	}
+	cloned := cfg.Clone()
+	if cloned.NextProtos == nil || len(cloned.NextProtos) != 0 {
+		t.Fatalf("cloned.NextProtos = %#v, want non-nil empty slice", cloned.NextProtos)
+	}
+	if cloned.ECHConfigList == nil || len(cloned.ECHConfigList) != 0 {
+		t.Fatalf("cloned.ECHConfigList = %#v, want non-nil empty slice", cloned.ECHConfigList)
+	}
+	if cloned.TrustAnchorIDs == nil || len(cloned.TrustAnchorIDs) != 0 {
+		t.Fatalf("cloned.TrustAnchorIDs = %#v, want non-nil empty slice", cloned.TrustAnchorIDs)
+	}
+	if got := cloned.effectiveTrustAnchorIDs(); len(got) != 0 {
+		t.Fatalf("effectiveTrustAnchorIDs() = %x, want empty", got)
+	}
+
+	ch := captureClientHello(t, cfg)
+	if _, ok := ch.extData[0x0010]; ok {
+		t.Error("NextProtos=[]string{} should omit the ALPN extension")
+	}
+	if _, ok := ch.extData[0xca34]; ok {
+		t.Error("TrustAnchorIDs=[]byte{} should omit the trust_anchors extension")
 	}
 }
 
@@ -715,11 +722,8 @@ func TestCertificateVerification(t *testing.T) {
 	if c, err := dUntrusted.Dial("tcp", addr); err == nil {
 		c.Close()
 		t.Fatal("expected unknown authority error, got nil")
-	} else {
-		var ua x509.UnknownAuthorityError
-		if !errors.As(err, &ua) {
-			t.Fatalf("expected x509.UnknownAuthorityError, got %T: %v", err, err)
-		}
+	} else if _, ok := errors.AsType[x509.UnknownAuthorityError](err); !ok {
+		t.Fatalf("expected x509.UnknownAuthorityError, got %T: %v", err, err)
 	}
 
 	// 2. Hostname mismatch must fail with HostnameError.
@@ -732,11 +736,8 @@ func TestCertificateVerification(t *testing.T) {
 	if c, err := dWrongHost.Dial("tcp", addr); err == nil {
 		c.Close()
 		t.Fatal("expected hostname mismatch error, got nil")
-	} else {
-		var he x509.HostnameError
-		if !errors.As(err, &he) {
-			t.Fatalf("expected x509.HostnameError, got %T: %v", err, err)
-		}
+	} else if _, ok := errors.AsType[x509.HostnameError](err); !ok {
+		t.Fatalf("expected x509.HostnameError, got %T: %v", err, err)
 	}
 
 	// 3. Custom VerifyPeerCertificate callback can reject even with valid CA.
@@ -880,8 +881,7 @@ func TestReadDeadlineAndContextCancel(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
 	buf := make([]byte, 16)
 	_, err = c.Read(buf)
-	var ne net.Error
-	if !errors.As(err, &ne) || !ne.Timeout() {
+	if ne, ok := errors.AsType[net.Error](err); !ok || !ne.Timeout() {
 		t.Fatalf("expected timeout net.Error, got %v", err)
 	}
 
@@ -899,7 +899,7 @@ func TestReadDeadlineAndContextCancel(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	_, err = dialer.DialContext(ctx, "tcp", stallLn.Addr().String())
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -995,9 +995,7 @@ func TestHandshakeContextPreservesDeadlines(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := client.HandshakeContext(ctx); err != nil {
+	if err := client.HandshakeContext(t.Context()); err != nil {
 		t.Fatalf("HandshakeContext failed: %v", err)
 	}
 	if err := <-serverErr; err != nil {
@@ -1014,42 +1012,47 @@ func TestHandshakeContextPreservesDeadlines(t *testing.T) {
 }
 
 func TestHandshakeContextCancellationClosesConn(t *testing.T) {
-	pki := newTestPKI(t, "handshake-cancel.example")
-	clientRaw, serverRaw := net.Pipe()
-	tracked := &deadlineRecordingConn{Conn: clientRaw}
-	defer tracked.Close()
-	defer serverRaw.Close()
-
-	dialer := &Dialer{}
-	defer dialer.Close()
-	client, err := dialer.Client(tracked, &Config{
-		ServerName: "handshake-cancel.example",
-		RootCAs:    pki.caPool,
-		NextProtos: []string{"http/1.1"},
-	})
-	if err != nil {
+	if _, err := bsslLoad(""); err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	synctest.Test(t, func(t *testing.T) {
+		pki := newTestPKI(t, "handshake-cancel.example")
+		clientRaw, serverRaw := net.Pipe()
+		tracked := &deadlineRecordingConn{Conn: clientRaw}
+		defer tracked.Close()
+		defer serverRaw.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	if err := client.HandshakeContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("HandshakeContext error = %v, want context.DeadlineExceeded", err)
-	}
-	if !tracked.isClosed() {
-		t.Fatal("underlying connection was not closed after handshake cancellation")
-	}
-	if err := client.HandshakeContext(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("second HandshakeContext error = %v, want context.DeadlineExceeded", err)
-	}
+		dialer := &Dialer{}
+		defer dialer.Close()
+		client, err := dialer.Client(tracked, &Config{
+			ServerName: "handshake-cancel.example",
+			RootCAs:    pki.caPool,
+			NextProtos: []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if err := client.HandshakeContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("HandshakeContext error = %v, want context.DeadlineExceeded", err)
+		}
+		if !tracked.isClosed() {
+			t.Fatal("underlying connection was not closed after handshake cancellation")
+		}
+		if err := client.HandshakeContext(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second HandshakeContext error = %v, want context.DeadlineExceeded", err)
+		}
+	})
 }
 
 func TestStdlibHTTPTransportIntegration(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("hello from chrome tls"))
 	}))
-	defer ts.Close()
+	ts.StartTLS()
 
 	certPool := x509.NewCertPool()
 	certPool.AddCert(ts.Certificate())

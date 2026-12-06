@@ -18,7 +18,7 @@ import (
 )
 
 func TestHTTP2ConnectFullDuplex(t *testing.T) {
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.ProtoMajor != 2 {
 			http.Error(w, "expected HTTP/2 CONNECT", http.StatusBadRequest)
 			return
@@ -35,7 +35,6 @@ func TestHTTP2ConnectFullDuplex(t *testing.T) {
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
-	defer server.Close()
 
 	dialer := chrometls.Dialer{Config: &chrometls.Config{
 		NextProtos:         []string{"h2"},
@@ -53,7 +52,7 @@ func TestHTTP2ConnectFullDuplex(t *testing.T) {
 
 	payload := bytes.Repeat([]byte("full-duplex-connect\n"), 1<<15)
 	bodyReader, bodyWriter := io.Pipe()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, server.URL, bodyReader)
 	if err != nil {
@@ -63,12 +62,10 @@ func TestHTTP2ConnectFullDuplex(t *testing.T) {
 
 	var writeErr error
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_, writeErr = bodyWriter.Write(payload)
 		_ = bodyWriter.CloseWithError(writeErr)
-	}()
+	})
 
 	resp, err := client.Do(req)
 	if err != nil {

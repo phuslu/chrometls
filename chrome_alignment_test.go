@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -64,52 +65,57 @@ func TestTLSConnectionState(t *testing.T) {
 }
 
 func TestWriteErrorIsSticky(t *testing.T) {
-	pki := newTestPKI(t, "write.example")
-	clientRaw, serverRaw := net.Pipe()
-	server := tls.Server(serverRaw, &tls.Config{
-		Certificates: []tls.Certificate{pki.serverCert},
-		MinVersion:   tls.VersionTLS13,
-		MaxVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"http/1.1"},
-	})
-	dialer := Dialer{}
-	client, err := dialer.Client(clientRaw, &Config{
-		ServerName: "write.example",
-		RootCAs:    pki.caPool,
-		NextProtos: []string{"http/1.1"},
-	})
-	if err != nil {
+	if _, err := bsslLoad(""); err != nil {
 		t.Fatal(err)
 	}
-	defer dialer.Close()
-	defer client.Close()
-	defer serverRaw.Close()
+	synctest.Test(t, func(t *testing.T) {
+		pki := newTestPKI(t, "write.example")
+		clientRaw, serverRaw := net.Pipe()
+		server := tls.Server(serverRaw, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			NextProtos:   []string{"http/1.1"},
+		})
+		dialer := Dialer{}
+		client, err := dialer.Client(clientRaw, &Config{
+			ServerName: "write.example",
+			RootCAs:    pki.caPool,
+			NextProtos: []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dialer.Close()
+		defer client.Close()
+		defer serverRaw.Close()
 
-	serverErr := make(chan error, 1)
-	go func() { serverErr <- server.Handshake() }()
-	if err := client.Handshake(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-serverErr; err != nil {
-		t.Fatal(err)
-	}
+		serverErr := make(chan error, 1)
+		go func() { serverErr <- server.Handshake() }()
+		if err := client.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-serverErr; err != nil {
+			t.Fatal(err)
+		}
 
-	if err := client.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Write(make([]byte, 1<<20)); err == nil {
-		t.Fatal("write unexpectedly succeeded without a server read")
-	}
-	if err := client.SetWriteDeadline(time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	n, err := client.Write([]byte("after timeout"))
-	if n != 0 {
-		t.Fatalf("write after timeout consumed %d bytes, want 0", n)
-	}
-	if !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("write after timeout error = %v, want deadline exceeded", err)
-	}
+		if err := client.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write(make([]byte, 1<<20)); err == nil {
+			t.Fatal("write unexpectedly succeeded without a server read")
+		}
+		if err := client.SetWriteDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		n, err := client.Write([]byte("after timeout"))
+		if n != 0 {
+			t.Fatalf("write after timeout consumed %d bytes, want 0", n)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write after timeout error = %v, want deadline exceeded", err)
+		}
+	})
 }
 
 func TestFullDuplexPipeDoesNotDeadlock(t *testing.T) {
@@ -177,7 +183,7 @@ func TestFullDuplexPipeDoesNotDeadlock(t *testing.T) {
 
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		select {
 		case err := <-srvDone:
 			if err != nil {
@@ -203,64 +209,69 @@ func TestFullDuplexPipeDoesNotDeadlock(t *testing.T) {
 }
 
 func TestReadSucceedsAfterWriteTimeout(t *testing.T) {
-	pki := newTestPKI(t, "read-after-werr.example")
-	clientRaw, serverRaw := net.Pipe()
-	server := tls.Server(serverRaw, &tls.Config{
-		Certificates:           []tls.Certificate{pki.serverCert},
-		MinVersion:             tls.VersionTLS13,
-		MaxVersion:             tls.VersionTLS13,
-		NextProtos:             []string{"http/1.1"},
-		SessionTicketsDisabled: true,
+	if _, err := bsslLoad(""); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		pki := newTestPKI(t, "read-after-werr.example")
+		clientRaw, serverRaw := net.Pipe()
+		server := tls.Server(serverRaw, &tls.Config{
+			Certificates:           []tls.Certificate{pki.serverCert},
+			MinVersion:             tls.VersionTLS13,
+			MaxVersion:             tls.VersionTLS13,
+			NextProtos:             []string{"http/1.1"},
+			SessionTicketsDisabled: true,
+		})
+		dialer := Dialer{}
+		defer dialer.Close()
+		client, err := dialer.Client(clientRaw, &Config{
+			ServerName: "read-after-werr.example",
+			RootCAs:    pki.caPool,
+			NextProtos: []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		defer serverRaw.Close()
+
+		serverErr := make(chan error, 1)
+		go func() { serverErr <- server.Handshake() }()
+		if err := client.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-serverErr; err != nil {
+			t.Fatal(err)
+		}
+
+		if err := client.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Write error = %v, want deadline exceeded", err)
+		}
+		if err := client.SetWriteDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+
+		want := []byte("server-reply")
+		srvWriteErr := make(chan error, 1)
+		go func() {
+			_, err := server.Write(want)
+			srvWriteErr <- err
+		}()
+
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(client, got); err != nil {
+			t.Fatalf("Read after write timeout failed: %v", err)
+		}
+		if err := <-srvWriteErr; err != nil {
+			t.Fatalf("server write failed: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Read = %q, want %q", got, want)
+		}
 	})
-	dialer := Dialer{}
-	defer dialer.Close()
-	client, err := dialer.Client(clientRaw, &Config{
-		ServerName: "read-after-werr.example",
-		RootCAs:    pki.caPool,
-		NextProtos: []string{"http/1.1"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	defer serverRaw.Close()
-
-	serverErr := make(chan error, 1)
-	go func() { serverErr <- server.Handshake() }()
-	if err := client.Handshake(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-serverErr; err != nil {
-		t.Fatal(err)
-	}
-
-	if err := client.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("Write error = %v, want deadline exceeded", err)
-	}
-	if err := client.SetWriteDeadline(time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-
-	want := []byte("server-reply")
-	srvWriteErr := make(chan error, 1)
-	go func() {
-		_, err := server.Write(want)
-		srvWriteErr <- err
-	}()
-
-	got := make([]byte, len(want))
-	if _, err := io.ReadFull(client, got); err != nil {
-		t.Fatalf("Read after write timeout failed: %v", err)
-	}
-	if err := <-srvWriteErr; err != nil {
-		t.Fatalf("server write failed: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("Read = %q, want %q", got, want)
-	}
 }
 
 func TestEmptyServerNameRejectedWithoutInsecureSkipVerify(t *testing.T) {
@@ -439,7 +450,7 @@ func (c *recordInterceptConn) setIntercept(on bool) {
 func (c *recordInterceptConn) takeBuffered() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := append([]byte(nil), c.buffered...)
+	out := c.buffered
 	c.buffered = nil
 	return out
 }
@@ -537,8 +548,7 @@ func TestChromeTrustAnchorIntermediatesLoaded(t *testing.T) {
 		Roots:         emptyRoots,
 		Intermediates: intermediates,
 	})
-	var ua x509.UnknownAuthorityError
-	if !errors.As(err, &ua) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); !ok {
 		t.Fatalf("intermediate verified against empty root pool: err=%v, want UnknownAuthorityError", err)
 	}
 }

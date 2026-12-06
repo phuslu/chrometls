@@ -143,7 +143,7 @@ func bsslRunEmbeddedHelper(t *testing.T, testName, helperEnv, cacheDir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(exe, "-test.run=^"+testName+"$")
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+testName+"$")
 	cmd.Dir = t.TempDir()
 	cmd.Env = bsslCleanHelperEnv(os.Environ())
 	cmd.Env = append(cmd.Env,

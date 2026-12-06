@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -83,12 +84,11 @@ func TestBuildCandidatesSearchesPlatformArtifactInLocalDirs(t *testing.T) {
 	}
 
 	want := "path:" + filepath.Join(wd, artifact)
-	for _, candidate := range bsslBuildCandidates("") {
-		if candidate.key == want {
-			return
-		}
+	if !slices.ContainsFunc(bsslBuildCandidates(""), func(c bsslLibraryCandidate) bool {
+		return c.key == want
+	}) {
+		t.Fatalf("local directory candidates do not include %q", want)
 	}
-	t.Fatalf("local directory candidates do not include %q", want)
 }
 
 func TestEmbeddedLibraryFilenameMatchesPlatformArtifact(t *testing.T) {
@@ -125,7 +125,7 @@ func TestEmbeddedLibraryZeroConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(exe, "-test.run=^TestEmbeddedLibraryZeroConfig$")
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestEmbeddedLibraryZeroConfig$")
 	cmd.Dir = t.TempDir()
 	cmd.Env = bsslCleanHelperEnv(os.Environ())
 	cmd.Env = append(cmd.Env,
