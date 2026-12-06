@@ -105,20 +105,20 @@ library path), `CHROMETLS_CACHE_DIR` (fallback extract directory), `dialer.Init(
 
 ---
 
-## Maintainer & AI Agent Guide
+## Maintenance
 
-### Repository Map & Sources of Truth
+### Repository Map
 
 | Path | Role |
 |---|---|
 | `CHROMIUM_VERSION` | Canonical 4-part Chromium release tag (`major.minor.build.patch`). |
 | `boringssl/`, `brotli/` | Git submodules pinned to the exact commits referenced by `CHROMIUM_VERSION`. |
 | `libchrometls/chrome_tls.cc` | C ABI wrapper over BoringSSL + Brotli; mirrors Chromium's `SSL_CTX`/`SSL` setup and direct-I/O `bssl::tls_seal_record()` fast path. Contains the `Last audited snapshot` header. |
-| `libchrometls/build.zig` | Zig cross-build for all 7 native libraries; reads `../CHROMIUM_VERSION` and `../boringssl/gen/sources.json`. |
+| `libchrometls/build.zig` | Zig cross-build for all 7 native libraries. |
 | `libchrometls/sync_chromium.py` | Upstream Chromium pin checker, audit differ, Root Store generator, and offline consistency verifier (`--verify`). |
 | `chrome_defaults.go`, `chrome_trust_anchors.go` | **Generated** by `sync_chromium.py` from upstream Chrome Root Store (`root_store.textproto` + `additional.certs`). Do not hand-edit. |
 | `http2/chrome_fingerprint.go` | HTTP/2 fingerprint defaults. `ChromeFingerprintVersion` is the single version pin in `http2`; `User-Agent` and GREASEd `Sec-CH-UA` are derived from it automatically. |
-| `chrometls-<os>-<arch>.<ext>` | Embedded native libraries in repo root (`0644` mode), refreshed by `zig build embed`. |
+| `chrometls-<os>-<arch>.<ext>` | Embedded native libraries in the repository root, refreshed by `zig build embed`. |
 | `chromium_version_sync_test.go` | `TestChromiumVersionSync`: enforces cross-file and binary version alignment during `go test`. |
 | `dialer_test.go` | `TestClientHelloChromeFingerprint`: TLS ClientHello wire-shape regression tripwire. |
 
@@ -136,28 +136,14 @@ zig build all          # All 7 targets -> libchrometls/zig-out/lib/
 zig build embed        # Build all 7 targets and copy into repo root
 ```
 
-Build invariants:
-- `readConfigFile()` in `libchrometls/build.zig` calls `b.dependOnFileContents(b.path(path))`
-  so Zig 0.17+'s configure cache invalidates whenever `../CHROMIUM_VERSION` or
-  `../boringssl/gen/sources.json` changes. Never read external build inputs
-  without registering them.
-- `zig build embed` emits executable files (`0755`); restore `0644` before
-  committing embedded artifacts so git history stays clean:
-  ```sh
-  chmod 644 chrometls-*.so chrometls-*.dylib chrometls-*.dll
-  ```
-- Version metadata embedded into binaries:
-  - Windows DLLs embed 4-part `VERSIONINFO` (`FILEVERSION`, `PRODUCTVERSION`,
-    UTF-16LE strings) from `libchrometls/version.rc`.
-  - Darwin dylibs embed `LC_ID_DYLIB` `current_version` as `<major>.<minor>.0`
-    (Mach-O cannot represent 4-digit Chromium build numbers).
-- Windows `amd64` builds with `-DOPENSSL_NO_ASM` (BoringSSL's Win64 ASM uses
-  NASM syntax); Windows `arm64` uses GNU ASM.
+`CHROMIUM_VERSION`, the submodule commits, `ChromeFingerprintVersion`, and the
+audited snapshot header must remain aligned.
+
 - Optional Zig flags: `-Doptimize=ReleaseSmall`, `-Doptimize=debug -Dstrip=false`.
 
 ### Upgrading Chromium
 
-Follow this exact sequence when bumping to a new Chromium release tag:
+Use this flow when bumping to a new Chromium release tag:
 
 ```sh
 # 1. Inspect target version (or pass --latest-stable) and review upstream diffs:
@@ -168,67 +154,29 @@ python3 libchrometls/sync_chromium.py <version> --diff-audit
 python3 libchrometls/sync_chromium.py <version> --apply
 ```
 
-3. **Audit upstream changes before rebuilding** (treat any wire-shape change as
-   deliberate, never routine maintenance):
-   - **Chromium TLS & HTTP/2 & UA files** (covered by `--diff-audit`):
-     - `net/socket/ssl_client_socket_impl.cc`
-     - `net/ssl/ssl_config_service.cc`
-     - `net/ssl/cert_compression.cc`
-     - `net/base/features.cc`
-     - `net/http/http_network_session.cc`
-     - `net/spdy/spdy_session.cc`
-     - `components/embedder_support/user_agent_utils.cc`
-   - **BoringSSL commits** (`git -C boringssl log <old>..<new> -- ssl/ include/openssl/ssl.h`):
-     - Check ClientHello extensions, GREASE toggles, Trust Anchor IDs, cipher/group/sigalg defaults.
-     - Revalidate `bssl::SSLImpl` record-state fields and `bssl::tls_seal_record()`
-       used by `chrome_tls_conn_seal_app_data()` in `libchrometls/chrome_tls.cc`.
-4. **Update pinned version anchors**:
-   - Update `Last audited snapshot` (Chromium / BoringSSL / Brotli) and any
-     required TLS setup changes in `libchrometls/chrome_tls.cc`.
-   - Update `ChromeFingerprintVersion` in `http2/chrome_fingerprint.go` (and
-     version assertions/examples in `http2/chrome_fingerprint_test.go`,
-     `http2/README.md`, `http2_connect_test.go`, `data_padding_experiment_test.go`).
-     `User-Agent` (`Chrome/<major>.0.0.0`) and GREASEd `Sec-CH-UA` are computed
-     automatically from `ChromeFingerprintVersion`.
-5. **Rebuild embedded libraries and verify**:
+Review the `--diff-audit` output for wire-shape changes, including Chromium TLS
+and HTTP/2 behavior and BoringSSL changes affecting ClientHello or the direct-I/O
+`tls_seal_record()` path. The audit file list is maintained by
+`sync_chromium.py`; it is intentionally not duplicated here.
+
+After `--apply`, update the `Last audited snapshot` header and
+`ChromeFingerprintVersion`. `User-Agent` and GREASEd `Sec-CH-UA` are derived from
+the fingerprint version automatically. Then rebuild and test:
 
 ```sh
 (cd libchrometls && zig build embed)
-chmod 644 chrometls-*.so chrometls-*.dylib chrometls-*.dll
-python3 libchrometls/sync_chromium.py --verify
 go test -count=1 ./...
 ```
 
-### Drift Prevention & Verification Gates
+`python3 libchrometls/sync_chromium.py --verify` is a focused offline
+diagnostic; `go test -count=1 ./...` also runs `TestChromiumVersionSync`.
+Fingerprint-sensitive notes:
 
-Never skip these two gates before committing a Chromium or native-library change:
-
-1. **`python3 libchrometls/sync_chromium.py --verify`** (offline) and
-   **`TestChromiumVersionSync`** (`chromium_version_sync_test.go`):
-   - `CHROMIUM_VERSION` matches `http2.ChromeFingerprintVersion`.
-   - `libchrometls/chrome_tls.cc` `Last audited snapshot` matches
-     `CHROMIUM_VERSION` and checked-out `boringssl`/`brotli` submodule HEADs.
-   - `chrome_defaults.go` and `chrome_trust_anchors.go` reference the current
-     Chromium major version.
-   - All 7 embedded binaries exist, are non-empty, and carry matching Darwin
-     `LC_ID_DYLIB` (`<major>.<minor>.0`) and Windows `VERSIONINFO`
-     (`major.minor.build.patch` fixed + UTF-16LE strings).
-2. **`go test -count=1 ./...`**:
-   - `TestClientHelloChromeFingerprint`: guards GREASE, `X25519MLKEM768`
-     (`0x11ec`), Brotli cert compression (`0x0002`), ALPS (`0x44cd`), ECH GREASE
-     (`0xfe0d`), Trust Anchor IDs (`0xca34`), and extension permutation.
-   - `TestChromeSecCHUAGrease` & `http2` tests: guard GREASE brand/version
-     shuffling, HTTP/2 SETTINGS/window sizes, header order, and priority frames.
-   - Direct-I/O and TLS 1.2/1.3 round-trip tests guard `chrome_tls_conn_seal_app_data()`.
-
-Common pitfalls to avoid:
-- Do **not** hardcode or search-replace `Sec-CH-UA` brand/version strings on
-  major version bumps; Chromium rotates GREASE characters (`mod 11`), GREASE
-  versions (`mod 3`), and brand order (`mod 2`) by major version.
-- Do **not** hand-edit `chrome_defaults.go` or `chrome_trust_anchors.go`; always
-  regenerate via `sync_chromium.py --apply` or `--regen-trust-anchors`.
-- Do **not** rely on stale cached test results (`go test ./...`); use
-  `go test -count=1 ./...` after rebuilding native libraries.
+- Do not hardcode or search-replace `Sec-CH-UA` brand/version strings on major
+  version bumps. Chromium derives GREASE characters, versions, and brand order
+  from the major version.
+- Regenerate `chrome_defaults.go` and `chrome_trust_anchors.go` with
+  `sync_chromium.py --apply` or `--regen-trust-anchors`; do not hand-edit them.
 
 ## License
 
