@@ -181,6 +181,18 @@ func (f *outflow) take(n int32) {
 	f.conn.n -= n
 }
 
+func (f *outflow) refund(n int32) {
+	if f.conn == nil || n <= 0 || f.conn.flowErr {
+		return
+	}
+	if int64(f.conn.n)+int64(n) <= maxFlowWindow {
+		f.conn.n += n
+	}
+	if int64(f.conn.initial)+int64(f.delta)+int64(n) <= maxFlowWindow {
+		f.delta += n
+	}
+}
+
 // add adds n bytes (positive or negative) to the flow control window.
 // It returns false if the sum would exceed 2^31-1.
 func (f *outflow) add(n int32) bool {

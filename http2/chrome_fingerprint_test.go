@@ -286,9 +286,9 @@ func TestChromeConnectPseudoHeaderOrder(t *testing.T) {
 func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 	req := &http.Request{
 		Method: "CONNECT",
-		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/chat"},
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/wt"},
 		Header: http.Header{
-			":protocol":  {"websocket"},
+			":protocol":  {"webtransport"},
 			"User-Agent": {"test-agent"},
 		},
 	}
@@ -302,6 +302,28 @@ func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 	want := []string{":scheme", ":path", ":protocol", ":method", ":authority", "user-agent"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("extended CONNECT header order = %v, want %v", names, want)
+	}
+}
+
+func TestChromeWebSocketConnectPseudoHeaderOrder(t *testing.T) {
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/chat"},
+		Header: http.Header{
+			":protocol":  {"websocket"},
+			"User-Agent": {"test-agent"},
+		},
+	}
+
+	var names []string
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
+		names = append(names, name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{":method", ":authority", ":scheme", ":path", ":protocol", "user-agent"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("websocket CONNECT header order = %v, want %v", names, want)
 	}
 }
 
@@ -906,5 +928,91 @@ func TestChromeLargeHeadersRespectMaxFrameSize(t *testing.T) {
 	tr.CloseIdleConnections()
 	if err := <-serverErr; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestChromeRegularGETDefaultUserAgent(t *testing.T) {
+	req := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+		Header: http.Header{},
+	}
+
+	var chromeUA string
+	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
+		if name == "user-agent" {
+			chromeUA = value
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(chromeUA, "Chrome/154.0.0.0") {
+		t.Fatalf("Chrome GET user-agent = %q, want Chrome 154", chromeUA)
+	}
+	if strings.Contains(chromeUA, "aarch64") || strings.Contains(chromeUA, "Linux arm") {
+		t.Fatalf("Chrome user-agent did not freeze Linux platform token: %q", chromeUA)
+	}
+
+	var legacyUA string
+	if _, err := encodeRequestHeaders(req, false, 0, false, "", func(name, value string) {
+		if name == "user-agent" {
+			legacyUA = value
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if legacyUA != defaultUserAgent {
+		t.Fatalf("legacy GET user-agent = %q, want %q", legacyUA, defaultUserAgent)
+	}
+}
+
+func TestChromePrefacePingStaleTimerDoesNotKillNewPing(t *testing.T) {
+	conn := newChromeCaptureConn()
+	tr := new(Transport)
+	cc, err := tr.newClientConn(conn, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.close()
+
+	cc.lastRead.Store(time.Now().Add(-11 * time.Second).UnixNano())
+	cc.wmu.Lock()
+	cc.maybeWritePrefacePingLocked()
+	_ = cc.bw.Flush()
+	cc.wmu.Unlock()
+
+	cc.ackPrefacePing(1)
+
+	cc.lastRead.Store(time.Now().Add(-11 * time.Second).UnixNano())
+	cc.wmu.Lock()
+	cc.maybeWritePrefacePingLocked()
+	_ = cc.bw.Flush()
+	cc.wmu.Unlock()
+
+	// Stale callback for PING #1 must not close the connection while PING #2 is active.
+	cc.checkPrefacePing(1)
+
+	cc.mu.Lock()
+	closed := cc.closed
+	cc.mu.Unlock()
+	if closed {
+		t.Fatal("stale preface PING timer closed connection with active PING #2")
+	}
+}
+
+func TestOutflowRefundRestoresConnectionWindow(t *testing.T) {
+	var connFlow connOutflow
+	connFlow.init()
+	streamFlow := outflow{conn: &connFlow}
+
+	before, ok := streamFlow.available()
+	if !ok || before != initialWindowSize {
+		t.Fatalf("initial available = (%d, %v), want (%d, true)", before, ok, initialWindowSize)
+	}
+	streamFlow.take(1024)
+	streamFlow.refund(1024)
+	after, ok := streamFlow.available()
+	if !ok || after != initialWindowSize || connFlow.n != initialWindowSize {
+		t.Fatalf("after refund available = (%d, %v) conn=%d, want %d", after, ok, connFlow.n, initialWindowSize)
 	}
 }

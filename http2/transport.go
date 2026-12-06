@@ -287,10 +287,14 @@ type ClientConn struct {
 	// its own lock because stream destruction does not hold wmu.
 	priorityDeps chromePriorityDependencies
 
-	lastRead            atomic.Int64
-	prefacePingInFlight atomic.Bool
-	prefacePingSent     atomic.Int64
-	nextPrefacePingID   atomic.Uint64
+	lastRead             atomic.Int64
+	prefacePingMu        sync.Mutex
+	prefacePingInFlight  bool
+	prefacePingPending   bool
+	prefacePingClosed    bool
+	prefacePingLastCheck time.Time
+	prefacePingTimer     *time.Timer
+	prefacePingID        uint64
 }
 
 // clientStream is the state for a single HTTP/2 stream. One of these
@@ -801,6 +805,7 @@ func (cc *ClientConn) onIdleTimeout() {
 }
 
 func (cc *ClientConn) closeConn() {
+	cc.stopPrefacePing()
 	t := time.AfterFunc(250*time.Millisecond, cc.forceCloseConn)
 	defer t.Stop()
 	cc.tconn.Close()
@@ -942,9 +947,9 @@ func (cc *ClientConn) goAwayAndClose(code ErrCode) {
 // closes the client connection immediately. In-flight requests are interrupted.
 // err is sent to streams.
 func (cc *ClientConn) closeForError(err error) {
+	cc.stopPrefacePing()
 	cc.mu.Lock()
 	cc.closed = true
-	cc.prefacePingInFlight.Store(false)
 	for _, cs := range cc.streams {
 		cs.abortStreamLocked(err)
 	}
@@ -1330,8 +1335,12 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, chromeFingerprint bool, connectUserAgent string, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
 	opts := requestOptionsFromContext(req.Context())
 	headerOrder := opts.HeaderOrder
-	if chromeFingerprint && len(headerOrder) == 0 {
-		headerOrder = chromeDefaultHeaderOrder
+	defaultUA := defaultUserAgent
+	if chromeFingerprint {
+		if len(headerOrder) == 0 {
+			headerOrder = chromeDefaultHeaderOrder
+		}
+		defaultUA = defaultChromeUserAgent()
 	}
 	return httpcommon.EncodeHeaders(req.Context(), httpcommon.EncodeHeadersParam{
 		Request: httpcommon.Request{
@@ -1344,7 +1353,7 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 		},
 		AddGzipHeader:         addGzipHeader,
 		PeerMaxHeaderListSize: peerMaxHeaderListSize,
-		DefaultUserAgent:      defaultUserAgent,
+		DefaultUserAgent:      defaultUA,
 		ConnectUserAgent:      connectUserAgent,
 		ChromeFingerprint:     chromeFingerprint,
 		HeaderOrder:           headerOrder,
@@ -1526,40 +1535,101 @@ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize
 // maybeWritePrefacePingLocked mirrors Chromium's MaybeSendPrefacePing. The
 // caller must hold wmu.
 func (cc *ClientConn) maybeWritePrefacePingLocked() {
-	if cc.t.DisableChromeFingerprint || cc.prefacePingInFlight.Load() {
+	if cc.t.DisableChromeFingerprint {
 		return
 	}
 	lastRead := time.Unix(0, cc.lastRead.Load())
 	if time.Since(lastRead) <= time.Duration(chromePrefacePingIdlePeriod)*time.Second {
 		return
 	}
-	var payload [8]byte
-	id := cc.nextPrefacePingID.Add(1)
-	binary.BigEndian.PutUint64(payload[:], id)
-	cc.prefacePingInFlight.Store(true)
-	sent := time.Now()
-	cc.prefacePingSent.Store(sent.UnixNano())
-	if err := cc.fr.WritePing(false, payload); err != nil {
-		cc.prefacePingInFlight.Store(false)
-		cc.prefacePingSent.Store(0)
+
+	cc.prefacePingMu.Lock()
+	if cc.prefacePingClosed || cc.prefacePingInFlight || cc.prefacePingPending {
+		cc.prefacePingMu.Unlock()
 		return
 	}
-	time.AfterFunc(time.Duration(chromeHungInterval)*time.Second, cc.checkPrefacePing)
+	cc.prefacePingID++
+	id := cc.prefacePingID
+	cc.prefacePingInFlight = true
+	cc.prefacePingPending = true
+	cc.prefacePingLastCheck = time.Now()
+	cc.prefacePingMu.Unlock()
+
+	var payload [8]byte
+	binary.BigEndian.PutUint64(payload[:], id)
+	if err := cc.fr.WritePing(false, payload); err != nil {
+		cc.prefacePingMu.Lock()
+		if cc.prefacePingID == id {
+			cc.prefacePingInFlight = false
+			cc.prefacePingPending = false
+			cc.prefacePingLastCheck = time.Time{}
+		}
+		cc.prefacePingMu.Unlock()
+		return
+	}
+
+	interval := time.Duration(chromeHungInterval) * time.Second
+	cc.prefacePingMu.Lock()
+	if !cc.prefacePingClosed && cc.prefacePingInFlight && cc.prefacePingID == id {
+		cc.prefacePingTimer = time.AfterFunc(interval, func() {
+			cc.checkPrefacePing(id)
+		})
+	} else {
+		cc.prefacePingPending = false
+	}
+	cc.prefacePingMu.Unlock()
 }
 
-func (cc *ClientConn) checkPrefacePing() {
-	if !cc.prefacePingInFlight.Load() {
+func (cc *ClientConn) stopPrefacePing() {
+	cc.prefacePingMu.Lock()
+	cc.prefacePingClosed = true
+	cc.prefacePingInFlight = false
+	cc.prefacePingPending = false
+	if cc.prefacePingTimer != nil {
+		cc.prefacePingTimer.Stop()
+		cc.prefacePingTimer = nil
+	}
+	cc.prefacePingMu.Unlock()
+}
+
+func (cc *ClientConn) ackPrefacePing(id uint64) {
+	cc.prefacePingMu.Lock()
+	if cc.prefacePingInFlight && cc.prefacePingID == id {
+		cc.prefacePingInFlight = false
+		cc.prefacePingPending = false
+		cc.prefacePingLastCheck = time.Time{}
+		if cc.prefacePingTimer != nil {
+			cc.prefacePingTimer.Stop()
+			cc.prefacePingTimer = nil
+		}
+	}
+	cc.prefacePingMu.Unlock()
+}
+
+func (cc *ClientConn) checkPrefacePing(id uint64) {
+	cc.prefacePingMu.Lock()
+	if cc.prefacePingClosed || !cc.prefacePingInFlight || cc.prefacePingID != id {
+		cc.prefacePingMu.Unlock()
 		return
 	}
-	sent := time.Unix(0, cc.prefacePingSent.Load())
+	lastCheck := cc.prefacePingLastCheck
 	lastRead := time.Unix(0, cc.lastRead.Load())
 	now := time.Now()
-	hung, next := chromePingStatus(now, lastRead, sent, time.Duration(chromeHungInterval)*time.Second)
+	interval := time.Duration(chromeHungInterval) * time.Second
+	hung, next := chromePingStatus(now, lastRead, lastCheck, interval)
 	if hung {
+		cc.prefacePingInFlight = false
+		cc.prefacePingPending = false
+		cc.prefacePingTimer = nil
+		cc.prefacePingMu.Unlock()
 		cc.closeForLostPing()
 		return
 	}
-	time.AfterFunc(next, cc.checkPrefacePing)
+	cc.prefacePingLastCheck = now
+	cc.prefacePingTimer = time.AfterFunc(next, func() {
+		cc.checkPrefacePing(id)
+	})
+	cc.prefacePingMu.Unlock()
 }
 
 func chromePingStatus(now, lastRead, lastCheck time.Time, interval time.Duration) (hung bool, next time.Duration) {
@@ -1710,6 +1780,10 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 					if desiredPad > 0 {
 						padFlow, err := cs.awaitFlowControl(1+desiredPad, maxFrameSize)
 						if err != nil {
+							cc.mu.Lock()
+							cs.flow.refund(allowed)
+							cc.cond.Broadcast()
+							cc.mu.Unlock()
 							return err
 						}
 						// A zero-length non-nil slice still writes the one-byte
@@ -2900,11 +2974,7 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 			close(c)
 			delete(cc.pings, f.Data)
 		}
-		if cc.prefacePingInFlight.Load() &&
-			binary.BigEndian.Uint64(f.Data[:]) == cc.nextPrefacePingID.Load() {
-			cc.prefacePingInFlight.Store(false)
-			cc.prefacePingSent.Store(0)
-		}
+		cc.ackPrefacePing(binary.BigEndian.Uint64(f.Data[:]))
 		if cc.pendingResets > 0 {
 			// See clientStream.cleanupWriteRequest.
 			cc.pendingResets = 0

@@ -499,7 +499,7 @@ func (c *Conn) captureStateAfterHandshake() {
 	cipher := c.lib.bsslConnCipherID(c.connHandle)
 	alpn := c.lib.bsslConnGetALPN(c.connHandle)
 	resumed := c.lib.bsslConnDidResume(c.connHandle)
-	sess := c.lib.bsslConnTakeSession(c.connHandle)
+	sessions := c.harvestSessionsLocked()
 
 	// Populate PeerCertificates even if InsecureSkipVerify skipped WANT_VERIFY.
 	var certs []*x509.Certificate
@@ -527,21 +527,37 @@ func (c *Conn) captureStateAfterHandshake() {
 	c.stateMu.Unlock()
 	c.sslMu.Unlock()
 
-	c.storeSession(sess, ver >= tls.VersionTLS13)
+	c.storeSessions(sessions, ver >= tls.VersionTLS13)
 }
 
-func (c *Conn) harvestSessionLocked() []byte {
+func (c *Conn) harvestSessionsLocked() [][]byte {
 	if c.cfg.ClientSessionCache == nil || c.sessionKey == "" || c.connHandle == 0 {
 		return nil
 	}
-	return c.lib.bsslConnTakeSession(c.connHandle)
+	var sessions [][]byte
+	for {
+		sess := c.lib.bsslConnTakeSession(c.connHandle)
+		if len(sess) == 0 {
+			return sessions
+		}
+		sessions = append(sessions, sess)
+	}
 }
 
-func (c *Conn) storeSession(sess []byte, singleUse bool) {
-	if len(sess) > 0 && c.cfg.ClientSessionCache != nil && c.sessionKey != "" {
-		if cache, ok := c.cfg.ClientSessionCache.(SingleUseSessionCache); ok {
-			cache.Push(c.sessionKey, sess, singleUse)
-		} else {
+func (c *Conn) storeSessions(sessions [][]byte, singleUse bool) {
+	if len(sessions) == 0 || c.cfg.ClientSessionCache == nil || c.sessionKey == "" {
+		return
+	}
+	if cache, ok := c.cfg.ClientSessionCache.(SingleUseSessionCache); ok {
+		for _, sess := range sessions {
+			if len(sess) > 0 {
+				cache.Push(c.sessionKey, sess, singleUse)
+			}
+		}
+		return
+	}
+	for _, sess := range sessions {
+		if len(sess) > 0 {
 			c.cfg.ClientSessionCache.Put(c.sessionKey, sess)
 		}
 	}
@@ -592,7 +608,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			return 0, net.ErrClosed
 		}
 		var n int32
-		var sess []byte
+		var sessions [][]byte
 		var needDrain bool
 		readBuf := p
 		useCache := len(p) < smallReadCacheCutoff
@@ -615,12 +631,12 @@ func (c *Conn) Read(p []byte) (int, error) {
 				c.rawInOff = 0
 			}
 			if sessionReady {
-				sess = c.harvestSessionLocked()
+				sessions = c.harvestSessionsLocked()
 			}
 		} else {
 			c.feedBufferedLocked()
 			n = c.lib.bsslConnRead(c.connHandle, readBuf)
-			sess = c.harvestSessionLocked()
+			sessions = c.harvestSessionsLocked()
 			needDrain = c.lib.bsslConnBioPending(c.connHandle) > 0
 		}
 		var lastErr string
@@ -629,7 +645,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 		}
 		c.sslMu.Unlock()
 
-		c.storeSession(sess, c.sessionIsSingleUse())
+		c.storeSessions(sessions, c.sessionIsSingleUse())
 
 		// Flush any control records (e.g. TLS alerts or WANT_WRITE responses)
 		// without blocking Read on an active full-duplex Write.

@@ -116,6 +116,12 @@ func (e *Encoder) SetMaxDynamicTableSize(v uint32) {
 	if v > e.maxSizeLimit {
 		v = e.maxSizeLimit
 	}
+	if e.chromePolicy && v == e.dynTab.maxSize && !e.tableSizeUpdate {
+		// Mirror Chromium's HpackEncoder::ApplyHeaderTableSizeSetting():
+		// do not emit a redundant Dynamic Table Size Update when the peer
+		// advertises the already-active table size.
+		return
+	}
 	if v < e.minSize {
 		e.minSize = v
 	}

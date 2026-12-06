@@ -153,14 +153,23 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 		}
 		if param.ChromeFingerprint {
 			if protocol != "" {
-				// Chromium builds extended CONNECT by inserting scheme, path,
-				// and protocol before delegating to its regular request-header
-				// builder.
-				f(":scheme", req.URL.Scheme)
-				f(":path", path)
-				f(":protocol", protocol)
-				f(":method", m)
-				f(":authority", host)
+				if asciiEqualFold(protocol, "websocket") {
+					// Mirror CreateSpdyHeadersFromHttpRequestForWebSocket().
+					f(":method", m)
+					f(":authority", host)
+					f(":scheme", req.URL.Scheme)
+					f(":path", path)
+					f(":protocol", protocol)
+				} else {
+					// Mirror CreateSpdyHeadersFromHttpRequestForExtendedConnect():
+					// Chromium inserts scheme, path, and protocol before delegating
+					// to its regular request-header builder.
+					f(":scheme", req.URL.Scheme)
+					f(":path", path)
+					f(":protocol", protocol)
+					f(":method", m)
+					f(":authority", host)
+				}
 			} else {
 				f(":method", m)
 				f(":authority", host)

@@ -16,7 +16,7 @@ const ChromeFingerprintVersion = "154.0.8037.49"
 
 const chromeUserAgentVersion = "154.0.0.0"
 
-func defaultChromeConnectUserAgent() string {
+func defaultChromeUserAgent() string {
 	var platform string
 	switch runtime.GOOS {
 	case "darwin":
@@ -24,23 +24,23 @@ func defaultChromeConnectUserAgent() string {
 	case "windows":
 		platform = "Windows NT 10.0; Win64; x64"
 	default:
-		switch runtime.GOARCH {
-		case "arm64":
-			platform = "X11; Linux aarch64"
-		case "386", "amd64":
-			platform = "X11; Linux x86_64"
-		default:
-			platform = "X11; Linux " + runtime.GOARCH
-		}
+		// Mirror Chromium 154's GetUnifiedPlatform(): all desktop Linux
+		// builds freeze the reduced User-Agent platform token to x86_64.
+		platform = "X11; Linux x86_64"
 	}
 	return "Mozilla/5.0 (" + platform + ") AppleWebKit/537.36 " +
 		"(KHTML, like Gecko) Chrome/" + chromeUserAgentVersion + " Safari/537.36"
 }
 
+func defaultChromeConnectUserAgent() string {
+	return defaultChromeUserAgent()
+}
+
 // Chromium 154.0.8037.49 HTTP/2 defaults.
 const (
-	chromeHeaderTableSize      = 64 << 10
-	chromeInitialStreamWindow  = 6 << 20
+	chromeHeaderTableSize           = 64 << 10
+	chromeMaxEncoderHeaderTableSize = 1 << 20
+	chromeInitialStreamWindow       = 6 << 20
 	chromeInitialSessionWindow = 15 << 20
 	chromeMaxHeaderListSize    = 256 << 10
 	chromeDefaultMaxFrameSize  = 16 << 10

@@ -124,9 +124,9 @@ func setConfigDefaults(conf *http2Config, server, chromeFingerprint bool) {
 	encoderHeaderTableSize := uint32(initialHeaderTableSize)
 	decoderHeaderTableSize := uint32(initialHeaderTableSize)
 	if chromeFingerprint {
-		// Chromium's HPACK encoder follows the peer's advertised table size
-		// without imposing the legacy Go 4 KiB cap.
-		encoderHeaderTableSize = math.MaxUint32
+		// Follow the peer's advertised table size above Go's legacy 4 KiB
+		// cap while still bounding memory against hostile SETTINGS values.
+		encoderHeaderTableSize = chromeMaxEncoderHeaderTableSize
 		decoderHeaderTableSize = chromeHeaderTableSize
 	}
 	setDefault(&conf.MaxEncoderHeaderTableSize, 1, math.MaxUint32, encoderHeaderTableSize)

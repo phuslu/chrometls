@@ -542,3 +542,100 @@ func TestChromeTrustAnchorIntermediatesLoaded(t *testing.T) {
 		t.Fatalf("intermediate verified against empty root pool: err=%v, want UnknownAuthorityError", err)
 	}
 }
+
+func TestTLS12FalseStartWithDirectIOAndNoRenegotiation(t *testing.T) {
+	pki := newTestPKI(t, "falsestart.example")
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	dialer := Dialer{Config: &Config{
+		ServerName: "falsestart.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	}}
+	defer dialer.Close()
+	conn, err := dialer.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte("false-start-ping")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len("false-start-ping"))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "false-start-ping" {
+		t.Fatalf("echo = %q, want %q", got, "false-start-ping")
+	}
+	if st := conn.(*Conn).ConnectionState(); st.Version != tls.VersionTLS12 || st.NegotiatedProtocol != "http/1.1" {
+		t.Fatalf("unexpected state: %+v", st)
+	}
+}
+
+func TestTLS13SingleUseTicketConsumedOnResume(t *testing.T) {
+	pki := newTestPKI(t, "single-use.example")
+	addr, cleanup := startEchoTLSServer(t, pki, []string{"http/1.1"})
+	defer cleanup()
+
+	cache := NewLRUClientSessionCache(16)
+	dialer := Dialer{Config: &Config{
+		ServerName:         "single-use.example",
+		RootCAs:            pki.caPool,
+		NextProtos:         []string{"http/1.1"},
+		ClientSessionCache: cache,
+	}}
+	defer dialer.Close()
+
+	// 1st connection: full handshake, receives 1 TLS 1.3 ticket on Read.
+	c1, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(c1, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.Close()
+
+	// 2nd connection: resumes using the cached single-use ticket (without reading a new ticket).
+	c2, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.(*Conn).ConnectionState().DidResume {
+		t.Fatal("2nd connection did not resume")
+	}
+	_ = c2.Close()
+
+	// 3rd connection: ticket was popped on 2nd connection, so 3rd must not reuse it.
+	c3, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	if c3.(*Conn).ConnectionState().DidResume {
+		t.Fatal("3rd connection unexpectedly reused a single-use TLS 1.3 ticket")
+	}
+}

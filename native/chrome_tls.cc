@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -60,6 +61,7 @@ namespace {
 
 constexpr size_t kBioPairSize = 64 * 1024;
 constexpr size_t kReadBatchThreshold = 16 * 1024;
+constexpr size_t kMaxPendingSessions = 4;
 
 // Mirrors DecompressBrotliCert() in
 // naiveproxy/src/net/ssl/cert_compression.cc.
@@ -127,7 +129,7 @@ struct ChromeTLSConn {
   VerifyState verify_state = VerifyState::kPending;
   uint8_t verify_alert = SSL_AD_BAD_CERTIFICATE;
   bool skip_verify = false;
-  std::vector<uint8_t> pending_session;
+  std::deque<std::vector<uint8_t>> pending_sessions;
   std::string last_error;
   bool direct_read = false;
   bool direct_write = false;
@@ -441,7 +443,10 @@ int NewSessionCallback(SSL* ssl, SSL_SESSION* session) {
   size_t out_len = 0;
   if (SSL_SESSION_to_bytes(session, &out_data, &out_len) && out_data &&
       out_len > 0) {
-    conn->pending_session.assign(out_data, out_data + out_len);
+    if (conn->pending_sessions.size() >= kMaxPendingSessions) {
+      conn->pending_sessions.pop_front();
+    }
+    conn->pending_sessions.emplace_back(out_data, out_data + out_len);
     OPENSSL_free(out_data);
   }
   // Returning 0 tells BoringSSL we did not take ownership of |session|.
@@ -750,13 +755,18 @@ uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
   }
 
   auto* impl = static_cast<bssl::SSLImpl*>(conn->ssl.get());
-  // Control records, pending retries, KeyUpdate ACKs, and shutdown must keep
-  // using SSL_write so that BoringSSL owns their ordering and state updates.
+  // Control records, pending retries, pending handshake data, pending alerts,
+  // KeyUpdate ACKs, and shutdown must keep using SSL_write so that BoringSSL
+  // owns their ordering and state updates.
   if (!impl->s3 || !bssl::ssl_can_write(impl) ||
+      !impl->s3->aead_write_ctx ||
+      impl->s3->aead_write_ctx->is_null_cipher() ||
       impl->s3->write_shutdown != bssl::ssl_shutdown_none ||
       !impl->s3->write_buffer.empty() ||
       impl->s3->unreported_bytes_written != 0 ||
       !impl->s3->pending_write.empty() || impl->s3->pending_flight ||
+      (impl->s3->pending_hs_data && impl->s3->pending_hs_data->length > 0) ||
+      impl->s3->alert_dispatch ||
       impl->s3->key_update_pending) {
     return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
   }
@@ -915,6 +925,9 @@ int32_t chrome_tls_conn_handshake(uintptr_t conn_handle) {
   ERR_clear_error();
   int ret = SSL_do_handshake(conn->ssl.get());
   if (ret == 1) {
+    // Mirror SSLClientSocketImpl::DoHandshakeComplete(): disallow
+    // post-handshake renegotiation once the initial handshake completes.
+    SSL_set_renegotiate_mode(conn->ssl.get(), ssl_renegotiate_never);
     return 1;
   }
   return MapSSLError(conn, ret);
@@ -1093,7 +1106,7 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
                   (direct_write &&
                    direct_write->pending_off < direct_write->pending.size()))
               << 52;
-    packed |= static_cast<uint64_t>(!conn->pending_session.empty()) << 53;
+    packed |= static_cast<uint64_t>(!conn->pending_sessions.empty()) << 53;
     DirectReadBioState* direct_read = GetDirectReadState(conn);
     bool more_read_ready =
         SSL_pending(conn->ssl.get()) > 0 ||
@@ -1294,15 +1307,16 @@ int32_t chrome_tls_conn_take_session(uintptr_t conn_handle,
                                      uint8_t* out_buf,
                                      int32_t cap) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
-  if (!conn || conn->pending_session.empty()) {
+  if (!conn || conn->pending_sessions.empty()) {
     return 0;
   }
-  int32_t len = static_cast<int32_t>(conn->pending_session.size());
+  const auto& front = conn->pending_sessions.front();
+  int32_t len = static_cast<int32_t>(front.size());
   if (!out_buf || cap < len) {
     return len;
   }
-  std::memcpy(out_buf, conn->pending_session.data(), conn->pending_session.size());
-  conn->pending_session.clear();
+  std::memcpy(out_buf, front.data(), front.size());
+  conn->pending_sessions.pop_front();
   return len;
 }
 

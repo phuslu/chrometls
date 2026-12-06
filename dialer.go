@@ -154,7 +154,6 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 		nd = &net.Dialer{}
 	}
 	_, port, _ := net.SplitHostPort(addr)
-	sessionKey := sessionCacheKey(cfg, port)
 
 	for attempt := 0; ; attempt++ {
 		rawConn, err := nd.DialContext(ctx, network, addr)
@@ -162,6 +161,7 @@ func (d *Dialer) dialContext(ctx context.Context, nd *net.Dialer, network, addr 
 			return nil, err
 		}
 
+		sessionKey := sessionCacheKey(cfg, port)
 		conn, err := d.wrap(rawConn, cfg, sessionKey)
 		if err != nil {
 			_ = rawConn.Close()
