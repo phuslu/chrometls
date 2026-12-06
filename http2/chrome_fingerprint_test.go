@@ -259,10 +259,28 @@ func TestChromeCustomRequestHeaderOrder(t *testing.T) {
 	}
 }
 
+func TestChromeSecCHUAGrease(t *testing.T) {
+	tests := []struct {
+		major int
+		want  string
+	}{
+		{154, `"Not A(Brand";v="99", "Chromium";v="154"`},
+		{155, `"Chromium";v="155", "Not(A:Brand";v="24"`},
+		{156, `"Not:A-Brand";v="8", "Chromium";v="156"`},
+		{157, `"Chromium";v="157", "Not-A.Brand";v="99"`},
+		{158, `"Not.A/Brand";v="24", "Chromium";v="158"`},
+	}
+	for _, tt := range tests {
+		if got := chromeSecCHUA(tt.major); got != tt.want {
+			t.Errorf("chromeSecCHUA(%d) = %q, want %q", tt.major, got, tt.want)
+		}
+	}
+}
+
 func TestChromeNavigationHeaders(t *testing.T) {
 	got := ChromeNavigationHeaders()
 	want := map[string]string{
-		"Sec-Ch-Ua":                 `"Not A(Brand";v="99", "Chromium";v="158"`,
+		"Sec-Ch-Ua":                 `"Not.A/Brand";v="24", "Chromium";v="158"`,
 		"Sec-Ch-Ua-Mobile":          "?0",
 		"Sec-Ch-Ua-Platform":        `"` + chromeNavigationPlatform() + `"`,
 		"Upgrade-Insecure-Requests": "1",
@@ -313,7 +331,7 @@ func TestChromeDefaultNavigationHeaders(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := make(http.Header)
-			want.Set("Sec-Ch-Ua", `"Not A(Brand";v="99", "Chromium";v="158"`)
+			want.Set("Sec-Ch-Ua", `"Not.A/Brand";v="24", "Chromium";v="158"`)
 			want.Set("Sec-Ch-Ua-Mobile", "?0")
 			want.Set("Sec-Ch-Ua-Platform", `"`+chromeNavigationPlatform()+`"`)
 			want.Set("Accept-Language", "en-US,en;q=0.9")

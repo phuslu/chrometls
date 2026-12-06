@@ -25,8 +25,9 @@ const ProjectVersion = struct {
     text: []const u8,
 
     fn darwin(self: ProjectVersion) std.SemanticVersion {
-        // LC_ID_DYLIB stores xxxx.yy.zz. Chromium's 8037 build component
-        // cannot be represented, so expose the stable major/minor ABI line.
+        // LC_ID_DYLIB stores xxxx.yy.zz. Chromium's 4-digit build component
+        // (for example, 8127) cannot be represented, so expose the stable
+        // major/minor ABI line.
         return .{
             .major = self.major,
             .minor = self.minor,
@@ -163,7 +164,13 @@ const bssl_root = "../boringssl";
 const brotli_root = "../brotli/c";
 const embedded_dir = "..";
 
-fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
+fn readConfigFile(b: *std.Build, path: []const u8) ![]u8 {
+    // Register configure-phase inputs with Zig 0.17+'s build-graph cache so
+    // bumping CHROMIUM_VERSION or boringssl/gen/sources.json invalidates the
+    // cached configure graph even when build.zig itself is unchanged.
+    if (@hasDecl(std.Build, "dependOnFileContents")) {
+        b.dependOnFileContents(b.path(path));
+    }
     const builtin = @import("builtin");
     const has_new_io = comptime std.SemanticVersion.order(
         builtin.zig_version,
@@ -181,7 +188,7 @@ fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {
 }
 
 fn readProjectVersion(b: *std.Build) !ProjectVersion {
-    const bytes = try readSourcesJson(b, "../CHROMIUM_VERSION");
+    const bytes = try readConfigFile(b, "../CHROMIUM_VERSION");
     const text = std.mem.trim(u8, bytes, " \t\r\n");
     var it = std.mem.splitScalar(u8, text, '.');
     const major = try std.fmt.parseUnsigned(u16, it.next() orelse return error.InvalidVersion, 10);
@@ -407,7 +414,7 @@ pub fn build(b: *std.Build) !void {
     const strip = b.option(bool, "strip", "Strip debug symbols from output library") orelse !is_debug;
 
     // Parse BoringSSL's official gen/sources.json directly from the boringssl submodule.
-    const sources_bytes = try readSourcesJson(b, bssl_root ++ "/gen/sources.json");
+    const sources_bytes = try readConfigFile(b, bssl_root ++ "/gen/sources.json");
     const parsed = try std.json.parseFromSlice(SourcesJson, b.allocator, sources_bytes, .{
         .ignore_unknown_fields = true,
     });

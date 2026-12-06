@@ -8,6 +8,8 @@ import (
 	"context"
 	"net/http"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -15,9 +17,44 @@ import (
 // is implemented by the default client profile.
 const ChromeFingerprintVersion = "158.0.8127.108"
 
-const chromeUserAgentVersion = "158.0.0.0"
+var (
+	chromeMajorVersion     = parseChromeMajorVersion(ChromeFingerprintVersion)
+	chromeUserAgentVersion = strconv.Itoa(chromeMajorVersion) + ".0.0.0"
+	chromeDefaultSecCHUA   = chromeSecCHUA(chromeMajorVersion)
+)
 
 const chromeDefaultAcceptLanguage = "en-US,en;q=0.9"
+
+func parseChromeMajorVersion(version string) int {
+	majorStr, _, _ := strings.Cut(version, ".")
+	major, err := strconv.Atoi(majorStr)
+	if err != nil || major <= 0 {
+		panic("http2: invalid ChromeFingerprintVersion: " + version)
+	}
+	return major
+}
+
+// chromeSecCHUA computes Chromium's GREASEd Sec-CH-UA header for a
+// Chromium-branded build (2 entries: GREASE brand + "Chromium"), mirroring
+// GetGreasedUserAgentBrandVersion() and ShuffleBrandList() in Chromium's
+// components/embedder_support/user_agent_utils.cc.
+func chromeSecCHUA(major int) string {
+	greaseyChars := [...]string{" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"}
+	greasedVersions := [...]string{"8", "99", "24"}
+	greaseBrand := "Not" + greaseyChars[major%len(greaseyChars)] +
+		"A" + greaseyChars[(major+1)%len(greaseyChars)] + "Brand"
+	greaseVersion := greasedVersions[major%len(greasedVersions)]
+
+	brands := [2][2]string{
+		{greaseBrand, greaseVersion},
+		{"Chromium", strconv.Itoa(major)},
+	}
+	var shuffled [2][2]string
+	shuffled[major%2] = brands[0]
+	shuffled[(major+1)%2] = brands[1]
+	return `"` + shuffled[0][0] + `";v="` + shuffled[0][1] + `", "` +
+		shuffled[1][0] + `";v="` + shuffled[1][1] + `"`
+}
 
 func defaultChromeUserAgent() string {
 	var platform string
@@ -52,7 +89,7 @@ func chromeNavigationPlatform() string {
 
 func chromeHeaderValues(navigation bool, acceptLanguage string) map[string]string {
 	values := map[string]string{
-		"sec-ch-ua":        `"Not A(Brand";v="99", "Chromium";v="158"`,
+		"sec-ch-ua":        chromeDefaultSecCHUA,
 		"sec-ch-ua-mobile": "?0",
 	}
 	values["sec-ch-ua-platform"] = `"` + chromeNavigationPlatform() + `"`

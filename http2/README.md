@@ -143,7 +143,7 @@ navigation context from the method alone. For a top-level GET navigation, set
 
 | Header | Value |
 |---|---|
-| `Sec-CH-UA` | `"Not A(Brand";v="99", "Chromium";v="158"` |
+| `Sec-CH-UA` | `"Not.A/Brand";v="24", "Chromium";v="158"` |
 | `Sec-CH-UA-Mobile` | `?0` |
 | `Sec-CH-UA-Platform` | `"Linux"`, `"macOS"`, or `"Windows"` |
 | `Accept-Language` | `en-US,en;q=0.9` |
