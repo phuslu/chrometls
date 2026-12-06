@@ -3,5 +3,5 @@
 package chrometls
 
 func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
-	return []bsslLibraryCandidate{bsslEmbeddedCacheLibraryCandidate()}
+	return bsslEmbeddedLibraryFileCandidates()
 }

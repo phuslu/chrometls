@@ -3,78 +3,105 @@ package chrometls
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
-func bsslEmbeddedCacheLibraryCandidate() bsslLibraryCandidate {
-	return bsslLibraryCandidate{
-		key: "embedded:cache",
-		prepare: func() (bsslPreparedLibrary, error) {
-			path, err := bsslEmbeddedLibraryPath()
-			if err != nil {
-				return bsslPreparedLibrary{}, err
-			}
-			return bsslPreparedLibrary{path: path}, nil
+func bsslEmbeddedLibraryFileCandidates() []bsslLibraryCandidate {
+	return []bsslLibraryCandidate{
+		{
+			key: "embedded:app",
+			prepare: func() (bsslPreparedLibrary, error) {
+				dir, err := bsslEmbeddedApplicationDir()
+				if err != nil {
+					return bsslPreparedLibrary{}, err
+				}
+				return bsslPrepareEmbeddedLibraryInDir(dir)
+			},
+		},
+		{
+			key: "embedded:cache",
+			prepare: func() (bsslPreparedLibrary, error) {
+				dir, err := bsslEmbeddedCacheDir()
+				if err != nil {
+					return bsslPreparedLibrary{}, err
+				}
+				return bsslPrepareEmbeddedLibraryInDir(dir)
+			},
 		},
 	}
 }
 
-func bsslEmbeddedLibraryPath() (string, error) {
+var bsslEmbeddedApplicationDir = bsslExecutableDirectory
+
+func bsslExecutableDirectory() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("find executable path: %w", err)
+	}
+	return filepath.Dir(exe), nil
+}
+
+func bsslPrepareEmbeddedLibraryInDir(dir string) (bsslPreparedLibrary, error) {
 	library, filename, err := bsslEmbeddedLibraryData()
 	if err != nil {
-		return "", err
+		return bsslPreparedLibrary{}, err
+	}
+	if len(library) == 0 {
+		return bsslPreparedLibrary{}, fmt.Errorf("embedded library is empty")
 	}
 
 	digest := sha256.Sum256(library)
-	cacheDir, err := bsslEmbeddedCacheDir()
+	path, err := bsslInstallEmbeddedLibrary(dir, filename, library, digest)
 	if err != nil {
-		return "", err
+		return bsslPreparedLibrary{}, err
 	}
-	ext := filepath.Ext(filename)
-	target := filepath.Join(
-		cacheDir,
-		strings.TrimSuffix(filename, ext)+"-"+hex.EncodeToString(digest[:16])+ext,
-	)
+	return bsslPreparedLibrary{path: path}, nil
+}
+
+func bsslInstallEmbeddedLibrary(
+	dir string,
+	filename string,
+	library []byte,
+	digest [sha256.Size]byte,
+) (string, error) {
+	target := filepath.Join(dir, filename)
 	if bsslFileHasDigest(target, digest) {
-		_ = os.Chmod(target, 0o700)
 		return target, nil
 	}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return "", fmt.Errorf("create embedded library cache %q: %w", cacheDir, err)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create embedded library directory %q: %w", dir, err)
 	}
 
-	tmp, err := os.CreateTemp(cacheDir, "."+filepath.Base(target)+".tmp-*")
+	tmp, err := os.CreateTemp(dir, "."+filename+".tmp-*")
 	if err != nil {
-		return "", fmt.Errorf("create embedded library cache file: %w", err)
+		return "", fmt.Errorf("create embedded library file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
 	if err := tmp.Chmod(0o700); err != nil {
 		tmp.Close()
-		return "", fmt.Errorf("set embedded library cache permissions: %w", err)
+		return "", fmt.Errorf("set embedded library permissions: %w", err)
 	}
 	if _, err := tmp.Write(library); err != nil {
 		tmp.Close()
-		return "", fmt.Errorf("write embedded library cache: %w", err)
+		return "", fmt.Errorf("write embedded library: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return "", fmt.Errorf("sync embedded library cache: %w", err)
+		return "", fmt.Errorf("sync embedded library: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("close embedded library cache: %w", err)
+		return "", fmt.Errorf("close embedded library: %w", err)
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		if bsslFileHasDigest(target, digest) {
 			return target, nil
 		}
-		return "", fmt.Errorf("install embedded library cache: %w", err)
+		return "", fmt.Errorf("install embedded library: %w", err)
 	}
 	return target, nil
 }

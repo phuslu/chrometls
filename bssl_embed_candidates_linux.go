@@ -27,13 +27,13 @@ const (
 var bsslCreateMemfd = bsslSyscallMemfdCreate
 
 func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
-	return []bsslLibraryCandidate{
+	candidates := []bsslLibraryCandidate{
 		{
 			key:     "embedded:memfd",
 			prepare: bsslPrepareEmbeddedMemfd,
 		},
-		bsslEmbeddedCacheLibraryCandidate(),
 	}
+	return append(candidates, bsslEmbeddedLibraryFileCandidates()...)
 }
 
 func bsslPrepareEmbeddedMemfd() (bsslPreparedLibrary, error) {

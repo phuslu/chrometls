@@ -311,15 +311,20 @@ sessions per key and removes TLS 1.3 sessions when they are used.
 The matching native library is selected automatically for the current OS and
 architecture. On Linux it is loaded from a sealed `memfd` through
 `/proc/self/fd`, avoiding an executable file in the cache or `tmpfs`. If
-`memfd` loading is unavailable, it falls back to a file in the user's cache
-directory that is verified by SHA-256.
+`memfd` loading is unavailable, or on Darwin and Windows, the embedded library
+is installed with its original filename in the executable directory. An
+existing file is loaded directly only when its full SHA-256 digest matches;
+otherwise it is atomically replaced. If the executable directory is not
+writable, the same mechanism falls back to the user's cache directory.
 
 `CGO_ENABLED=0` removes the need for a C compiler, but the process still loads
 a native shared object through the host dynamic loader and libc. The bundled
 Linux artifacts target glibc 2.17 or newer and are not known to support musl
 directly. Kernels before 6.3 automatically retry `memfd_create` without
-`MFD_EXEC`. If `/proc` is unavailable or cache fallback is required, use an
-executable `CHROMETLS_CACHE_DIR`; a `noexec` mount causes loading to fail.
+`MFD_EXEC`. If `/proc` is unavailable, the executable directory is used when
+writable. Cache fallback must also support executable mappings; set
+`CHROMETLS_CACHE_DIR` to a suitable location when the default cache cannot be
+used.
 
 The Go loader and platform-specific embedding files are kept as flat `bssl_*`
 files in the repository root. Their package-level symbols are unexported so the

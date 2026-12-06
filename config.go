@@ -80,8 +80,9 @@ type Config struct {
 	ClientSessionCache SessionCache
 
 	// LibraryPath explicitly specifies the path to the chrometls shared library.
-	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, executable dir,
-	// local build directories, the platform-specific embedded library, and OS paths.
+	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, the platform-specific
+	// embedded library (validated in the executable directory before falling
+	// back to the user cache), local build directories, and OS paths.
 	LibraryPath string
 }
 

@@ -144,8 +144,9 @@ func bsslLoad(path string) (*bsslLib, error) {
 	return nil, fmt.Errorf(
 		"chrometls: failed to load chrometls library: %w; "+
 			"if using embedded loading on Linux, verify /proc is mounted and "+
-			"memfd execution is permitted; otherwise verify the cache is not "+
-			"mounted noexec or set CHROMETLS_CACHE_DIR to an executable location",
+			"memfd execution is permitted; otherwise verify the embedded library "+
+			"location is executable and that the executable directory or "+
+			"CHROMETLS_CACHE_DIR is writable",
 		errors.Join(errs...),
 	)
 }
@@ -201,6 +202,7 @@ func bsslBuildCandidates(explicit string) []bsslLibraryCandidate {
 	if env := os.Getenv("CHROMETLS_LIB_PATH"); env != "" {
 		out = append(out, bsslFixedLibraryCandidate(env))
 	}
+	out = append(out, bsslEmbeddedLibraryCandidates()...)
 	names := bsslPlatformLibraryNames(runtime.GOOS, runtime.GOARCH)
 	if exe, err := os.Executable(); err == nil {
 		out = append(out, bsslExecutableLibraryCandidates(exe, runtime.GOOS, runtime.GOARCH)...)
@@ -221,7 +223,6 @@ func bsslBuildCandidates(explicit string) []bsslLibraryCandidate {
 			}
 		}
 	}
-	out = append(out, bsslEmbeddedLibraryCandidates()...)
 	for _, n := range names {
 		out = append(out, bsslFixedLibraryCandidate(n))
 	}

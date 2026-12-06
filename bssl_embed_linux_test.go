@@ -3,6 +3,7 @@
 package chrometls
 
 import (
+	"crypto/sha256"
 	"errors"
 	"os"
 	"os/exec"
@@ -103,7 +104,7 @@ func TestEmbeddedMemfdRetriesWithoutExecFlag(t *testing.T) {
 	}
 }
 
-func TestEmbeddedCacheFallback(t *testing.T) {
+func TestEmbeddedMemfdFallbackPrefersApplicationDirectory(t *testing.T) {
 	if os.Getenv(bsslEmbeddedMemfdHelperEnv) == "1" {
 		bsslCreateMemfd = func(string, int) (int, error) {
 			return -1, errors.New("memfd unavailable")
@@ -115,17 +116,80 @@ func TestEmbeddedCacheFallback(t *testing.T) {
 		if lib.handle == 0 {
 			t.Fatal("embedded library was not loaded")
 		}
+		library, filename, err := bsslEmbeddedLibraryData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(filepath.Dir(exe), filename)
+		if !bsslFileHasDigest(path, sha256.Sum256(library)) {
+			t.Fatalf("application directory library %q was not installed", path)
+		}
 		entries, err := os.ReadDir(os.Getenv("CHROMETLS_CACHE_DIR"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(entries) == 0 {
-			t.Fatal("cache fallback did not materialize the embedded library")
+		if len(entries) != 0 {
+			t.Fatalf("application directory fallback unexpectedly used cache: %v", entries)
 		}
 		return
 	}
 
-	bsslRunEmbeddedHelper(t, "TestEmbeddedCacheFallback", bsslEmbeddedMemfdHelperEnv, t.TempDir())
+	bsslRunEmbeddedHelper(t, "TestEmbeddedMemfdFallbackPrefersApplicationDirectory",
+		bsslEmbeddedMemfdHelperEnv, t.TempDir())
+}
+
+func TestEmbeddedCacheFallbackWhenApplicationDirUnavailable(t *testing.T) {
+	if os.Getenv(bsslEmbeddedMemfdHelperEnv) == "1" {
+		unavailableAppDir := filepath.Join(t.TempDir(), "application")
+		if err := os.WriteFile(unavailableAppDir, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bsslEmbeddedApplicationDir = func() (string, error) {
+			return unavailableAppDir, nil
+		}
+		bsslCreateMemfd = func(string, int) (int, error) {
+			return -1, errors.New("memfd unavailable")
+		}
+		lib, err := bsslLoad("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lib.handle == 0 {
+			t.Fatal("embedded library was not loaded")
+		}
+		library, filename, err := bsslEmbeddedLibraryData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(os.Getenv("CHROMETLS_CACHE_DIR"), filename)
+		if !bsslFileHasDigest(path, sha256.Sum256(library)) {
+			entries, _ := os.ReadDir(os.Getenv("CHROMETLS_CACHE_DIR"))
+			t.Fatalf("cache fallback library %q was not installed: %v", path, entries)
+		}
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe,
+		"-test.run=^TestEmbeddedCacheFallbackWhenApplicationDirUnavailable$")
+	cmd.Dir = t.TempDir()
+	cmd.Env = bsslCleanHelperEnv(os.Environ())
+	cacheDir := t.TempDir()
+	cmd.Env = append(cmd.Env,
+		bsslEmbeddedMemfdHelperEnv+"=1",
+		"CHROMETLS_CACHE_DIR="+cacheDir,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		cacheEntries, _ := os.ReadDir(cacheDir)
+		t.Fatalf("embedded cache fallback failed: %v\n%s\ncache: %v", err, out, cacheEntries)
+	}
 }
 
 func bsslGetMemfdSeals(fd int) (int, error) {

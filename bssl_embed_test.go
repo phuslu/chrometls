@@ -1,6 +1,7 @@
 package chrometls
 
 import (
+	"crypto/sha256"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,16 +9,25 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 )
 
 const bsslEmbeddedMemfdHelperEnv = "CHROMETLS_EMBEDDED_MEMFD_HELPER"
 
-func TestEmbeddedLibraryPermissions(t *testing.T) {
-	t.Setenv("CHROMETLS_CACHE_DIR", t.TempDir())
-	path, err := bsslEmbeddedLibraryPath()
+func TestEmbeddedLibraryInstalledWithOriginalName(t *testing.T) {
+	library, filename, err := bsslEmbeddedLibraryData()
+	if err != nil {
+		t.Skip(err)
+	}
+	digest := sha256.Sum256(library)
+	dir := t.TempDir()
+	path, err := bsslInstallEmbeddedLibrary(dir, filename, library, digest)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, filename); path != want {
+		t.Fatalf("embedded library path = %q, want %q", path, want)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -25,6 +35,71 @@ func TestEmbeddedLibraryPermissions(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Fatalf("embedded library mode = %o, want 700", info.Mode().Perm())
+	}
+}
+
+func TestEmbeddedLibraryReplacesMismatchedFile(t *testing.T) {
+	library, filename, err := bsslEmbeddedLibraryData()
+	if err != nil {
+		t.Skip(err)
+	}
+	digest := sha256.Sum256(library)
+	dir := t.TempDir()
+	target := filepath.Join(dir, filename)
+	if err := os.WriteFile(target, []byte("stale embedded library"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := bsslInstallEmbeddedLibrary(dir, filename, library, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != target {
+		t.Fatalf("embedded library path = %q, want %q", path, target)
+	}
+	if !bsslFileHasDigest(path, digest) {
+		t.Fatal("mismatched embedded library was not replaced")
+	}
+}
+
+func TestEmbeddedLibraryReusesMatchingFile(t *testing.T) {
+	library, filename, err := bsslEmbeddedLibraryData()
+	if err != nil {
+		t.Skip(err)
+	}
+	digest := sha256.Sum256(library)
+	dir := t.TempDir()
+	path, err := bsslInstallEmbeddedLibrary(dir, filename, library, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err = bsslInstallEmbeddedLibrary(dir, filename, library, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("matching embedded library was rewritten: modtime = %v, want %v",
+			info.ModTime(), oldTime)
+	}
+}
+
+func TestEmbeddedLibraryFileCandidateOrder(t *testing.T) {
+	candidates := bsslEmbeddedLibraryFileCandidates()
+	if len(candidates) != 2 {
+		t.Fatalf("embedded file candidates = %d, want 2", len(candidates))
+	}
+	if candidates[0].key != "embedded:app" || candidates[1].key != "embedded:cache" {
+		t.Fatalf("embedded file candidate order = %q, %q; want app, cache",
+			candidates[0].key, candidates[1].key)
 	}
 }
 
@@ -40,6 +115,17 @@ func TestBuildCandidatesDoesNotPrepareEmbeddedLibrary(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("building candidates prepared embedded library: %v", entries)
+	}
+}
+
+func TestBuildCandidatesPrefersEmbeddedLibrary(t *testing.T) {
+	t.Setenv("CHROMETLS_LIB_PATH", "")
+	candidates := bsslBuildCandidates("")
+	if len(candidates) == 0 {
+		t.Fatal("no library candidates")
+	}
+	if !strings.HasPrefix(candidates[0].key, "embedded:") {
+		t.Fatalf("first library candidate = %q, want embedded library", candidates[0].key)
 	}
 }
 
