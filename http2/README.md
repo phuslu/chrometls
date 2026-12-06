@@ -85,6 +85,8 @@ default. The implemented wire behavior includes:
 6. Chromium-compatible RFC 7540 priority data in initial HEADERS frames and the
    associated dependency tree.
 7. Chromium's 10 second idle preface PING before subsequent HEADERS or DATA.
+8. Chromium navigation values for low-entropy client hints, fetch metadata,
+   `Accept`, and `Priority` on regular GET requests.
 
 The pinned values are:
 
@@ -124,6 +126,29 @@ Chromium default.
 Regular CONNECT requests receive a platform-specific Chrome 154 user agent by
 default. `Transport.DefaultConnectUserAgent` overrides it; an explicit empty
 `User-Agent` header disables it for one request.
+
+Regular GET requests also receive Chromium 154's low-entropy client hints,
+navigation fetch metadata, `Accept`, and `Priority` values when the caller did
+not provide those headers:
+
+| Header | Value |
+|---|---|
+| `Sec-CH-UA` | `"Not A(Brand";v="99", "Chromium";v="154"` |
+| `Sec-CH-UA-Mobile` | `?0` |
+| `Sec-CH-UA-Platform` | `"Linux"`, `"macOS"`, or `"Windows"` |
+| `Sec-Fetch-Site` | `none` |
+| `Sec-Fetch-Mode` | `navigate` |
+| `Sec-Fetch-User` | `?1` |
+| `Sec-Fetch-Dest` | `document` |
+| `Accept` | `text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7` |
+| `Priority` | `u=0, i` |
+
+An explicit request header takes precedence, so callers can select a different
+navigation type without disabling the rest of the profile.
+`ChromeNavigationHeaders` returns an independent copy of the preset for
+inspection or for use outside `Transport`. The preset does not change
+`RequestPriority`; `Priority` is the RFC 9218 request header, while
+`DefaultRequestPriority` controls RFC 7540 HEADERS priority.
 
 ```go
 ctx := http2.WithRequestOptions(req.Context(), http2.RequestOptions{

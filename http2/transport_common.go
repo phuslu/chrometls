@@ -50,7 +50,8 @@ type Transport struct {
 	// By default the client uses the HTTP/2 profile of Chromium
 	// 154.0.8037.49: sorted initial SETTINGS, 6 MiB stream and 15 MiB
 	// connection receive windows, Chromium pseudo-header ordering, ordered
-	// request headers, HPACK indexing, and RFC 7540 priority in HEADERS.
+	// request headers, navigation header values, HPACK indexing, and RFC 7540
+	// priority in HEADERS.
 	//
 	// Explicit Transport settings can still override individual profile
 	// values, but doing so changes the fingerprint.

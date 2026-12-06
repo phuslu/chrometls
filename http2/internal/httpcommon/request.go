@@ -43,6 +43,10 @@ type EncodeHeadersParam struct {
 	// ordering.
 	ChromeFingerprint bool
 
+	// DefaultHeaders are added when the request does not already contain a
+	// header with the same name. They are used only with ChromeFingerprint.
+	DefaultHeaders map[string]string
+
 	// HeaderOrder specifies the preferred normal-header order. Headers not
 	// listed are emitted afterwards in stable case-insensitive order.
 	HeaderOrder []string
@@ -198,6 +202,11 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 			regularHeaders = make(map[string][]string, len(req.Header)+4)
 			for k, vv := range req.Header {
 				regularHeaders[k] = vv
+			}
+			for name, value := range param.DefaultHeaders {
+				if !hasHeaderFold(regularHeaders, name) {
+					setHeaderFold(regularHeaders, name, value)
+				}
 			}
 			deleteHeaderFold(regularHeaders, "content-length")
 			if shouldSendReqContentLength(req.Method, req.ActualContentLength) {

@@ -6,6 +6,7 @@ package http2
 
 import (
 	"context"
+	"net/http"
 	"runtime"
 	"sync"
 )
@@ -36,14 +37,55 @@ func defaultChromeConnectUserAgent() string {
 	return defaultChromeUserAgent()
 }
 
+func chromeNavigationPlatform() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "macOS"
+	case "windows":
+		return "Windows"
+	default:
+		return "Linux"
+	}
+}
+
+func chromeNavigationHeaderValues() map[string]string {
+	return map[string]string{
+		"sec-ch-ua":          `"Not A(Brand";v="99", "Chromium";v="154"`,
+		"sec-ch-ua-mobile":   "?0",
+		"sec-ch-ua-platform": `"` + chromeNavigationPlatform() + `"`,
+		"sec-fetch-site":     "none",
+		"sec-fetch-mode":     "navigate",
+		"sec-fetch-user":     "?1",
+		"sec-fetch-dest":     "document",
+		"accept":             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+		"priority":           "u=0, i",
+	}
+}
+
+// ChromeNavigationHeaders returns a copy of the low-entropy client hints,
+// navigation fetch metadata, Accept, and Priority values sent by a Chromium
+// 154 top-level navigation. The Transport applies these defaults to a normal
+// GET in Chrome fingerprint mode. Explicit request headers take precedence.
+//
+// The returned map includes only values that are safe to apply independently
+// of request body encoding and response decompression support.
+func ChromeNavigationHeaders() http.Header {
+	values := chromeNavigationHeaderValues()
+	headers := make(http.Header, len(values))
+	for name, value := range values {
+		headers.Set(name, value)
+	}
+	return headers
+}
+
 // Chromium 154.0.8037.49 HTTP/2 defaults.
 const (
 	chromeHeaderTableSize           = 64 << 10
 	chromeMaxEncoderHeaderTableSize = 1 << 20
 	chromeInitialStreamWindow       = 6 << 20
-	chromeInitialSessionWindow = 15 << 20
-	chromeMaxHeaderListSize    = 256 << 10
-	chromeDefaultMaxFrameSize  = 16 << 10
+	chromeInitialSessionWindow      = 15 << 20
+	chromeMaxHeaderListSize         = 256 << 10
+	chromeDefaultMaxFrameSize       = 16 << 10
 	// Chromium caps DATA payloads so the frame header and payload fit in one
 	// TLS record: kMaxSpdyFrameChunkSize = 16 KiB - 9.
 	chromeMaxDataFramePayload   = chromeDefaultMaxFrameSize - frameHeaderLen

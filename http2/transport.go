@@ -1336,11 +1336,15 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 	opts := requestOptionsFromContext(req.Context())
 	headerOrder := opts.HeaderOrder
 	defaultUA := defaultUserAgent
+	var defaultHeaders map[string]string
 	if chromeFingerprint {
 		if len(headerOrder) == 0 {
 			headerOrder = chromeDefaultHeaderOrder
 		}
 		defaultUA = defaultChromeUserAgent()
+		if req.Method == http.MethodGet {
+			defaultHeaders = chromeNavigationHeaderValues()
+		}
 	}
 	return httpcommon.EncodeHeaders(req.Context(), httpcommon.EncodeHeadersParam{
 		Request: httpcommon.Request{
@@ -1356,6 +1360,7 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 		DefaultUserAgent:      defaultUA,
 		ConnectUserAgent:      connectUserAgent,
 		ChromeFingerprint:     chromeFingerprint,
+		DefaultHeaders:        defaultHeaders,
 		HeaderOrder:           headerOrder,
 	}, headerf)
 }
