@@ -1494,9 +1494,15 @@ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize
 	cc.maybeWritePrefacePingLocked()
 	first := true // first frame written (HEADERS is first, then CONTINUATION)
 	for len(hdrs) > 0 && cc.werr == nil {
+		limit := maxFrameSize
+		if first && !priority.IsZero() && limit > 5 {
+			// RFC 9113 §6.2: PRIORITY fields occupy 5 bytes inside the HEADERS
+			// frame payload and count against SETTINGS_MAX_FRAME_SIZE.
+			limit -= 5
+		}
 		chunk := hdrs
-		if len(chunk) > maxFrameSize {
-			chunk = chunk[:maxFrameSize]
+		if len(chunk) > limit {
+			chunk = chunk[:limit]
 		}
 		hdrs = hdrs[len(chunk):]
 		endHeaders := len(hdrs) == 0

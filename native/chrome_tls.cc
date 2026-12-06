@@ -115,6 +115,12 @@ enum class VerifyState {
   kFailed,
 };
 
+enum class DeferredReadStatus {
+  kNone,
+  kEOF,
+  kError,
+};
+
 struct ChromeTLSConn {
   bssl::UniquePtr<SSL> ssl;
   bssl::UniquePtr<BIO> network_bio;
@@ -125,6 +131,7 @@ struct ChromeTLSConn {
   std::string last_error;
   bool direct_read = false;
   bool direct_write = false;
+  DeferredReadStatus deferred_read_status = DeferredReadStatus::kNone;
 };
 
 struct DirectReadBioState {
@@ -1045,12 +1052,24 @@ int32_t chrome_tls_conn_read(uintptr_t conn_handle,
   if (!conn || !conn->ssl || !plain_out || cap <= 0) {
     return CHROME_TLS_ERR;
   }
+  if (conn->deferred_read_status == DeferredReadStatus::kEOF) {
+    return CHROME_TLS_OK;
+  }
+  if (conn->deferred_read_status == DeferredReadStatus::kError) {
+    return CHROME_TLS_ERR;
+  }
   ERR_clear_error();
   int n = SSL_read(conn->ssl.get(), plain_out, cap);
   if (n > 0) {
     return n;
   }
-  return MapSSLError(conn, n);
+  int32_t status = MapSSLError(conn, n);
+  if (status == CHROME_TLS_OK) {
+    conn->deferred_read_status = DeferredReadStatus::kEOF;
+  } else if (status == CHROME_TLS_ERR) {
+    conn->deferred_read_status = DeferredReadStatus::kError;
+  }
+  return status;
 }
 
 uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
@@ -1063,6 +1082,33 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
       (!wire_in && wire_len > 0) || wire_len < 0 || wire_len > 0xfffff ||
       !plain_out || plain_cap <= 0) {
     return static_cast<uint32_t>(CHROME_TLS_ERR);
+  }
+
+  auto pack_result = [&](int32_t result, uint32_t consumed) -> uint64_t {
+    uint64_t packed = static_cast<uint32_t>(result);
+    packed |= static_cast<uint64_t>(consumed) << 32;
+    DirectWriteBioState* direct_write = GetDirectWriteState(conn);
+    packed |= static_cast<uint64_t>(
+                  BIO_ctrl_pending(conn->network_bio.get()) > 0 ||
+                  (direct_write &&
+                   direct_write->pending_off < direct_write->pending.size()))
+              << 52;
+    packed |= static_cast<uint64_t>(!conn->pending_session.empty()) << 53;
+    DirectReadBioState* direct_read = GetDirectReadState(conn);
+    bool more_read_ready =
+        SSL_pending(conn->ssl.get()) > 0 ||
+        conn->deferred_read_status != DeferredReadStatus::kNone ||
+        (direct_read &&
+         direct_read->pending_off < direct_read->pending.size());
+    packed |= static_cast<uint64_t>(more_read_ready) << 54;
+    return packed;
+  };
+
+  if (conn->deferred_read_status == DeferredReadStatus::kEOF) {
+    return pack_result(CHROME_TLS_OK, 0);
+  }
+  if (conn->deferred_read_status == DeferredReadStatus::kError) {
+    return pack_result(CHROME_TLS_ERR, 0);
   }
 
   uint32_t consumed = 0;
@@ -1091,13 +1137,20 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
       if (plain_total < plain_cap &&
           (SSL_pending(conn->ssl.get()) > 0 ||
            BIO_ctrl_pending(conn->network_bio.get()) >= kReadBatchThreshold ||
-           (direct && direct->in_off < direct->in_len))) {
+           (direct && (direct->in_off < direct->in_len ||
+                       direct->pending_off < direct->pending.size())))) {
         continue;
       }
       break;
     }
+    int32_t status = MapSSLError(conn, n);
+    if (status == CHROME_TLS_OK) {
+      conn->deferred_read_status = DeferredReadStatus::kEOF;
+    } else if (status == CHROME_TLS_ERR) {
+      conn->deferred_read_status = DeferredReadStatus::kError;
+    }
     if (plain_total == 0) {
-      result = MapSSLError(conn, n);
+      result = status;
     }
     break;
   }
@@ -1109,16 +1162,7 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
     consumed = static_cast<uint32_t>(EndDirectInput(conn));
   }
 
-  uint64_t packed = static_cast<uint32_t>(result);
-  packed |= static_cast<uint64_t>(consumed) << 32;
-  DirectWriteBioState* direct = GetDirectWriteState(conn);
-  packed |= static_cast<uint64_t>(
-                BIO_ctrl_pending(conn->network_bio.get()) > 0 ||
-                (direct && direct->pending_off < direct->pending.size()))
-            << 52;
-  packed |= static_cast<uint64_t>(!conn->pending_session.empty()) << 53;
-  packed |= static_cast<uint64_t>(SSL_pending(conn->ssl.get()) > 0) << 54;
-  return packed;
+  return pack_result(result, consumed);
 }
 
 int32_t chrome_tls_conn_write(uintptr_t conn_handle,

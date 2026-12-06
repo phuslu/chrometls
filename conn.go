@@ -347,6 +347,11 @@ func (c *Conn) doHandshakeLocked() error {
 		switch ret {
 		case 1:
 			c.enableDirectIO()
+			// Server application data or post-handshake messages may have
+			// arrived in the same TCP segment as ServerFinished and been
+			// moved into BoringSSL's read BIO. Force the first Read to poll
+			// BoringSSL before blocking on rawConn.Read.
+			c.sslPlain = true
 			c.captureStateAfterHandshake()
 			return nil
 
@@ -451,6 +456,11 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 		}
 		for _, ic := range certs[1:] {
 			opts.Intermediates.AddCert(ic)
+		}
+		if !c.cfg.DisableTrustAnchorIDs && c.cfg.TrustAnchorIDs == nil {
+			for _, ic := range chromeTrustAnchorIntermediates() {
+				opts.Intermediates.AddCert(ic)
+			}
 		}
 		verifiedChains, err = certs[0].Verify(opts)
 		if err != nil {

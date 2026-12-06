@@ -766,3 +766,145 @@ func TestChromePingStatus(t *testing.T) {
 		t.Fatal("connection with reads before the last check was treated as alive")
 	}
 }
+
+func TestChromeLargeHeadersRespectMaxFrameSize(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	hugeVal := strings.Repeat("a", 30000)
+	serverErr := make(chan error, 1)
+	go func() {
+		defer close(serverErr)
+		serverRaw, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer serverRaw.Close()
+		preface := make([]byte, len(ClientPreface))
+		if _, err := io.ReadFull(serverRaw, preface); err != nil {
+			serverErr <- err
+			return
+		}
+		fr := NewFramer(serverRaw, serverRaw)
+		if _, err := fr.ReadFrame(); err != nil { // SETTINGS
+			serverErr <- err
+			return
+		}
+		if _, err := fr.ReadFrame(); err != nil { // WINDOW_UPDATE
+			serverErr <- err
+			return
+		}
+		// Advertise default SETTINGS_MAX_FRAME_SIZE = 16384.
+		if err := fr.WriteSettings(); err != nil {
+			serverErr <- err
+			return
+		}
+
+		var headerBlock bytes.Buffer
+		var streamID uint32
+		frameCount := 0
+		for {
+			var hdr [9]byte
+			if _, err := io.ReadFull(serverRaw, hdr[:]); err != nil {
+				serverErr <- err
+				return
+			}
+			payloadLen := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+			ftype := FrameType(hdr[3])
+			flags := Flags(hdr[4])
+			sid := binary.BigEndian.Uint32(hdr[5:9]) & (1<<31 - 1)
+			payload := make([]byte, payloadLen)
+			if _, err := io.ReadFull(serverRaw, payload); err != nil {
+				serverErr <- err
+				return
+			}
+			if ftype == FrameSettings {
+				continue
+			}
+			if payloadLen > chromeDefaultMaxFrameSize {
+				serverErr <- fmt.Errorf("frame %d (type=%v) payload len = %d, exceeds max frame size %d",
+					frameCount, ftype, payloadLen, chromeDefaultMaxFrameSize)
+				return
+			}
+			if frameCount == 0 {
+				if ftype != FrameHeaders {
+					serverErr <- fmt.Errorf("first request frame = %v, want HEADERS", ftype)
+					return
+				}
+				if !flags.Has(FlagHeadersPriority) {
+					serverErr <- fmt.Errorf("HEADERS missing PRIORITY flag")
+					return
+				}
+				streamID = sid
+				headerBlock.Write(payload[5:])
+			} else {
+				if ftype != FrameContinuation {
+					serverErr <- fmt.Errorf("frame %d = %v, want CONTINUATION", frameCount, ftype)
+					return
+				}
+				headerBlock.Write(payload)
+			}
+			frameCount++
+			if flags.Has(FlagHeadersEndHeaders) {
+				break
+			}
+		}
+		if frameCount < 2 {
+			serverErr <- fmt.Errorf("expected HEADERS + CONTINUATION split, got %d frames", frameCount)
+			return
+		}
+
+		var gotHuge string
+		dec := hpack.NewDecoder(64<<10, func(f hpack.HeaderField) {
+			if f.Name == "x-huge" {
+				gotHuge = f.Value
+			}
+		})
+		if _, err := dec.Write(headerBlock.Bytes()); err != nil {
+			serverErr <- err
+			return
+		}
+		if gotHuge != hugeVal {
+			serverErr <- fmt.Errorf("decoded x-huge len = %d, want %d", len(gotHuge), len(hugeVal))
+			return
+		}
+
+		var respBuf bytes.Buffer
+		enc := hpack.NewEncoder(&respBuf)
+		if err := enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"}); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- fr.WriteHeaders(HeadersFrameParam{
+			StreamID:      streamID,
+			BlockFragment: respBuf.Bytes(),
+			EndStream:     true,
+			EndHeaders:    true,
+		})
+	}()
+
+	tr := &Transport{
+		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", ln.Addr().String())
+		},
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Huge", hugeVal)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip failed: %v (serverErr=%v)", err, <-serverErr)
+	}
+	_ = resp.Body.Close()
+	tr.CloseIdleConnections()
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
