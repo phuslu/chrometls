@@ -8,9 +8,11 @@
 GLOBL ·bsslCall5XABI0(SB), NOPTR|RODATA, $8
 DATA ·bsslCall5XABI0(SB)/8, $bsslCall5X(SB)
 
-TEXT bsslCall5X(SB), NOSPLIT, $0
+TEXT bsslCall5X(SB), NOSPLIT|NOFRAME, $0
 	SUB  $STACK_SIZE, RSP
-	MOVD R0, 24(RSP)
+	STP  (R29, R30), 0(RSP)
+	MOVD RSP, R29
+	MOVD R0, 16(RSP)
 	MOVD R0, R9
 
 	MOVD bsslCall5Args_fn(R9), R10
@@ -22,8 +24,9 @@ TEXT bsslCall5X(SB), NOSPLIT, $0
 
 	BL   (R10)
 
-	MOVD 24(RSP), R2
-	ADD  $STACK_SIZE, RSP
+	MOVD 16(RSP), R2
 	MOVD R0, bsslCall5Args_r1(R2)
 	MOVD R1, bsslCall5Args_r2(R2)
+	LDP  0(RSP), (R29, R30)
+	ADD  $STACK_SIZE, RSP
 	RET

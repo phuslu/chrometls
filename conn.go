@@ -441,6 +441,9 @@ func (c *Conn) verifyPeerCertificates() ([]*x509.Certificate, [][]*x509.Certific
 		if echNameOverride != "" {
 			verifyName = echNameOverride
 		}
+		if verifyName == "" {
+			return certs, nil, alertBadCertificate, errors.New("chrometls: either ServerName or InsecureSkipVerify must be specified in Config")
+		}
 		opts := x509.VerifyOptions{
 			Roots:         c.cfg.RootCAs,
 			DNSName:       verifyName,
@@ -573,23 +576,14 @@ func (c *Conn) Read(p []byte) (int, error) {
 	}
 
 	for {
-		// SSL_read may queue post-handshake output and change the write key.
-		// Hold writeMu across the BoringSSL call and the corresponding network
-		// write so application data cannot overtake that output on the wire.
-		c.writeMu.Lock()
-		if c.werr != nil {
-			c.writeMu.Unlock()
-			return 0, c.werr
-		}
 		c.sslMu.Lock()
 		if c.closed || c.connHandle == 0 {
 			c.sslMu.Unlock()
-			c.writeMu.Unlock()
 			return 0, net.ErrClosed
 		}
 		var n int32
 		var sess []byte
-		var outBytes []byte
+		var needDrain bool
 		readBuf := p
 		useCache := len(p) < smallReadCacheCutoff
 		if useCache {
@@ -602,8 +596,8 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if c.lib.bsslSupportsConnReadIO() {
 			wireIn := c.rawInBuf[c.rawInOff:]
 			var consumed int32
-			var drain, sessionReady, sslPlain bool
-			n, consumed, drain, sessionReady, sslPlain = c.lib.bsslConnReadIO(c.connHandle, wireIn, readBuf)
+			var sessionReady, sslPlain bool
+			n, consumed, needDrain, sessionReady, sslPlain = c.lib.bsslConnReadIO(c.connHandle, wireIn, readBuf)
 			c.sslPlain = sslPlain
 			c.rawInOff += int(consumed)
 			if c.rawInOff >= len(c.rawInBuf) {
@@ -613,14 +607,11 @@ func (c *Conn) Read(p []byte) (int, error) {
 			if sessionReady {
 				sess = c.harvestSessionLocked()
 			}
-			if drain {
-				outBytes = c.drainBioLocked(nil)
-			}
 		} else {
 			c.feedBufferedLocked()
 			n = c.lib.bsslConnRead(c.connHandle, readBuf)
 			sess = c.harvestSessionLocked()
-			outBytes = c.drainBioLocked(nil)
+			needDrain = c.lib.bsslConnBioPending(c.connHandle) > 0
 		}
 		var lastErr string
 		if n == bsslErrFatal {
@@ -628,17 +619,14 @@ func (c *Conn) Read(p []byte) (int, error) {
 		}
 		c.sslMu.Unlock()
 
-		// Flush any post-handshake responses (e.g. KeyUpdate ACK or TLS alerts).
-		if len(outBytes) > 0 {
-			if err := writeFull(c.rawConn, outBytes); err != nil {
-				c.werr = permanentWriteError(err)
-			}
-		}
-		werr := c.werr
-		c.writeMu.Unlock()
 		c.storeSession(sess, c.sessionIsSingleUse())
-		if werr != nil && n <= 0 {
-			return 0, werr
+
+		// Flush any control records (e.g. TLS alerts or WANT_WRITE responses)
+		// without blocking Read on an active full-duplex Write.
+		if needDrain || n == bsslWantWrite {
+			if werr := c.flushReadOutput(n == bsslWantWrite); werr != nil && n == bsslWantWrite {
+				return 0, werr
+			}
 		}
 
 		if n > 0 {
@@ -808,6 +796,33 @@ func (c *Conn) Close() error {
 		_ = writeFull(c.rawConn, outBytes)
 	}
 	return c.rawConn.Close()
+}
+
+// flushReadOutput flushes TLS control records queued by SSL_read while
+// preserving strict ciphertext ordering on rawConn. When blocking is false,
+// TryLock avoids deadlocking Read behind an active full-duplex Write; any
+// unflushed control records stay buffered in BoringSSL's write BIO and are
+// flushed ahead of the next Write or Close.
+func (c *Conn) flushReadOutput(blocking bool) error {
+	if blocking {
+		c.writeMu.Lock()
+	} else if !c.writeMu.TryLock() {
+		return nil
+	}
+	defer c.writeMu.Unlock()
+	if c.werr != nil {
+		return c.werr
+	}
+	wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
+	defer wireBufPool.Put(wireBufPtr)
+	if err := c.drainPendingWire(wireBufPtr[:]); err != nil {
+		if !errors.Is(err, net.ErrClosed) {
+			c.werr = permanentWriteError(err)
+			return c.werr
+		}
+		return err
+	}
+	return nil
 }
 
 // drainPendingWire flushes ciphertext left in the network BIO after the native
