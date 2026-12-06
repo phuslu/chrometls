@@ -230,9 +230,9 @@ header fit in one TLS record, matching Chromium's `kMaxSpdyFrameChunkSize`.
 `DefaultRequestPriority` exposes the transport-wide RFC 7540 priority; its zero
 value keeps Chromium's `LOWEST`, while per-request `RequestOptions.Priority`
 takes precedence. Regular CONNECT requests use `DefaultConnectUserAgent`, which
-defaults to a Chrome 154 user agent for the current platform. Set an explicit
+defaults to a Chrome 158 user agent for the current platform. Set an explicit
 empty `User-Agent` header on the request to omit it. In Chrome fingerprint
-mode, POST and CONNECT receive Chromium 154 navigation defaults for
+mode, POST and CONNECT receive Chromium 158 navigation defaults for
 `Sec-CH-UA*`, `Sec-Fetch-*`, `Accept`, `Accept-Language`,
 `Upgrade-Insecure-Requests`, and `Priority`; CONNECT deliberately mirrors POST.
 GET receives the low-entropy client hints and `Accept-Language` without
@@ -243,7 +243,7 @@ language default, and explicit request values take precedence.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
 `github.com/phuslu/chrometls/http2`. Its client transport uses the pinned
-Chromium 154 HTTP/2 fingerprint by default. Set
+Chromium 158 HTTP/2 fingerprint by default. Set
 `DisableChromeFingerprint: true` to restore legacy Go wire behavior.
 
 The fork also supports explicitly batching flow-control updates to reduce tiny
@@ -351,7 +351,7 @@ Common `Config` fields:
 
 Chrome-specific options include post-quantum key exchange, ALPS, ECH GREASE,
 extension permutation, trust anchor IDs, and TLS 1.3-only mode. By default,
-the requested Trust Anchor IDs are generated from the Chromium 154 compiled-in
+the requested Trust Anchor IDs are generated from the Chromium 158 compiled-in
 Chrome Root Store. Set `DisableTrustAnchorIDs` to omit the extension.
 
 `NewLRUClientSessionCache` follows Chromium's cache semantics: it retains two
@@ -413,7 +413,7 @@ downloading the Chromium `net/` audit files).
 Windows DLLs embed a standard `VERSIONINFO` resource containing the four-part
 file/product version, product name, file description, and copyright. Darwin
 dylibs set `LC_ID_DYLIB` `current_version` to the stable Chromium major/minor
-line (for example, `154.0.0`); Mach-O cannot represent the 8037 build component
+line (for example, `158.0.0`); Mach-O cannot represent the 8127 build component
 in that load command. A standalone dylib has no standard Product Name or
 Copyright slot, so those fields are only embedded in the Windows resource.
 

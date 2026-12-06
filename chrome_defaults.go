@@ -1,7 +1,7 @@
 package chrometls
 
 // chromeTrustAnchorIDs is the encoded TLS Requested Trust Anchor IDs list from
-// Chromium 154's compiled-in Chrome Root Store (root_store version 39). Each
+// Chromium 158's compiled-in Chrome Root Store (root_store version 43). Each
 // ID is length-prefixed and the list is lexicographically sorted, matching
 // net::x509_util::EncodeTlsRequestedTrustAnchorIDList.
 var chromeTrustAnchorIDs = []byte{

@@ -29,8 +29,8 @@
 // the ClientHello wire shape.
 //
 // Last audited snapshot:
-//   Chromium   154.0.8037.49
-//   BoringSSL  ac39ea6853833c1f18fd23614091d11855e71752
+//   Chromium   158.0.8127.108
+//   BoringSSL  ea9f3a34c3977144c45d272be81842fd891a0bdb
 //   Brotli     cfa184a997ac19454d5a3ae97f6d600aac2445a6
 //
 // Before accepting a Chromium/BoringSSL update, re-audit these compatibility
@@ -40,7 +40,7 @@
 //      net/socket/ssl_client_socket_impl.cc.
 //   2. SSLContextConfig defaults in
 //      net/ssl/ssl_config_service.cc and the feature defaults
-//      for kAlpsForHttp2, kTlsGreaseSigalgs, kUseNewAlpsCodepointHttp2, and
+//      for kAlpsForHttp2, kUseNewAlpsCodepointHttp2, and
 //      kTLSTrustAnchorIDs in net/base/features.cc.
 //   3. The empty HTTP/2 ALPS settings in
 //      net/http/http_network_session.cc.
@@ -496,9 +496,8 @@ uintptr_t chrome_tls_ctx_new(void) {
   // SSLClientSocketImpl::SSLContext::SSLContext() in
   // chromium/src/net/socket/ssl_client_socket_impl.cc and
   // ConfigureCertificateCompression() in
-  // chromium/src/net/ssl/cert_compression.cc, using Chromium 154 defaults.
+  // chromium/src/net/ssl/cert_compression.cc, using Chromium 158 defaults.
   SSL_CTX_set_grease_enabled(ctx->ssl_ctx.get(), 1);
-  SSL_CTX_set_grease_sigalgs_enabled(ctx->ssl_ctx.get(), 1);
   SSL_CTX_set_reverify_on_resume(ctx->ssl_ctx.get(), 1);
   SSL_CTX_set_session_cache_mode(
       ctx->ssl_ctx.get(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);

@@ -66,7 +66,7 @@ type Config struct {
 	ECHConfigList []byte
 
 	// TrustAnchorIDs overrides the encoded TLS Requested Trust Anchor IDs list.
-	// A nil value uses the Chrome 154 compiled-in root store defaults. Use an
+	// A nil value uses the Chrome 158 compiled-in root store defaults. Use an
 	// empty non-nil slice or DisableTrustAnchorIDs to omit the extension.
 	TrustAnchorIDs []byte
 

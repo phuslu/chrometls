@@ -13,9 +13,9 @@ import (
 
 // ChromeFingerprintVersion is the Chromium version whose HTTP/2 wire behavior
 // is implemented by the default client profile.
-const ChromeFingerprintVersion = "154.0.8037.49"
+const ChromeFingerprintVersion = "158.0.8127.108"
 
-const chromeUserAgentVersion = "154.0.0.0"
+const chromeUserAgentVersion = "158.0.0.0"
 
 const chromeDefaultAcceptLanguage = "en-US,en;q=0.9"
 
@@ -27,7 +27,7 @@ func defaultChromeUserAgent() string {
 	case "windows":
 		platform = "Windows NT 10.0; Win64; x64"
 	default:
-		// Mirror Chromium 154's GetUnifiedPlatform(): all desktop Linux
+		// Mirror Chromium 158's GetUnifiedPlatform(): all desktop Linux
 		// builds freeze the reduced User-Agent platform token to x86_64.
 		platform = "X11; Linux x86_64"
 	}
@@ -52,7 +52,7 @@ func chromeNavigationPlatform() string {
 
 func chromeHeaderValues(navigation bool, acceptLanguage string) map[string]string {
 	values := map[string]string{
-		"sec-ch-ua":        `"Not A(Brand";v="99", "Chromium";v="154"`,
+		"sec-ch-ua":        `"Not A(Brand";v="99", "Chromium";v="158"`,
 		"sec-ch-ua-mobile": "?0",
 	}
 	values["sec-ch-ua-platform"] = `"` + chromeNavigationPlatform() + `"`
@@ -77,7 +77,7 @@ func chromeNavigationHeaderValues() map[string]string {
 
 // ChromeNavigationHeaders returns a copy of the low-entropy client hints,
 // navigation fetch metadata, Accept, and Priority values sent by a Chromium
-// 154 top-level navigation. It also includes the default Accept-Language and
+// 158 top-level navigation. It also includes the default Accept-Language and
 // Upgrade-Insecure-Requests values. Explicit request headers take precedence
 // when this preset is merged into a request.
 //
@@ -92,7 +92,7 @@ func ChromeNavigationHeaders() http.Header {
 	return headers
 }
 
-// Chromium 154.0.8037.49 HTTP/2 defaults.
+// Chromium 158.0.8127.108 HTTP/2 defaults.
 const (
 	chromeHeaderTableSize           = 64 << 10
 	chromeMaxEncoderHeaderTableSize = 1 << 20

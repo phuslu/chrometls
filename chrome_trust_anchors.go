@@ -7,8 +7,8 @@ import (
 )
 
 // chromeTrustAnchorIntermediateDERBase64 contains the 15 intermediate CA
-// certificates advertised in chromeTrustAnchorIDs from Chromium 154's
-// compiled-in Chrome Root Store (root_store version 39, additional_certs with
+// certificates advertised in chromeTrustAnchorIDs from Chromium 158's
+// compiled-in Chrome Root Store (root_store version 43, additional_certs with
 // tls_trust_anchor: true).
 //
 // Servers honoring the TLS trust_anchors extension may omit these

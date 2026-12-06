@@ -23,7 +23,7 @@ func TestHTTP2ConnectFullDuplex(t *testing.T) {
 			http.Error(w, "expected HTTP/2 CONNECT", http.StatusBadRequest)
 			return
 		}
-		if !strings.Contains(r.UserAgent(), "Chrome/154.0.0.0") {
+		if !strings.Contains(r.UserAgent(), "Chrome/158.0.0.0") {
 			http.Error(w, "expected Chrome CONNECT user agent", http.StatusBadRequest)
 			return
 		}

@@ -262,7 +262,7 @@ func TestChromeCustomRequestHeaderOrder(t *testing.T) {
 func TestChromeNavigationHeaders(t *testing.T) {
 	got := ChromeNavigationHeaders()
 	want := map[string]string{
-		"Sec-Ch-Ua":                 `"Not A(Brand";v="99", "Chromium";v="154"`,
+		"Sec-Ch-Ua":                 `"Not A(Brand";v="99", "Chromium";v="158"`,
 		"Sec-Ch-Ua-Mobile":          "?0",
 		"Sec-Ch-Ua-Platform":        `"` + chromeNavigationPlatform() + `"`,
 		"Upgrade-Insecure-Requests": "1",
@@ -313,7 +313,7 @@ func TestChromeDefaultNavigationHeaders(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := make(http.Header)
-			want.Set("Sec-Ch-Ua", `"Not A(Brand";v="99", "Chromium";v="154"`)
+			want.Set("Sec-Ch-Ua", `"Not A(Brand";v="99", "Chromium";v="158"`)
 			want.Set("Sec-Ch-Ua-Mobile", "?0")
 			want.Set("Sec-Ch-Ua-Platform", `"`+chromeNavigationPlatform()+`"`)
 			want.Set("Accept-Language", "en-US,en;q=0.9")
@@ -652,8 +652,8 @@ func TestChromeConnectDefaultUserAgent(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := headers["user-agent"]; len(got) != 1 || !strings.Contains(got[0], "Chrome/154.0.0.0") {
-		t.Fatalf("CONNECT user-agent = %q, want Chrome 154", got)
+	if got := headers["user-agent"]; len(got) != 1 || !strings.Contains(got[0], "Chrome/158.0.0.0") {
+		t.Fatalf("CONNECT user-agent = %q, want Chrome 158", got)
 	}
 	if got := headers["accept-encoding"]; len(got) != 0 {
 		t.Fatalf("CONNECT accept-encoding = %q, want none", got)
@@ -688,14 +688,14 @@ func TestChromeConnectCustomUserAgent(t *testing.T) {
 	}
 
 	var userAgent string
-	if _, err := encodeRequestHeaders(req, false, 0, true, "Chrome/154 custom", func(name, value string) {
+	if _, err := encodeRequestHeaders(req, false, 0, true, "Chrome/158 custom", func(name, value string) {
 		if name == "user-agent" {
 			userAgent = value
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := userAgent, "Chrome/154 custom"; got != want {
+	if got, want := userAgent, "Chrome/158 custom"; got != want {
 		t.Fatalf("CONNECT user-agent = %q, want %q", got, want)
 	}
 }
@@ -704,7 +704,7 @@ func TestChromeConnectPreservesExplicitUserAgent(t *testing.T) {
 	req := &http.Request{
 		Method: "CONNECT",
 		URL:    &url.URL{Host: "example.com:443"},
-		Header: http.Header{"User-Agent": {"Chrome/154.0.0.0"}},
+		Header: http.Header{"User-Agent": {"Chrome/158.0.0.0"}},
 	}
 
 	var userAgent string
@@ -715,7 +715,7 @@ func TestChromeConnectPreservesExplicitUserAgent(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := userAgent, "Chrome/154.0.0.0"; got != want {
+	if got, want := userAgent, "Chrome/158.0.0.0"; got != want {
 		t.Fatalf("CONNECT user-agent = %q, want %q", got, want)
 	}
 }
@@ -1258,8 +1258,8 @@ func TestChromeRegularGETDefaultUserAgent(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(chromeUA, "Chrome/154.0.0.0") {
-		t.Fatalf("Chrome GET user-agent = %q, want Chrome 154", chromeUA)
+	if !strings.Contains(chromeUA, "Chrome/158.0.0.0") {
+		t.Fatalf("Chrome GET user-agent = %q, want Chrome 158", chromeUA)
 	}
 	if strings.Contains(chromeUA, "aarch64") || strings.Contains(chromeUA, "Linux arm") {
 		t.Fatalf("Chrome user-agent did not freeze Linux platform token: %q", chromeUA)

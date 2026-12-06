@@ -23,7 +23,7 @@ type Dialer struct {
 	// If nil, a zero-value net.Dialer is used.
 	NetDialer *net.Dialer
 
-	// Config specifies the Chrome TLS parameters. If nil, default Chrome 154
+	// Config specifies the Chrome TLS parameters. If nil, default Chrome 158
 	// parameters are used.
 	Config *Config
 

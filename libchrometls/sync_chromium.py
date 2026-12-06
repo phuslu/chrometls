@@ -6,16 +6,16 @@ Examples:
   python3 libchrometls/sync_chromium.py --latest-stable --check
 
   # Inspect a specific Chromium release tag:
-  python3 libchrometls/sync_chromium.py 154.0.8037.49 --check
+  python3 libchrometls/sync_chromium.py 158.0.8127.108 --check
 
   # Update CHROMIUM_VERSION, boringssl/brotli submodules, and trust anchors:
-  python3 libchrometls/sync_chromium.py 155.0.xxxx.xx --apply
+  python3 libchrometls/sync_chromium.py 158.0.8127.108 --apply
 
   # Regenerate chrome_defaults.go and chrome_trust_anchors.go for current version:
   python3 libchrometls/sync_chromium.py --regen-trust-anchors
 
   # Show unified diffs of Chromium TLS audit files between current and target:
-  python3 libchrometls/sync_chromium.py 155.0.xxxx.xx --diff-audit
+  python3 libchrometls/sync_chromium.py 158.0.8127.108 --diff-audit
 """
 
 from __future__ import annotations
@@ -455,7 +455,7 @@ def main() -> int:
     parser.add_argument(
         "version",
         nargs="?",
-        help="Chromium release tag (e.g. 154.0.8037.49). Defaults to CHROMIUM_VERSION.",
+        help="Chromium release tag (e.g. 158.0.8127.108). Defaults to CHROMIUM_VERSION.",
     )
     parser.add_argument(
         "--latest-stable",

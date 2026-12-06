@@ -48,7 +48,7 @@ func ConfigureTransports(t1 *http.Transport) (*Transport, error) {
 type Transport struct {
 	// DisableChromeFingerprint restores the stock Go HTTP/2 wire behavior.
 	// By default the client uses the HTTP/2 profile of Chromium
-	// 154.0.8037.49: sorted initial SETTINGS, 6 MiB stream and 15 MiB
+	// 158.0.8127.108: sorted initial SETTINGS, 6 MiB stream and 15 MiB
 	// connection receive windows, Chromium pseudo-header ordering, ordered
 	// request headers, navigation header values, HPACK indexing, and RFC 7540
 	// priority in HEADERS.
@@ -74,7 +74,7 @@ type Transport struct {
 	ExperimentalDataPadding *DataPaddingPolicy
 
 	// DefaultConnectUserAgent is sent on regular CONNECT requests when the
-	// caller does not set User-Agent. An empty value selects the Chrome 154
+	// caller does not set User-Agent. An empty value selects the Chrome 158
 	// user agent for the current platform. Set User-Agent to an explicit empty
 	// value on a request to omit the header. This field applies only when
 	// Chrome fingerprinting is enabled.

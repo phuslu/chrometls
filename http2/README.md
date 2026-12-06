@@ -73,7 +73,7 @@ the Chrome fingerprint. A wrapped `http.Transport` continues to use its
 
 ## Chrome HTTP/2 fingerprint
 
-The client Transport uses the stock Chromium 154.0.8037.49 HTTP/2 profile by
+The client Transport uses the stock Chromium 158.0.8127.108 HTTP/2 profile by
 default. The implemented wire behavior includes:
 
 1. Sorted initial SETTINGS with protocol defaults omitted.
@@ -125,7 +125,7 @@ The zero value of `DefaultRequestPriority` selects Chromium's
 `RequestPriorityLowest`. Setting HIGHEST changes the fingerprint and is not the
 Chromium default.
 
-Regular CONNECT requests receive a platform-specific Chrome 154 user agent by
+Regular CONNECT requests receive a platform-specific Chrome 158 user agent by
 default. `Transport.DefaultConnectUserAgent` overrides it; an explicit empty
 `User-Agent` header disables it for one request.
 
@@ -134,7 +134,7 @@ All requests receive Chromium's low-entropy client hints and a default
 `Transport.DefaultAcceptLanguage` changes the language value; an explicit empty
 `Accept-Language` header disables it for one request.
 
-POST and CONNECT requests also receive the Chromium 154 navigation values below.
+POST and CONNECT requests also receive the Chromium 158 navigation values below.
 CONNECT deliberately uses the same regular-header profile as POST so tunnel
 traffic has a POST-like header set. GET and other methods do not infer a
 navigation context from the method alone. For a top-level GET navigation, set
@@ -143,7 +143,7 @@ navigation context from the method alone. For a top-level GET navigation, set
 
 | Header | Value |
 |---|---|
-| `Sec-CH-UA` | `"Not A(Brand";v="99", "Chromium";v="154"` |
+| `Sec-CH-UA` | `"Not A(Brand";v="99", "Chromium";v="158"` |
 | `Sec-CH-UA-Mobile` | `?0` |
 | `Sec-CH-UA-Platform` | `"Linux"`, `"macOS"`, or `"Windows"` |
 | `Accept-Language` | `en-US,en;q=0.9` |
