@@ -80,6 +80,13 @@ type Transport struct {
 	// Chrome fingerprinting is enabled.
 	DefaultConnectUserAgent string
 
+	// DefaultAcceptLanguage is sent when the caller does not set
+	// Accept-Language. An empty value selects the Chrome fingerprint default,
+	// en-US,en;q=0.9. Set Accept-Language to an explicit empty value on a
+	// request to omit the header. This field applies only when Chrome
+	// fingerprinting is enabled.
+	DefaultAcceptLanguage string
+
 	// DialTLSContext specifies an optional dial function with context for
 	// creating TLS connections for requests.
 	//

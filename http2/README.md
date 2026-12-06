@@ -85,8 +85,10 @@ default. The implemented wire behavior includes:
 6. Chromium-compatible RFC 7540 priority data in initial HEADERS frames and the
    associated dependency tree.
 7. Chromium's 10 second idle preface PING before subsequent HEADERS or DATA.
-8. Chromium navigation values for low-entropy client hints, fetch metadata,
-   `Accept`, and `Priority` on GET, POST, and CONNECT requests.
+8. Chromium low-entropy client hints and configurable `Accept-Language` on
+   requests, plus navigation fetch metadata, `Accept`, `Priority`, and
+   `Upgrade-Insecure-Requests` on POST, CONNECT, and explicitly marked
+   navigation requests.
 
 The pinned values are:
 
@@ -127,15 +129,25 @@ Regular CONNECT requests receive a platform-specific Chrome 154 user agent by
 default. `Transport.DefaultConnectUserAgent` overrides it; an explicit empty
 `User-Agent` header disables it for one request.
 
-Regular GET, POST, and CONNECT requests also receive Chromium 154's low-entropy
-client hints, navigation fetch metadata, `Accept`, and `Priority` values when
-the caller did not provide those headers:
+All requests receive Chromium's low-entropy client hints and a default
+`Accept-Language` when the caller did not provide those headers.
+`Transport.DefaultAcceptLanguage` changes the language value; an explicit empty
+`Accept-Language` header disables it for one request.
+
+POST and CONNECT requests also receive the Chromium 154 navigation values below.
+CONNECT deliberately uses the same regular-header profile as POST so tunnel
+traffic has a POST-like header set. GET and other methods do not infer a
+navigation context from the method alone. For a top-level GET navigation, set
+`RequestOptions.ChromeProfile` to `ChromeRequestProfileNavigation` or merge
+`ChromeNavigationHeaders()` into the request.
 
 | Header | Value |
 |---|---|
 | `Sec-CH-UA` | `"Not A(Brand";v="99", "Chromium";v="154"` |
 | `Sec-CH-UA-Mobile` | `?0` |
 | `Sec-CH-UA-Platform` | `"Linux"`, `"macOS"`, or `"Windows"` |
+| `Accept-Language` | `en-US,en;q=0.9` |
+| `Upgrade-Insecure-Requests` | `1` |
 | `Sec-Fetch-Site` | `none` |
 | `Sec-Fetch-Mode` | `navigate` |
 | `Sec-Fetch-User` | `?1` |
@@ -162,7 +174,8 @@ ctx := http2.WithRequestOptions(req.Context(), http2.RequestOptions{
 		"accept-language",
 		"cookie",
 	},
-	Priority: http2.RequestPriorityHighest,
+	Priority:       http2.RequestPriorityHighest,
+	ChromeProfile: http2.ChromeRequestProfileNavigation,
 })
 req = req.WithContext(ctx)
 ```

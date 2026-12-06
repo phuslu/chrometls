@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -186,6 +187,9 @@ func TestChromeRequestHeaderOrder(t *testing.T) {
 			"X-Test":          {"value"},
 		},
 	}
+	req = req.WithContext(WithRequestOptions(context.Background(), RequestOptions{
+		ChromeProfile: ChromeRequestProfileNavigation,
+	}))
 
 	var names []string
 	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, _ string) {
@@ -201,6 +205,7 @@ func TestChromeRequestHeaderOrder(t *testing.T) {
 		"sec-ch-ua",
 		"sec-ch-ua-mobile",
 		"sec-ch-ua-platform",
+		"upgrade-insecure-requests",
 		"user-agent",
 		"accept",
 		"sec-fetch-site",
@@ -244,14 +249,10 @@ func TestChromeCustomRequestHeaderOrder(t *testing.T) {
 		"x-test",
 		"user-agent",
 		"accept",
-		"priority",
+		"accept-language",
 		"sec-ch-ua",
 		"sec-ch-ua-mobile",
 		"sec-ch-ua-platform",
-		"sec-fetch-dest",
-		"sec-fetch-mode",
-		"sec-fetch-site",
-		"sec-fetch-user",
 	}
 	if !slices.Equal(names, want) {
 		t.Fatalf("header order = %v, want %v", names, want)
@@ -261,15 +262,17 @@ func TestChromeCustomRequestHeaderOrder(t *testing.T) {
 func TestChromeNavigationHeaders(t *testing.T) {
 	got := ChromeNavigationHeaders()
 	want := map[string]string{
-		"Sec-Ch-Ua":          `"Not A(Brand";v="99", "Chromium";v="154"`,
-		"Sec-Ch-Ua-Mobile":   "?0",
-		"Sec-Ch-Ua-Platform": `"` + chromeNavigationPlatform() + `"`,
-		"Sec-Fetch-Site":     "none",
-		"Sec-Fetch-Mode":     "navigate",
-		"Sec-Fetch-User":     "?1",
-		"Sec-Fetch-Dest":     "document",
-		"Accept":             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-		"Priority":           "u=0, i",
+		"Sec-Ch-Ua":                 `"Not A(Brand";v="99", "Chromium";v="154"`,
+		"Sec-Ch-Ua-Mobile":          "?0",
+		"Sec-Ch-Ua-Platform":        `"` + chromeNavigationPlatform() + `"`,
+		"Upgrade-Insecure-Requests": "1",
+		"Sec-Fetch-Site":            "none",
+		"Sec-Fetch-Mode":            "navigate",
+		"Sec-Fetch-User":            "?1",
+		"Sec-Fetch-Dest":            "document",
+		"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+		"Accept-Language":           "en-US,en;q=0.9",
+		"Priority":                  "u=0, i",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("navigation header count = %d, want %d: %v", len(got), len(want), got)
@@ -287,10 +290,18 @@ func TestChromeNavigationHeaders(t *testing.T) {
 }
 
 func TestChromeDefaultNavigationHeaders(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodConnect} {
-		t.Run(method, func(t *testing.T) {
+	tests := []struct {
+		method     string
+		navigation bool
+	}{
+		{method: http.MethodGet},
+		{method: http.MethodPost, navigation: true},
+		{method: http.MethodConnect, navigation: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
 			req := &http.Request{
-				Method: method,
+				Method: tt.method,
 				URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
 				Header: http.Header{},
 			}
@@ -301,15 +312,91 @@ func TestChromeDefaultNavigationHeaders(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			for name, values := range ChromeNavigationHeaders() {
+			want := make(http.Header)
+			want.Set("Sec-Ch-Ua", `"Not A(Brand";v="99", "Chromium";v="154"`)
+			want.Set("Sec-Ch-Ua-Mobile", "?0")
+			want.Set("Sec-Ch-Ua-Platform", `"`+chromeNavigationPlatform()+`"`)
+			want.Set("Accept-Language", "en-US,en;q=0.9")
+			if tt.navigation {
+				for name, values := range ChromeNavigationHeaders() {
+					want[name] = values
+				}
+			}
+			for name, values := range want {
 				if got := headers.Values(name); !slices.Equal(got, values) {
 					t.Errorf("%s = %q, want %q", name, got, values)
+				}
+			}
+			for _, name := range []string{
+				"upgrade-insecure-requests",
+				"sec-fetch-site",
+				"sec-fetch-mode",
+				"sec-fetch-user",
+				"sec-fetch-dest",
+				"accept",
+				"priority",
+			} {
+				has := headers.Get(name) != ""
+				if has != tt.navigation {
+					t.Errorf("%s presence = %v, want navigation %v", name, has, tt.navigation)
 				}
 			}
 			if len(req.Header) != 0 {
 				t.Fatalf("request headers were mutated: %v", req.Header)
 			}
 		})
+	}
+}
+
+func TestChromeConnectNavigationHeadersMatchPost(t *testing.T) {
+	encode := func(method string) http.Header {
+		req := &http.Request{
+			Method: method,
+			URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+			Header: http.Header{},
+		}
+		headers := make(http.Header)
+		if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
+			if !strings.HasPrefix(name, ":") && name != "content-length" {
+				headers.Add(name, value)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return headers
+	}
+
+	post := encode(http.MethodPost)
+	connect := encode(http.MethodConnect)
+	if !reflect.DeepEqual(connect, post) {
+		t.Fatalf("CONNECT navigation headers = %v, want POST navigation headers %v", connect, post)
+	}
+}
+
+func TestChromeAcceptLanguage(t *testing.T) {
+	encode := func(header http.Header, custom string) http.Header {
+		req := &http.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+			Header: header,
+		}
+		headers := make(http.Header)
+		if _, err := encodeRequestHeadersWithAcceptLanguage(req, false, 0, true, defaultChromeConnectUserAgent(), custom, func(name, value string) {
+			headers.Add(name, value)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return headers
+	}
+
+	if got, want := encode(nil, "fr-FR,fr;q=0.9").Get("accept-language"), "fr-FR,fr;q=0.9"; got != want {
+		t.Fatalf("custom Accept-Language = %q, want %q", got, want)
+	}
+	if got, want := encode(http.Header{"Accept-Language": {"ja-JP"}}, "fr-FR,fr;q=0.9").Get("accept-language"), "ja-JP"; got != want {
+		t.Fatalf("explicit Accept-Language = %q, want %q", got, want)
+	}
+	if got := encode(http.Header{"Accept-Language": {""}}, "fr-FR,fr;q=0.9").Get("accept-language"); got != "" {
+		t.Fatalf("disabled Accept-Language = %q, want omitted", got)
 	}
 }
 
@@ -325,6 +412,9 @@ func TestChromeNavigationHeaderOverrides(t *testing.T) {
 			"X-Not-Navigation": {"preserved"},
 		},
 	}
+	req = req.WithContext(WithRequestOptions(context.Background(), RequestOptions{
+		ChromeProfile: ChromeRequestProfileNavigation,
+	}))
 
 	headers := make(http.Header)
 	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
@@ -333,15 +423,17 @@ func TestChromeNavigationHeaderOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]string{
-		"accept":             "application/json",
-		"sec-fetch-site":     "same-origin",
-		"sec-fetch-mode":     "cors",
-		"sec-fetch-dest":     "empty",
-		"x-not-navigation":   "preserved",
-		"sec-ch-ua-mobile":   "?0",
-		"sec-fetch-user":     "?1",
-		"priority":           "u=0, i",
-		"sec-ch-ua-platform": `"` + chromeNavigationPlatform() + `"`,
+		"upgrade-insecure-requests": "1",
+		"accept":                    "application/json",
+		"sec-fetch-site":            "same-origin",
+		"sec-fetch-mode":            "cors",
+		"sec-fetch-dest":            "empty",
+		"x-not-navigation":          "preserved",
+		"sec-ch-ua-mobile":          "?0",
+		"sec-fetch-user":            "?1",
+		"priority":                  "u=0, i",
+		"sec-ch-ua-platform":        `"` + chromeNavigationPlatform() + `"`,
+		"accept-language":           "en-US,en;q=0.9",
 	} {
 		if got := headers.Get(name); got != value {
 			t.Errorf("%s = %q, want %q", name, got, value)
@@ -349,13 +441,21 @@ func TestChromeNavigationHeaderOverrides(t *testing.T) {
 	}
 }
 
-func TestChromeNavigationHeadersOnlyForSupportedMethods(t *testing.T) {
+func TestChromeNavigationHeadersProfile(t *testing.T) {
 	tests := []struct {
-		name   string
-		method string
-		chrome bool
+		name       string
+		method     string
+		chrome     bool
+		profile    ChromeRequestProfile
+		navigation bool
 	}{
-		{name: "HEAD", method: http.MethodHead, chrome: true},
+		{name: "HEAD default", method: http.MethodHead, chrome: true},
+		{name: "GET default", method: http.MethodGet, chrome: true},
+		{name: "GET navigation", method: http.MethodGet, chrome: true, profile: ChromeRequestProfileNavigation, navigation: true},
+		{name: "POST default", method: http.MethodPost, chrome: true, navigation: true},
+		{name: "POST disabled", method: http.MethodPost, chrome: true, profile: ChromeRequestProfileNone},
+		{name: "CONNECT default", method: http.MethodConnect, chrome: true, navigation: true},
+		{name: "CONNECT disabled", method: http.MethodConnect, chrome: true, profile: ChromeRequestProfileNone},
 		{name: "legacy GET", method: http.MethodGet, chrome: false},
 		{name: "legacy POST", method: http.MethodPost, chrome: false},
 		{name: "legacy CONNECT", method: http.MethodConnect, chrome: false},
@@ -367,6 +467,9 @@ func TestChromeNavigationHeadersOnlyForSupportedMethods(t *testing.T) {
 				URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
 				Header: http.Header{},
 			}
+			req = req.WithContext(WithRequestOptions(context.Background(), RequestOptions{
+				ChromeProfile: tt.profile,
+			}))
 			var found bool
 			if _, err := encodeRequestHeaders(req, false, 0, tt.chrome, defaultChromeConnectUserAgent(), func(name, _ string) {
 				if name == "sec-fetch-site" {
@@ -375,8 +478,8 @@ func TestChromeNavigationHeadersOnlyForSupportedMethods(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if found {
-				t.Fatal("non-navigation request unexpectedly received sec-fetch-site")
+			if found != tt.navigation {
+				t.Fatalf("sec-fetch-site presence = %v, want %v", found, tt.navigation)
 			}
 		})
 	}
@@ -405,6 +508,7 @@ func TestChromeGeneratedHeaderOrder(t *testing.T) {
 		"sec-ch-ua",
 		"sec-ch-ua-mobile",
 		"sec-ch-ua-platform",
+		"upgrade-insecure-requests",
 		"user-agent",
 		"accept",
 		"sec-fetch-site",
@@ -412,6 +516,7 @@ func TestChromeGeneratedHeaderOrder(t *testing.T) {
 		"sec-fetch-user",
 		"sec-fetch-dest",
 		"accept-encoding",
+		"accept-language",
 		"priority",
 		"content-length",
 	}
@@ -439,12 +544,14 @@ func TestChromeConnectPseudoHeaderOrder(t *testing.T) {
 		"sec-ch-ua",
 		"sec-ch-ua-mobile",
 		"sec-ch-ua-platform",
+		"upgrade-insecure-requests",
 		"user-agent",
 		"accept",
 		"sec-fetch-site",
 		"sec-fetch-mode",
 		"sec-fetch-user",
 		"sec-fetch-dest",
+		"accept-language",
 		"priority",
 	}
 	if !slices.Equal(names, want) {
@@ -477,12 +584,14 @@ func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 		"sec-ch-ua",
 		"sec-ch-ua-mobile",
 		"sec-ch-ua-platform",
+		"upgrade-insecure-requests",
 		"user-agent",
 		"accept",
 		"sec-fetch-site",
 		"sec-fetch-mode",
 		"sec-fetch-user",
 		"sec-fetch-dest",
+		"accept-language",
 		"priority",
 	}
 	if !slices.Equal(names, want) {
@@ -515,12 +624,14 @@ func TestChromeWebSocketConnectPseudoHeaderOrder(t *testing.T) {
 		"sec-ch-ua",
 		"sec-ch-ua-mobile",
 		"sec-ch-ua-platform",
+		"upgrade-insecure-requests",
 		"user-agent",
 		"accept",
 		"sec-fetch-site",
 		"sec-fetch-mode",
 		"sec-fetch-user",
 		"sec-fetch-dest",
+		"accept-language",
 		"priority",
 	}
 	if !slices.Equal(names, want) {

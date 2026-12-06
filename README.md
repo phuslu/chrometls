@@ -232,10 +232,14 @@ value keeps Chromium's `LOWEST`, while per-request `RequestOptions.Priority`
 takes precedence. Regular CONNECT requests use `DefaultConnectUserAgent`, which
 defaults to a Chrome 154 user agent for the current platform. Set an explicit
 empty `User-Agent` header on the request to omit it. In Chrome fingerprint
-mode, regular GET, POST, and CONNECT requests also receive Chromium 154
-navigation defaults for `Sec-CH-UA*`, `Sec-Fetch-*`, `Accept`, and `Priority`;
-explicit request values take precedence. `ChromeNavigationHeaders()` returns a
-copy of that preset.
+mode, POST and CONNECT receive Chromium 154 navigation defaults for
+`Sec-CH-UA*`, `Sec-Fetch-*`, `Accept`, `Accept-Language`,
+`Upgrade-Insecure-Requests`, and `Priority`; CONNECT deliberately mirrors POST.
+GET receives the low-entropy client hints and `Accept-Language` without
+assuming a navigation context. Set `RequestOptions.ChromeProfile` to
+`ChromeRequestProfileNavigation` for a top-level GET navigation, or use
+`ChromeNavigationHeaders()` directly. `DefaultAcceptLanguage` overrides the
+language default, and explicit request values take precedence.
 
 The repository includes an experimental fork of `golang.org/x/net/http2` under
 `github.com/phuslu/chrometls/http2`. Its client transport uses the pinned

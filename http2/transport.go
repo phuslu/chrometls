@@ -1312,7 +1312,11 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	if connectUserAgent == "" {
 		connectUserAgent = defaultChromeConnectUserAgent()
 	}
-	res, err := encodeRequestHeaders(req, cs.requestedGzip, cc.peerMaxHeaderListSize, !cc.t.DisableChromeFingerprint, connectUserAgent, func(name, value string) {
+	acceptLanguage := cc.t.DefaultAcceptLanguage
+	if acceptLanguage == "" {
+		acceptLanguage = chromeDefaultAcceptLanguage
+	}
+	res, err := encodeRequestHeadersWithAcceptLanguage(req, cs.requestedGzip, cc.peerMaxHeaderListSize, !cc.t.DisableChromeFingerprint, connectUserAgent, acceptLanguage, func(name, value string) {
 		cc.writeHeader(name, value)
 	})
 	if err != nil {
@@ -1333,6 +1337,10 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 }
 
 func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, chromeFingerprint bool, connectUserAgent string, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
+	return encodeRequestHeadersWithAcceptLanguage(req, addGzipHeader, peerMaxHeaderListSize, chromeFingerprint, connectUserAgent, chromeDefaultAcceptLanguage, headerf)
+}
+
+func encodeRequestHeadersWithAcceptLanguage(req *http.Request, addGzipHeader bool, peerMaxHeaderListSize uint64, chromeFingerprint bool, connectUserAgent, acceptLanguage string, headerf func(name, value string)) (httpcommon.EncodeHeadersResult, error) {
 	opts := requestOptionsFromContext(req.Context())
 	headerOrder := opts.HeaderOrder
 	defaultUA := defaultUserAgent
@@ -1342,10 +1350,11 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 			headerOrder = chromeDefaultHeaderOrder
 		}
 		defaultUA = defaultChromeUserAgent()
-		switch req.Method {
-		case http.MethodGet, http.MethodPost, http.MethodConnect:
-			defaultHeaders = chromeNavigationHeaderValues()
+		navigation := opts.ChromeProfile == ChromeRequestProfileNavigation
+		if opts.ChromeProfile == ChromeRequestProfileDefault {
+			navigation = req.Method == http.MethodPost || req.Method == http.MethodConnect
 		}
+		defaultHeaders = chromeHeaderValues(navigation, acceptLanguage)
 	}
 	return httpcommon.EncodeHeaders(req.Context(), httpcommon.EncodeHeadersParam{
 		Request: httpcommon.Request{

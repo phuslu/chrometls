@@ -17,6 +17,8 @@ const ChromeFingerprintVersion = "154.0.8037.49"
 
 const chromeUserAgentVersion = "154.0.0.0"
 
+const chromeDefaultAcceptLanguage = "en-US,en;q=0.9"
+
 func defaultChromeUserAgent() string {
 	var platform string
 	switch runtime.GOOS {
@@ -48,25 +50,36 @@ func chromeNavigationPlatform() string {
 	}
 }
 
-func chromeNavigationHeaderValues() map[string]string {
-	return map[string]string{
-		"sec-ch-ua":          `"Not A(Brand";v="99", "Chromium";v="154"`,
-		"sec-ch-ua-mobile":   "?0",
-		"sec-ch-ua-platform": `"` + chromeNavigationPlatform() + `"`,
-		"sec-fetch-site":     "none",
-		"sec-fetch-mode":     "navigate",
-		"sec-fetch-user":     "?1",
-		"sec-fetch-dest":     "document",
-		"accept":             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-		"priority":           "u=0, i",
+func chromeHeaderValues(navigation bool, acceptLanguage string) map[string]string {
+	values := map[string]string{
+		"sec-ch-ua":        `"Not A(Brand";v="99", "Chromium";v="154"`,
+		"sec-ch-ua-mobile": "?0",
 	}
+	values["sec-ch-ua-platform"] = `"` + chromeNavigationPlatform() + `"`
+	if acceptLanguage != "" {
+		values["accept-language"] = acceptLanguage
+	}
+	if navigation {
+		values["upgrade-insecure-requests"] = "1"
+		values["sec-fetch-site"] = "none"
+		values["sec-fetch-mode"] = "navigate"
+		values["sec-fetch-user"] = "?1"
+		values["sec-fetch-dest"] = "document"
+		values["accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+		values["priority"] = "u=0, i"
+	}
+	return values
+}
+
+func chromeNavigationHeaderValues() map[string]string {
+	return chromeHeaderValues(true, chromeDefaultAcceptLanguage)
 }
 
 // ChromeNavigationHeaders returns a copy of the low-entropy client hints,
 // navigation fetch metadata, Accept, and Priority values sent by a Chromium
-// 154 top-level navigation. The Transport applies these defaults to GET, POST,
-// and CONNECT requests in Chrome fingerprint mode. Explicit request headers
-// take precedence.
+// 154 top-level navigation. It also includes the default Accept-Language and
+// Upgrade-Insecure-Requests values. Explicit request headers take precedence
+// when this preset is merged into a request.
 //
 // The returned map includes only values that are safe to apply independently
 // of request body encoding and response decompression support.
@@ -112,6 +125,27 @@ const (
 	RequestPriorityHighest
 )
 
+// ChromeRequestProfile selects request-context headers that cannot be inferred
+// from the HTTP method alone.
+type ChromeRequestProfile uint8
+
+const (
+	// ChromeRequestProfileDefault applies Chromium navigation headers to POST
+	// and CONNECT requests. CONNECT deliberately uses the POST-like profile so
+	// tunnel traffic does not expose a distinctive header set. GET and other
+	// methods receive only low-entropy client hints and the default
+	// Accept-Language.
+	ChromeRequestProfileDefault ChromeRequestProfile = iota
+
+	// ChromeRequestProfileNavigation applies the complete navigation profile,
+	// including for a top-level GET navigation.
+	ChromeRequestProfileNavigation
+
+	// ChromeRequestProfileNone disables navigation headers while retaining
+	// low-entropy client hints and the default Accept-Language.
+	ChromeRequestProfileNone
+)
+
 // RequestOptions supplies HTTP/2 metadata that cannot be represented by
 // net/http.Request without losing wire-order information.
 //
@@ -119,8 +153,9 @@ const (
 // encoded. Names not present in the request are ignored. Headers omitted from
 // HeaderOrder are appended in a stable, case-insensitive order.
 type RequestOptions struct {
-	HeaderOrder []string
-	Priority    RequestPriority
+	HeaderOrder   []string
+	Priority      RequestPriority
+	ChromeProfile ChromeRequestProfile
 }
 
 type requestOptionsKey struct{}

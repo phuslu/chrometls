@@ -263,6 +263,13 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 				if vv[0] == "" {
 					return
 				}
+			} else if asciiEqualFold(k, "accept-language") {
+				// Match Chromium's User-Agent settings behavior: an explicit
+				// empty value disables the default Accept-Language.
+				if len(vv) < 1 || vv[0] == "" {
+					return
+				}
+				vv = vv[:1]
 			} else if asciiEqualFold(k, "cookie") {
 				// Per 8.1.2.5 To allow for better compression efficiency, the
 				// Cookie header field MAY be split into separate header fields,
