@@ -49,9 +49,13 @@
 //      used by this wrapper.
 //   5. Regenerate chrome_defaults.go and chrome_trust_anchors.go from
 //      net/data/ssl/chrome_root_store/ when the Chrome Root Store changes.
-//   6. Rebuild every embedded target and run
-//      TestClientHelloChromeFingerprint.
-//   7. Revalidate the internal SSLImpl record-state fields and
+//   6. Update http2.ChromeFingerprintVersion (User-Agent and Sec-CH-UA GREASE
+//      derive from it automatically) and audit components/embedder_support/
+//      user_agent_utils.cc and net/spdy/spdy_session.cc via --diff-audit.
+//   7. Rebuild every embedded target (`cd libchrometls && zig build embed`)
+//      and run `python3 libchrometls/sync_chromium.py --verify`,
+//      TestChromiumVersionSync, and TestClientHelloChromeFingerprint.
+//   8. Revalidate the internal SSLImpl record-state fields and
 //      bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(), including
 //      TLS 1.2/1.3 round trips and fallback after post-handshake state changes.
 //

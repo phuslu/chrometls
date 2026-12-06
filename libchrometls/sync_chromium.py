@@ -14,8 +14,11 @@ Examples:
   # Regenerate chrome_defaults.go and chrome_trust_anchors.go for current version:
   python3 libchrometls/sync_chromium.py --regen-trust-anchors
 
-  # Show unified diffs of Chromium TLS audit files between current and target:
+  # Show unified diffs of Chromium TLS/HTTP2/UA audit files between current and target:
   python3 libchrometls/sync_chromium.py 158.0.8127.108 --diff-audit
+
+  # Verify local version pins, snapshot headers, and embedded binary metadata (offline):
+  python3 libchrometls/sync_chromium.py --verify
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ import json
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import urllib.error
@@ -39,6 +43,18 @@ BORINGSSL_DIR = REPO_ROOT / "boringssl"
 BROTLI_DIR = REPO_ROOT / "brotli"
 CHROME_DEFAULTS_FILE = REPO_ROOT / "chrome_defaults.go"
 CHROME_TRUST_ANCHORS_FILE = REPO_ROOT / "chrome_trust_anchors.go"
+CHROME_TLS_CC_FILE = REPO_ROOT / "libchrometls" / "chrome_tls.cc"
+HTTP2_FINGERPRINT_FILE = REPO_ROOT / "http2" / "chrome_fingerprint.go"
+
+EMBEDDED_LIBS = [
+    "chrometls-linux-amd64.so",
+    "chrometls-linux-arm64.so",
+    "chrometls-linux-arm.so",
+    "chrometls-darwin-amd64.dylib",
+    "chrometls-darwin-arm64.dylib",
+    "chrometls-windows-amd64.dll",
+    "chrometls-windows-arm64.dll",
+]
 
 CHROMIUM_DASH_STABLE_URL = (
     "https://chromiumdash.appspot.com/fetch_releases"
@@ -51,6 +67,8 @@ AUDIT_FILES = [
     "net/ssl/cert_compression.cc",
     "net/base/features.cc",
     "net/http/http_network_session.cc",
+    "net/spdy/spdy_session.cc",
+    "components/embedder_support/user_agent_utils.cc",
 ]
 
 
@@ -420,6 +438,122 @@ def regen_trust_anchors(version: str, source: str) -> tuple[int, int, int]:
     return root_store_version, len(trust_anchor_ids), len(intermediates)
 
 
+def read_macho_dylib_current_version(path: pathlib.Path) -> str:
+    data = path.read_bytes()
+    if len(data) < 32:
+        raise RuntimeError(f"{path.name}: file too short for Mach-O header")
+    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != 0xFEEDFACF:
+        raise RuntimeError(f"{path.name}: unexpected Mach-O magic 0x{magic:08x}")
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == 0xD and off + 24 <= len(data):  # LC_ID_DYLIB
+            _, _, cur_ver, _ = struct.unpack_from("<IIII", data, off + 8)
+            return f"{cur_ver >> 16}.{(cur_ver >> 8) & 0xFF}.{cur_ver & 0xFF}"
+        if cmdsize == 0:
+            break
+        off += cmdsize
+    raise RuntimeError(f"{path.name}: LC_ID_DYLIB load command not found")
+
+
+def read_pe_fixed_versions(path: pathlib.Path) -> tuple[str, str, int]:
+    data = path.read_bytes()
+    idx = data.find(struct.pack("<I", 0xFEEF04BD))
+    if idx == -1 or idx + 24 > len(data):
+        raise RuntimeError(f"{path.name}: VS_FIXEDFILEINFO signature not found")
+    _, _, fms, fls, pms, pls = struct.unpack_from("<IIIIII", data, idx)
+    file_ver = f"{fms >> 16}.{fms & 0xFFFF}.{fls >> 16}.{fls & 0xFFFF}"
+    prod_ver = f"{pms >> 16}.{pms & 0xFFFF}.{pls >> 16}.{pls & 0xFFFF}"
+    return file_ver, prod_ver, idx
+
+
+def verify_workspace() -> int:
+    errors: list[str] = []
+    version = read_current_chromium_version()
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)\.(\d+)", version)
+    if not m:
+        print(f"FAIL: invalid CHROMIUM_VERSION {version!r}", file=sys.stderr)
+        return 1
+    major, minor, _build, _patch = (int(x) for x in m.groups())
+    want_darwin_ver = f"{major}.{minor}.0"
+
+    # 1. http2/chrome_fingerprint.go version pin
+    h2_text = HTTP2_FINGERPRINT_FILE.read_text(encoding="utf-8")
+    h2_m = re.search(r'const\s+ChromeFingerprintVersion\s*=\s*"([^"]+)"', h2_text)
+    if not h2_m or h2_m.group(1) != version:
+        got = h2_m.group(1) if h2_m else "(missing)"
+        errors.append(
+            f"http2/chrome_fingerprint.go: ChromeFingerprintVersion={got!r}, want {version!r}"
+        )
+
+    # 2. libchrometls/chrome_tls.cc audited snapshot header vs CHROMIUM_VERSION and submodules
+    cc_text = CHROME_TLS_CC_FILE.read_text(encoding="utf-8")
+    cur_bssl = git_rev_parse(BORINGSSL_DIR)
+    cur_brotli = git_rev_parse(BROTLI_DIR)
+    for label, expected in (
+        ("Chromium", version),
+        ("BoringSSL", cur_bssl),
+        ("Brotli", cur_brotli),
+    ):
+        snap_m = re.search(rf"//\s+{label}\s+(\S+)", cc_text)
+        if not snap_m or snap_m.group(1) != expected:
+            got = snap_m.group(1) if snap_m else "(missing)"
+            errors.append(
+                f"libchrometls/chrome_tls.cc: audited {label}={got!r}, want {expected!r}"
+            )
+
+    # 3. Chrome Root Store generated Go files mention current Chromium major
+    for path in (CHROME_DEFAULTS_FILE, CHROME_TRUST_ANCHORS_FILE):
+        txt = path.read_text(encoding="utf-8")
+        if f"Chromium {major}'s" not in txt:
+            errors.append(f"{path.name}: header does not reference Chromium {major}")
+
+    # 4. Embedded native libraries exist and carry matching version metadata
+    ver_u16 = version.encode("utf-16le")
+    for name in EMBEDDED_LIBS:
+        p = REPO_ROOT / name
+        if not p.exists() or p.stat().st_size == 0:
+            errors.append(f"{name}: missing or empty embedded library")
+            continue
+        if name.endswith(".dylib"):
+            try:
+                got_ver = read_macho_dylib_current_version(p)
+                if got_ver != want_darwin_ver:
+                    errors.append(
+                        f"{name}: LC_ID_DYLIB current_version={got_ver!r}, want {want_darwin_ver!r}"
+                    )
+            except Exception as exc:
+                errors.append(str(exc))
+        elif name.endswith(".dll"):
+            try:
+                file_ver, prod_ver, _ = read_pe_fixed_versions(p)
+                if file_ver != version or prod_ver != version:
+                    errors.append(
+                        f"{name}: VS_FIXEDFILEINFO FILEVERSION={file_ver!r} PRODUCTVERSION={prod_ver!r}, want {version!r}"
+                    )
+                if p.read_bytes().count(ver_u16) < 2:
+                    errors.append(
+                        f"{name}: VERSIONINFO UTF-16LE string table missing {version!r}"
+                    )
+            except Exception as exc:
+                errors.append(str(exc))
+
+    if errors:
+        print("Verification FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Verification OK: Chromium {version}, BoringSSL {cur_bssl[:12]}, "
+        f"Brotli {cur_brotli[:12]}, {len(EMBEDDED_LIBS)} embedded libraries."
+    )
+    return 0
+
+
 def diff_audit_files(old_version: str, new_version: str, source: str) -> None:
     any_diff = False
     for rel_path in AUDIT_FILES:
@@ -445,7 +579,7 @@ def diff_audit_files(old_version: str, new_version: str, source: str) -> None:
             any_diff = True
             sys.stdout.writelines(diff)
     if not any_diff:
-        print(f"No differences in {len(AUDIT_FILES)} TLS audit files.")
+        print(f"No differences in {len(AUDIT_FILES)} Chromium audit files.")
 
 
 def main() -> int:
@@ -486,14 +620,22 @@ def main() -> int:
     parser.add_argument(
         "--diff-audit",
         action="store_true",
-        help="Print unified diff of Chromium TLS audit files vs current CHROMIUM_VERSION.",
+        help="Print unified diff of Chromium TLS/HTTP2/UA audit files vs current CHROMIUM_VERSION.",
     )
     parser.add_argument(
         "--audit-dir",
         type=pathlib.Path,
-        help="Optional directory to save downloaded Chromium TLS audit files.",
+        help="Optional directory to save downloaded Chromium audit files.",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Offline check that version pins, audited snapshot header, and embedded binary metadata all match.",
     )
     args = parser.parse_args()
+
+    if args.verify and not (args.apply or args.check or args.diff_audit or args.regen_trust_anchors):
+        return verify_workspace()
 
     current_version = read_current_chromium_version()
     if args.latest_stable:
@@ -566,10 +708,11 @@ def main() -> int:
     )
     print(
         "\nNext steps:\n"
-        "  1. Audit Chromium TLS changes (e.g. --diff-audit) against libchrometls/chrome_tls.cc\n"
-        "  2. Update http2/chrome_fingerprint.go if major Chromium version changed\n"
+        "  1. Audit upstream Chromium diffs (--diff-audit) against libchrometls/chrome_tls.cc and http2/chrome_fingerprint.go\n"
+        "  2. Update 'Last audited snapshot' in libchrometls/chrome_tls.cc and ChromeFingerprintVersion in http2/chrome_fingerprint.go\n"
+        "     (User-Agent and Sec-CH-UA GREASE are derived from ChromeFingerprintVersion automatically)\n"
         "  3. Rebuild native libraries: cd libchrometls && zig build embed\n"
-        "  4. Run tests: go test ./..."
+        "  4. Verify alignment and run tests: python3 libchrometls/sync_chromium.py --verify && go test -count=1 ./..."
     )
     return 0
 

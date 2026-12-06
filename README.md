@@ -407,15 +407,35 @@ throughput, or `-Doptimize=debug -Dstrip=false` when debug symbols are required.
 
 Native artifacts derive their version from `CHROMIUM_VERSION`, and compile
 BoringSSL and Brotli directly from the `boringssl` and `brotli` submodules.
-Use `libchrometls/sync_chromium.py` to sync a Chromium release tag (updating
-`CHROMIUM_VERSION`, submodule pins, Chrome Root Store trust anchor data, and
-downloading the Chromium `net/` audit files).
+Use `libchrometls/sync_chromium.py` to upgrade to a new Chromium release tag:
+
+```sh
+# 1. Inspect upstream BoringSSL/Brotli pins and review TLS/HTTP2/UA diffs:
+python3 libchrometls/sync_chromium.py <version> --check
+python3 libchrometls/sync_chromium.py <version> --diff-audit
+
+# 2. Update CHROMIUM_VERSION, submodules, and Chrome Root Store Go files:
+python3 libchrometls/sync_chromium.py <version> --apply
+
+# 3. Update the audited snapshot header in libchrometls/chrome_tls.cc and
+#    http2.ChromeFingerprintVersion (User-Agent and Sec-CH-UA GREASE are
+#    derived from it automatically), then rebuild all embedded libraries:
+cd libchrometls && zig build embed && cd ..
+
+# 4. Verify pins, embedded binary version metadata, and test suite:
+python3 libchrometls/sync_chromium.py --verify
+go test -count=1 ./...
+```
+
 Windows DLLs embed a standard `VERSIONINFO` resource containing the four-part
 file/product version, product name, file description, and copyright. Darwin
 dylibs set `LC_ID_DYLIB` `current_version` to the stable Chromium major/minor
-line (for example, `158.0.0`); Mach-O cannot represent the 8127 build component
-in that load command. A standalone dylib has no standard Product Name or
-Copyright slot, so those fields are only embedded in the Windows resource.
+line (for example, `158.0.0`); Mach-O cannot represent the 4-digit build
+component in that load command. A standalone dylib has no standard Product Name
+or Copyright slot, so those fields are only embedded in the Windows resource.
+Both `sync_chromium.py --verify` and `TestChromiumVersionSync` enforce that
+`CHROMIUM_VERSION`, `http2.ChromeFingerprintVersion`, `libchrometls/chrome_tls.cc`,
+Chrome Root Store files, and all embedded binary version headers stay in sync.
 
 To rebuild all bundled native libraries and flatten them into the repository
 root as `chrometls-<os>-<arch>.<ext>`:
