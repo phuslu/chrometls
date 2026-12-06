@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"syscall"
 )
 
@@ -28,11 +29,16 @@ func (p tcpFingerprintProfile) validate() error {
 	return nil
 }
 
-func tcpFingerprintIPVersion(network string) (ipv6, ok bool) {
+func tcpFingerprintIPVersion(network, address string) (ipv6, ok bool) {
 	switch network {
 	case "tcp4":
 		return false, true
 	case "tcp6":
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is4() {
+				return false, true
+			}
+		}
 		return true, true
 	default:
 		return false, false

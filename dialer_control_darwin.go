@@ -4,7 +4,6 @@ package chrometls
 
 import (
 	"errors"
-	"fmt"
 	"syscall"
 )
 
@@ -23,12 +22,16 @@ import (
 //   - SO_RCVBUF both influences window scaling and caps the receive socket
 //     buffer. It is an intentional fingerprint/throughput tradeoff, not merely
 //     a window-scale setter. Do not remove the cap note from user-facing docs.
+//   - Apply each independent socket option on a best-effort basis and ignore
+//     per-option setsockopt failures (such as ENOBUFS when kern.ipc.maxsockbuf
+//     is smaller than the requested SO_RCVBUF), while still returning structural
+//     c.Control errors.
 //   - Keep IPv4 TTL and IPv6 unicast hop limit separate. Do not use multicast
 //     hop options, which do not affect the SYN.
 //   - Keep this file Darwin-only. Native XNU supplies MSS, TCP option order,
 //     IP ID policy, and retransmit behaviour for local Chrome.
-func controlTCPFingerprint(network, _ string, c syscall.RawConn) error {
-	ipv6, ok := tcpFingerprintIPVersion(network)
+func controlTCPFingerprint(network, address string, c syscall.RawConn) error {
+	ipv6, ok := tcpFingerprintIPVersion(network, address)
 	if !ok {
 		return nil
 	}
@@ -41,31 +44,24 @@ func controlTCPFingerprint(network, _ string, c syscall.RawConn) error {
 		return err
 	}
 
-	var optionErrs []error
-	controlErr := c.Control(func(fd uintptr) {
+	return c.Control(func(fd uintptr) {
 		s := int(fd)
-		note := func(op string, err error) {
-			if err != nil {
-				optionErrs = append(optionErrs, fmt.Errorf("chrometls: %s: %w", op, err))
-			}
-		}
 
 		if ipv6 {
-			note("set IPv6 unicast hop limit", syscall.SetsockoptInt(
+			_ = syscall.SetsockoptInt(
 				s, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, profile.ttl,
-			))
+			)
 		} else {
-			note("set IPv4 TTL", syscall.SetsockoptInt(
+			_ = syscall.SetsockoptInt(
 				s, syscall.IPPROTO_IP, syscall.IP_TTL, profile.ttl,
-			))
+			)
 		}
 
 		// XNU advertises the route MTU-derived MSS in the SYN (tcp_mssopt),
 		// so TCP_MAXSEG is intentionally omitted. The kernel derives window
 		// scaling from the receive socket buffer; SO_RCVBUF approximates it.
-		note("set receive buffer for window scale", syscall.SetsockoptInt(
+		_ = syscall.SetsockoptInt(
 			s, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 65535<<profile.windowScale,
-		))
+		)
 	})
-	return errors.Join(append([]error{controlErr}, optionErrs...)...)
 }
