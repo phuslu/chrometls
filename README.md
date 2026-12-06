@@ -1,12 +1,17 @@
 # chrometls
 
-Chrome-compatible TLS handshakes for Go (`CGO_ENABLED=0`) with embedded native
-libraries (BoringSSL + Brotli) and a Chrome-fingerprinted HTTP/2 transport.
+Chrome-compatible TLS for Go with CGO-free builds, embedded BoringSSL and
+Brotli libraries, and a Chrome-fingerprinted HTTP/2 transport.
 
 Supported embedded targets:
-- Linux: `amd64`, `arm64`, `arm` (`GOARM=7`, glibc >= 2.17)
-- macOS: `amd64`, `arm64`
-- Windows: `amd64`, `arm64`
+
+| Platform | `amd64` | `arm64` | `arm` |
+|---|:---:|:---:|:---:|
+| Linux | ✅ | ✅ | ✅ |
+| macOS | ✅ | ✅ | — |
+| Windows | ✅ | ✅ | — |
+
+Linux `arm` builds require `GOARM=7` and glibc 2.17 or newer.
 
 ## Install
 
@@ -45,20 +50,6 @@ dialer := chrometls.Dialer{
 defer dialer.Close()
 
 conn, err := dialer.DialContext(ctx, "tcp", "example.com:443")
-```
-
-### `net/http` (HTTP/1.1)
-
-```go
-dialer := chrometls.Dialer{
-	Config: &chrometls.Config{NextProtos: []string{"http/1.1"}},
-}
-defer dialer.Close()
-
-client := &http.Client{
-	Transport: &http.Transport{DialTLSContext: dialer.DialContext},
-}
-resp, err := client.Get("https://example.com/")
 ```
 
 ### HTTP/2 (`chrometls/http2`)
