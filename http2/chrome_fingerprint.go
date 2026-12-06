@@ -64,8 +64,9 @@ func chromeNavigationHeaderValues() map[string]string {
 
 // ChromeNavigationHeaders returns a copy of the low-entropy client hints,
 // navigation fetch metadata, Accept, and Priority values sent by a Chromium
-// 154 top-level navigation. The Transport applies these defaults to a normal
-// GET in Chrome fingerprint mode. Explicit request headers take precedence.
+// 154 top-level navigation. The Transport applies these defaults to GET, POST,
+// and CONNECT requests in Chrome fingerprint mode. Explicit request headers
+// take precedence.
 //
 // The returned map includes only values that are safe to apply independently
 // of request body encoding and response decompression support.

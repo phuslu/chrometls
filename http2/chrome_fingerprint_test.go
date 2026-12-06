@@ -286,26 +286,30 @@ func TestChromeNavigationHeaders(t *testing.T) {
 	}
 }
 
-func TestChromeDefaultGETNavigationHeaders(t *testing.T) {
-	req := &http.Request{
-		Method: http.MethodGet,
-		URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
-		Header: http.Header{},
-	}
+func TestChromeDefaultNavigationHeaders(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodConnect} {
+		t.Run(method, func(t *testing.T) {
+			req := &http.Request{
+				Method: method,
+				URL:    &url.URL{Scheme: "https", Host: "example.com", Path: "/"},
+				Header: http.Header{},
+			}
 
-	headers := make(http.Header)
-	if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
-		headers.Add(name, value)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for name, values := range ChromeNavigationHeaders() {
-		if got := headers.Values(name); !slices.Equal(got, values) {
-			t.Errorf("%s = %q, want %q", name, got, values)
-		}
-	}
-	if len(req.Header) != 0 {
-		t.Fatalf("request headers were mutated: %v", req.Header)
+			headers := make(http.Header)
+			if _, err := encodeRequestHeaders(req, false, 0, true, defaultChromeConnectUserAgent(), func(name, value string) {
+				headers.Add(name, value)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for name, values := range ChromeNavigationHeaders() {
+				if got := headers.Values(name); !slices.Equal(got, values) {
+					t.Errorf("%s = %q, want %q", name, got, values)
+				}
+			}
+			if len(req.Header) != 0 {
+				t.Fatalf("request headers were mutated: %v", req.Header)
+			}
+		})
 	}
 }
 
@@ -345,15 +349,16 @@ func TestChromeNavigationHeaderOverrides(t *testing.T) {
 	}
 }
 
-func TestChromeNavigationHeadersOnlyForDefaultGET(t *testing.T) {
+func TestChromeNavigationHeadersOnlyForSupportedMethods(t *testing.T) {
 	tests := []struct {
 		name   string
 		method string
 		chrome bool
 	}{
-		{name: "CONNECT", method: http.MethodConnect, chrome: true},
-		{name: "POST", method: http.MethodPost, chrome: true},
+		{name: "HEAD", method: http.MethodHead, chrome: true},
 		{name: "legacy GET", method: http.MethodGet, chrome: false},
+		{name: "legacy POST", method: http.MethodPost, chrome: false},
+		{name: "legacy CONNECT", method: http.MethodConnect, chrome: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -397,9 +402,17 @@ func TestChromeGeneratedHeaderOrder(t *testing.T) {
 		":authority",
 		":scheme",
 		":path",
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
 		"user-agent",
 		"accept",
+		"sec-fetch-site",
+		"sec-fetch-mode",
+		"sec-fetch-user",
+		"sec-fetch-dest",
 		"accept-encoding",
+		"priority",
 		"content-length",
 	}
 	if !slices.Equal(names, want) {
@@ -420,7 +433,20 @@ func TestChromeConnectPseudoHeaderOrder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{":method", ":authority", "user-agent"}
+	want := []string{
+		":method",
+		":authority",
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
+		"user-agent",
+		"accept",
+		"sec-fetch-site",
+		"sec-fetch-mode",
+		"sec-fetch-user",
+		"sec-fetch-dest",
+		"priority",
+	}
 	if !slices.Equal(names, want) {
 		t.Fatalf("CONNECT header order = %v, want %v", names, want)
 	}
@@ -442,7 +468,23 @@ func TestChromeExtendedConnectPseudoHeaderOrder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{":scheme", ":path", ":protocol", ":method", ":authority", "user-agent"}
+	want := []string{
+		":scheme",
+		":path",
+		":protocol",
+		":method",
+		":authority",
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
+		"user-agent",
+		"accept",
+		"sec-fetch-site",
+		"sec-fetch-mode",
+		"sec-fetch-user",
+		"sec-fetch-dest",
+		"priority",
+	}
 	if !slices.Equal(names, want) {
 		t.Fatalf("extended CONNECT header order = %v, want %v", names, want)
 	}
@@ -464,7 +506,23 @@ func TestChromeWebSocketConnectPseudoHeaderOrder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{":method", ":authority", ":scheme", ":path", ":protocol", "user-agent"}
+	want := []string{
+		":method",
+		":authority",
+		":scheme",
+		":path",
+		":protocol",
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
+		"user-agent",
+		"accept",
+		"sec-fetch-site",
+		"sec-fetch-mode",
+		"sec-fetch-user",
+		"sec-fetch-dest",
+		"priority",
+	}
 	if !slices.Equal(names, want) {
 		t.Fatalf("websocket CONNECT header order = %v, want %v", names, want)
 	}

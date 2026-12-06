@@ -1342,7 +1342,8 @@ func encodeRequestHeaders(req *http.Request, addGzipHeader bool, peerMaxHeaderLi
 			headerOrder = chromeDefaultHeaderOrder
 		}
 		defaultUA = defaultChromeUserAgent()
-		if req.Method == http.MethodGet {
+		switch req.Method {
+		case http.MethodGet, http.MethodPost, http.MethodConnect:
 			defaultHeaders = chromeNavigationHeaderValues()
 		}
 	}

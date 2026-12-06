@@ -86,7 +86,7 @@ default. The implemented wire behavior includes:
    associated dependency tree.
 7. Chromium's 10 second idle preface PING before subsequent HEADERS or DATA.
 8. Chromium navigation values for low-entropy client hints, fetch metadata,
-   `Accept`, and `Priority` on regular GET requests.
+   `Accept`, and `Priority` on GET, POST, and CONNECT requests.
 
 The pinned values are:
 
@@ -127,9 +127,9 @@ Regular CONNECT requests receive a platform-specific Chrome 154 user agent by
 default. `Transport.DefaultConnectUserAgent` overrides it; an explicit empty
 `User-Agent` header disables it for one request.
 
-Regular GET requests also receive Chromium 154's low-entropy client hints,
-navigation fetch metadata, `Accept`, and `Priority` values when the caller did
-not provide those headers:
+Regular GET, POST, and CONNECT requests also receive Chromium 154's low-entropy
+client hints, navigation fetch metadata, `Accept`, and `Priority` values when
+the caller did not provide those headers:
 
 | Header | Value |
 |---|---|
