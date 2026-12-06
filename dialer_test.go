@@ -597,7 +597,7 @@ func parseClientHello(t *testing.T, hs []byte) *parsedClientHello {
 
 // TestClientHelloChromeFingerprint is a dependency-bump tripwire. A
 // Chromium/BoringSSL update can change defaults; update the assertions only
-// together with the dependency review in native/chrome_tls.cc.
+// together with the dependency review in libchrometls/chrome_tls.cc.
 func TestClientHelloChromeFingerprint(t *testing.T) {
 	ch := captureClientHello(t, &Config{
 		ServerName:         "www.google.com",

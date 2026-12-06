@@ -3,19 +3,19 @@
 
 Examples:
   # Inspect the latest Chromium Stable release without modifying files:
-  python3 native/sync_chromium.py --latest-stable --check
+  python3 libchrometls/sync_chromium.py --latest-stable --check
 
   # Inspect a specific Chromium release tag:
-  python3 native/sync_chromium.py 154.0.8037.49 --check
+  python3 libchrometls/sync_chromium.py 154.0.8037.49 --check
 
   # Update CHROMIUM_VERSION, boringssl/brotli submodules, and trust anchors:
-  python3 native/sync_chromium.py 155.0.xxxx.xx --apply
+  python3 libchrometls/sync_chromium.py 155.0.xxxx.xx --apply
 
   # Regenerate chrome_defaults.go and chrome_trust_anchors.go for current version:
-  python3 native/sync_chromium.py --regen-trust-anchors
+  python3 libchrometls/sync_chromium.py --regen-trust-anchors
 
   # Show unified diffs of Chromium TLS audit files between current and target:
-  python3 native/sync_chromium.py 155.0.xxxx.xx --diff-audit
+  python3 libchrometls/sync_chromium.py 155.0.xxxx.xx --diff-audit
 """
 
 from __future__ import annotations
@@ -566,9 +566,9 @@ def main() -> int:
     )
     print(
         "\nNext steps:\n"
-        "  1. Audit Chromium TLS changes (e.g. --diff-audit) against native/chrome_tls.cc\n"
+        "  1. Audit Chromium TLS changes (e.g. --diff-audit) against libchrometls/chrome_tls.cc\n"
         "  2. Update http2/chrome_fingerprint.go if major Chromium version changed\n"
-        "  3. Rebuild native libraries: cd native && zig build embed\n"
+        "  3. Rebuild native libraries: cd libchrometls && zig build embed\n"
         "  4. Run tests: go test ./..."
     )
     return 0

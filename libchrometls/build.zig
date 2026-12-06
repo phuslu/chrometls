@@ -158,7 +158,7 @@ const brotli_srcs = [_][]const u8{
 };
 
 // Keep CHROMIUM_VERSION, boringssl, and brotli aligned with the same Chromium
-// release. Follow the dependency review gate in native/chrome_tls.cc.
+// release. Follow the dependency review gate in libchrometls/chrome_tls.cc.
 const bssl_root = "../boringssl";
 const brotli_root = "../brotli/c";
 const embedded_dir = "..";

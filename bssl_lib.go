@@ -12,7 +12,7 @@ import (
 	"unsafe"
 )
 
-// Return codes mirroring native/chrome_tls.h.
+// Return codes mirroring libchrometls/chrome_tls.h.
 const (
 	bsslOK             int32 = 0
 	bsslWantRead       int32 = -1
@@ -44,7 +44,7 @@ func bsslPackedSyscallResult(r1, r2 uintptr) uint64 {
 	return bsslCombinePackedResult(r1, r2, unsafe.Sizeof(uintptr(0)))
 }
 
-// Flags mirroring native/chrome_tls.h.
+// Flags mirroring libchrometls/chrome_tls.h.
 const (
 	bsslFlagNoPostQuantum uint32 = 1 << 0
 	bsslFlagNoALPS        uint32 = 1 << 1
@@ -210,8 +210,8 @@ func bsslBuildCandidates(explicit string) []bsslLibraryCandidate {
 	if wd, err := os.Getwd(); err == nil {
 		plat := runtime.GOOS + "_" + runtime.GOARCH
 		for _, sub := range []string{
-			filepath.Join("native", "zig-out", "lib", plat),
-			filepath.Join("native", "zig-out", "lib"),
+			filepath.Join("libchrometls", "zig-out", "lib", plat),
+			filepath.Join("libchrometls", "zig-out", "lib"),
 			filepath.Join("build", plat),
 			"build",
 			filepath.Join("zig-out", "lib", plat),

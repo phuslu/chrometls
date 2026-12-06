@@ -383,11 +383,11 @@ files in the repository root. Their package-level symbols are unexported so the
 Embedded native artifacts use the canonical
 `chrometls-<os>-<arch>.<ext>` filename.
 
-The native libraries are built with Zig from the `native` directory. Build the
+The native libraries are built with Zig from the `libchrometls` directory. Build the
 host library:
 
 ```sh
-cd native
+cd libchrometls
 zig build
 ```
 
@@ -397,7 +397,7 @@ Build every bundled cross-compilation target:
 zig build all
 ```
 
-All artifacts are written flat into `native/zig-out/lib/` using the
+All artifacts are written flat into `libchrometls/zig-out/lib/` using the
 platform-qualified name `chrometls-<os>-<arch>.<ext>`. A single target can also
 be built with its named step, for example `zig build linux_arm64`.
 
@@ -407,7 +407,7 @@ throughput, or `-Doptimize=debug -Dstrip=false` when debug symbols are required.
 
 Native artifacts derive their version from `CHROMIUM_VERSION`, and compile
 BoringSSL and Brotli directly from the `boringssl` and `brotli` submodules.
-Use `native/sync_chromium.py` to sync a Chromium release tag (updating
+Use `libchrometls/sync_chromium.py` to sync a Chromium release tag (updating
 `CHROMIUM_VERSION`, submodule pins, Chrome Root Store trust anchor data, and
 downloading the Chromium `net/` audit files).
 Windows DLLs embed a standard `VERSIONINFO` resource containing the four-part

@@ -1,5 +1,5 @@
 build/
-native/.zig-cache/
+libchrometls/.zig-cache/
 internal/bssl/lib/
 zig-out/
 .zig-cache/

@@ -25,7 +25,7 @@
 // Dependency review gate
 // ----------------------
 // Keep CHROMIUM_VERSION, boringssl, and brotli aligned with the same Chromium
-// release (via native/sync_chromium.py). Moving these pins can silently change
+// release (via libchrometls/sync_chromium.py). Moving these pins can silently change
 // the ClientHello wire shape.
 //
 // Last audited snapshot:
