@@ -21,9 +21,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/text/secure/bidirule"
-	"golang.org/x/text/unicode/bidi"
-	"golang.org/x/text/unicode/norm"
+	"github.com/phuslu/chrometls/http2/internal/xtext/secure/bidirule"
+	"github.com/phuslu/chrometls/http2/internal/xtext/unicode/bidi"
+	"github.com/phuslu/chrometls/http2/internal/xtext/unicode/norm"
 )
 
 const unicode16 = unicode.Version >= "16.0.0"
