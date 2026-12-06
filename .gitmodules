@@ -1,6 +1,6 @@
-[submodule "third_party/brotli"]
-	path = third_party/brotli
+[submodule "brotli"]
+	path = brotli
 	url = https://github.com/google/brotli
-[submodule "third_party/boringssl"]
-	path = third_party/boringssl
+[submodule "boringssl"]
+	path = boringssl
 	url = https://github.com/google/boringssl

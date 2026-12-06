@@ -157,11 +157,10 @@ const brotli_srcs = [_][]const u8{
     "dec/static_init.c",
 };
 
-// Keep CHROMIUM_VERSION, third_party/boringssl, and third_party/brotli aligned
-// with the same Chromium release. Follow the dependency review gate in
-// native/chrome_tls.cc.
-const bssl_root = "../third_party/boringssl";
-const brotli_root = "../third_party/brotli/c";
+// Keep CHROMIUM_VERSION, boringssl, and brotli aligned with the same Chromium
+// release. Follow the dependency review gate in native/chrome_tls.cc.
+const bssl_root = "../boringssl";
+const brotli_root = "../brotli/c";
 const embedded_dir = "..";
 
 fn readSourcesJson(b: *std.Build, path: []const u8) ![]u8 {

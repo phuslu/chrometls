@@ -3,19 +3,19 @@
 
 Examples:
   # Inspect the latest Chromium Stable release without modifying files:
-  python3 tools/sync_chromium.py --latest-stable --check
+  python3 native/sync_chromium.py --latest-stable --check
 
   # Inspect a specific Chromium release tag:
-  python3 tools/sync_chromium.py 154.0.8037.49 --check
+  python3 native/sync_chromium.py 154.0.8037.49 --check
 
-  # Update CHROMIUM_VERSION, third_party/{boringssl,brotli}, and trust anchors:
-  python3 tools/sync_chromium.py 155.0.xxxx.xx --apply
+  # Update CHROMIUM_VERSION, boringssl/brotli submodules, and trust anchors:
+  python3 native/sync_chromium.py 155.0.xxxx.xx --apply
 
   # Regenerate chrome_defaults.go and chrome_trust_anchors.go for current version:
-  python3 tools/sync_chromium.py --regen-trust-anchors
+  python3 native/sync_chromium.py --regen-trust-anchors
 
   # Show unified diffs of Chromium TLS audit files between current and target:
-  python3 tools/sync_chromium.py 155.0.xxxx.xx --diff-audit
+  python3 native/sync_chromium.py 155.0.xxxx.xx --diff-audit
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHROMIUM_VERSION_FILE = REPO_ROOT / "CHROMIUM_VERSION"
-BORINGSSL_DIR = REPO_ROOT / "third_party" / "boringssl"
-BROTLI_DIR = REPO_ROOT / "third_party" / "brotli"
+BORINGSSL_DIR = REPO_ROOT / "boringssl"
+BROTLI_DIR = REPO_ROOT / "brotli"
 CHROME_DEFAULTS_FILE = REPO_ROOT / "chrome_defaults.go"
 CHROME_TRUST_ANCHORS_FILE = REPO_ROOT / "chrome_trust_anchors.go"
 
