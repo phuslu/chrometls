@@ -1,4 +1,4 @@
-//go:build !(((linux || darwin) && (amd64 || arm64)) || (linux && arm && arm.7))
+//go:build !windows && !(((linux || darwin) && (amd64 || arm64)) || (linux && arm && arm.7))
 
 package chrometls
 
@@ -11,17 +11,36 @@ import (
 
 type bsslSyscallArgs struct {
 	args   [5]uintptr
-	p2, p4 unsafe.Pointer
+	pA, pB unsafe.Pointer
 }
 
 var bsslSyscallArgsPool = sync.Pool{New: func() any { return new(bsslSyscallArgs) }}
 
-func bsslCallFast(fn uintptr, n int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2, err uintptr) {
+func bsslCallC(fn uintptr, n int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {
 	buf := bsslSyscallArgsPool.Get().(*bsslSyscallArgs)
-	buf.p2, buf.p4 = p2, p4
+	buf.pA, buf.pB = p2, p4
 	buf.args[0], buf.args[1], buf.args[2], buf.args[3], buf.args[4] = a1, uintptr(p2), a3, uintptr(p4), a5
-	r1, r2, err = purego.SyscallN(fn, buf.args[:n]...)
+	r1, r2, _ = purego.SyscallN(fn, buf.args[:n]...)
 	*buf = bsslSyscallArgs{}
 	bsslSyscallArgsPool.Put(buf)
-	return r1, r2, err
+	return r1, r2
+}
+
+func bsslCall3Int(fn, a1, a2, a3 uintptr) (r1, r2 uintptr) {
+	buf := bsslSyscallArgsPool.Get().(*bsslSyscallArgs)
+	buf.args[0], buf.args[1], buf.args[2] = a1, a2, a3
+	r1, r2, _ = purego.SyscallN(fn, buf.args[:3]...)
+	*buf = bsslSyscallArgs{}
+	bsslSyscallArgsPool.Put(buf)
+	return r1, r2
+}
+
+func bsslCall5Ptr23(fn, a1 uintptr, p2, p3 unsafe.Pointer, a4, a5 uintptr) (r1, r2 uintptr) {
+	buf := bsslSyscallArgsPool.Get().(*bsslSyscallArgs)
+	buf.pA, buf.pB = p2, p3
+	buf.args[0], buf.args[1], buf.args[2], buf.args[3], buf.args[4] = a1, uintptr(p2), uintptr(p3), a4, a5
+	r1, r2, _ = purego.SyscallN(fn, buf.args[:5]...)
+	*buf = bsslSyscallArgs{}
+	bsslSyscallArgsPool.Put(buf)
+	return r1, r2
 }
