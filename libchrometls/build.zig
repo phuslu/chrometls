@@ -217,6 +217,7 @@ fn buildChromeTLSLib(
     optimize: std.builtin.OptimizeMode,
     srcs: SourcesJson,
     no_asm: bool,
+    openssl_small: bool,
     strip: bool,
     version: ProjectVersion,
 ) !*std.Build.Step.Compile {
@@ -268,12 +269,19 @@ fn buildChromeTLSLib(
         "-fno-rtti",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
+        "-fno-strict-aliasing",
         "-ffunction-sections",
         "-fdata-sections",
         "-fno-asynchronous-unwind-tables",
         "-fno-unwind-tables",
-        "-DOPENSSL_SMALL",
     });
+    if (openssl_small) {
+        try cxx_flags.append(b.allocator, "-DOPENSSL_SMALL");
+    }
+    if (is_linux) {
+        // BoringSSL requires XSI feature-test visibility for pthread_rwlock_t.
+        try cxx_flags.append(b.allocator, "-D_XOPEN_SOURCE=700");
+    }
     if (is_macos) {
         try cxx_flags.appendSlice(b.allocator, &.{
             "-DTARGET_OS_OSX=1",
@@ -407,6 +415,11 @@ pub fn build(b: *std.Build) !void {
         "Optimization mode (default: speed-optimized release)",
     ) orelse preferred_optimize;
     const no_asm = b.option(bool, "no-asm", "Disable BoringSSL assembly optimizations") orelse false;
+    const openssl_small = b.option(
+        bool,
+        "openssl-small",
+        "Optimize BoringSSL for code size instead of speed",
+    ) orelse false;
     // Zig 0.17 renamed optimize enum tags to lowercase; compare by tag name so
     // this file continues to work with both old and new std.Build APIs.
     const optimize_tag = @tagName(optimize);
@@ -422,7 +435,16 @@ pub fn build(b: *std.Build) !void {
     const version = try readProjectVersion(b);
 
     // Default step: build for host or user-specified -Dtarget.
-    const default_lib = try buildChromeTLSLib(b, target, optimize, srcs, no_asm, strip, version);
+    const default_lib = try buildChromeTLSLib(
+        b,
+        target,
+        optimize,
+        srcs,
+        no_asm,
+        openssl_small,
+        strip,
+        version,
+    );
     const host_install = b.addInstallFileWithDir(
         default_lib.getEmittedBin(),
         .{ .custom = "lib" },
@@ -442,7 +464,16 @@ pub fn build(b: *std.Build) !void {
 
     for (cross_targets) |ct| {
         const resolved = b.resolveTargetQuery(ct.query);
-        const cross_lib = try buildChromeTLSLib(b, resolved, optimize, srcs, no_asm, strip, version);
+        const cross_lib = try buildChromeTLSLib(
+            b,
+            resolved,
+            optimize,
+            srcs,
+            no_asm,
+            openssl_small,
+            strip,
+            version,
+        );
         const install = b.addInstallFileWithDir(
             cross_lib.getEmittedBin(),
             .{ .custom = "lib" },

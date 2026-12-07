@@ -140,7 +140,8 @@ zig build embed        # Build all 7 targets and copy into repo root
 `CHROMIUM_VERSION`, the submodule commits, `ChromeFingerprintVersion`, and the
 audited snapshot header must remain aligned.
 
-- Optional Zig flags: `-Doptimize=ReleaseSmall`, `-Doptimize=debug -Dstrip=false`.
+- Optional Zig flags: `-Dopenssl-small=true`, `-Doptimize=ReleaseSmall`,
+  `-Doptimize=debug -Dstrip=false`.
 
 ### Upgrading Chromium
 
