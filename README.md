@@ -78,6 +78,37 @@ library path), `CHROMETLS_CACHE_DIR` (fallback extract directory on platforms
 that cannot load the embedded image directly), `dialer.Init()` (eager load
 check).
 
+### Server / Listener
+
+```go
+ln, err := chrometls.NewListener(tcpLn, &chrometls.ServerConfig{
+	NextProtos: []string{"h2", "http/1.1"},
+	GetConfigForClient: func(hello *chrometls.ClientHelloInfo) (*chrometls.ServerConfig, error) {
+		// hello.Context() returns http.Server.ConnContext's context;
+		// &hello.ClientHelloInfo works with acme/autocert and JA4 helpers.
+		return &chrometls.ServerConfig{
+			Certificates:   []tls.Certificate{cert},
+			NextProtos:     []string{"h2", "http/1.1"},
+			PreferChaCha20: true,
+		}, nil
+	},
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer ln.Close()
+
+// *chrometls.Conn implements ConnectionState() tls.ConnectionState and
+// HandshakeContext(context.Context) error, so net/http.Server handles
+// both HTTP/1.1 and HTTP/2 directly.
+log.Fatal(httpServer.Serve(ln))
+```
+
+For custom `net.Listener` wrappers (such as `TCPListener` with `MirrorHeaderConn`),
+use `chrometls.Server(rawConn, cfg)` or a reusable `chrometls.Acceptor` to share
+a single BoringSSL server `SSL_CTX`, stateless session ticket keys, and compiled
+credential cache across connections.
+
 ### HTTP/2
 
 ```go

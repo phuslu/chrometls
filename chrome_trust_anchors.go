@@ -63,3 +63,11 @@ var chromeTrustAnchorIntermediates = sync.OnceValue(func() []*x509.Certificate {
 	}
 	return certs
 })
+
+var chromeTrustAnchorIntermediatePool = sync.OnceValue(func() *x509.CertPool {
+	pool := x509.NewCertPool()
+	for _, ic := range chromeTrustAnchorIntermediates() {
+		pool.AddCert(ic)
+	}
+	return pool
+})

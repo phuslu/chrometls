@@ -11,7 +11,9 @@
 
 #include <brotli/decode.h>
 #include <openssl/bio.h>
+#include <openssl/bytestring.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/mem.h>
 #include <openssl/pool.h>
 #include <openssl/ssl.h>
@@ -55,9 +57,11 @@
 //   7. Rebuild every embedded target (`cd libchrometls && zig build embed`)
 //      and run `python3 libchrometls/sync_chromium.py --verify`,
 //      TestChromiumVersionSync, and TestClientHelloChromeFingerprint.
-//   8. Revalidate the internal SSLImpl record-state fields and
-//      bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(), including
-//      TLS 1.2/1.3 round trips and fallback after post-handshake state changes.
+//   8. Revalidate the internal SSLImpl record-state fields,
+//      bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(), and
+//      bssl::tls_open_app_data() used by chrome_tls_conn_open_app_data(),
+//      including TLS 1.2/1.3 round trips and fallback after post-handshake
+//      state changes.
 //
 // Treat changes to groups, cipher exclusions, signature preferences, ALPS,
 // extension permutation, or feature defaults as deliberate fingerprint changes,
@@ -65,9 +69,27 @@
 
 namespace {
 
-constexpr size_t kBioPairSize = 64 * 1024;
-constexpr size_t kReadBatchThreshold = 16 * 1024;
 constexpr size_t kMaxPendingSessions = 4;
+
+constexpr char kChaCha20CipherList[] =
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:"
+    "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:"
+    "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+
+constexpr uint16_t kTLS13ChaChaFirst[] = {
+    SSL_CIPHER_CHACHA20_POLY1305_SHA256,
+    SSL_CIPHER_AES_128_GCM_SHA256,
+    SSL_CIPHER_AES_256_GCM_SHA384,
+};
+
+constexpr uint32_t kTLS13ChaChaFlags[] = {
+    0,
+    SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT,
+    0,
+};
 
 // Mirrors DecompressBrotliCert() in
 // chromium/src/net/ssl/cert_compression.cc.
@@ -129,43 +151,60 @@ enum class DeferredReadStatus {
   kError,
 };
 
-struct ChromeTLSConn {
-  bssl::UniquePtr<SSL> ssl;
-  bssl::UniquePtr<BIO> network_bio;
-  VerifyState verify_state = VerifyState::kPending;
-  uint8_t verify_alert = SSL_AD_BAD_CERTIFICATE;
-  bool skip_verify = false;
-  std::deque<std::vector<uint8_t>> pending_sessions;
-  std::string last_error;
-  bool direct_read = false;
-  bool direct_write = false;
-  DeferredReadStatus deferred_read_status = DeferredReadStatus::kNone;
-};
-
 struct DirectReadBioState {
-  const uint8_t *in = nullptr;
+  const uint8_t* in = nullptr;
   size_t in_len = 0;
   size_t in_off = 0;
   std::vector<uint8_t> pending;
   size_t pending_off = 0;
 };
 
-int DirectReadBioCreate(BIO *bio) {
-  auto state = std::make_unique<DirectReadBioState>();
-  BIO_set_data(bio, state.release());
+struct DirectWriteBioState {
+  uint8_t* out = nullptr;
+  size_t out_cap = 0;
+  size_t out_len = 0;
+  std::vector<uint8_t> pending;
+  size_t pending_off = 0;
+};
+
+struct ChromeTLSConn {
+  // Declared before |ssl| so SSL (and its BIOs referencing these embedded
+  // states) is destroyed before these members.
+  DirectReadBioState read_bio;
+  DirectWriteBioState write_bio;
+
+  bssl::UniquePtr<SSL> ssl;
+  bool is_server = false;
+  VerifyState verify_state = VerifyState::kPending;
+  VerifyState cert_state = VerifyState::kPending;
+  uint8_t verify_alert = SSL_AD_BAD_CERTIFICATE;
+  bool skip_verify = false;
+  std::deque<std::vector<uint8_t>> pending_sessions;
+  std::vector<uint8_t> client_hello_raw;
+  uint8_t* ch_direct_out = nullptr;
+  size_t ch_direct_cap = 0;
+  size_t ch_direct_len = 0;
+  std::vector<uint8_t> server_alpn_wire;
+  std::string last_error;
+  bool direct_read = false;
+  bool direct_write = false;
+  DeferredReadStatus deferred_read_status = DeferredReadStatus::kNone;
+};
+
+int DirectReadBioCreate(BIO* bio) {
+  BIO_set_data(bio, nullptr);
   BIO_set_init(bio, 1);
   return 1;
 }
 
-int DirectReadBioDestroy(BIO *bio) {
-  delete static_cast<DirectReadBioState *>(BIO_get_data(bio));
+int DirectReadBioDestroy(BIO* bio) {
   BIO_set_data(bio, nullptr);
   BIO_set_init(bio, 0);
   return 1;
 }
 
-int DirectReadBioRead(BIO *bio, char *out, int out_len) {
-  auto *state = static_cast<DirectReadBioState *>(BIO_get_data(bio));
+int DirectReadBioRead(BIO* bio, char* out, int out_len) {
+  auto* state = static_cast<DirectReadBioState*>(BIO_get_data(bio));
   if (!state || !out || out_len <= 0) {
     return 0;
   }
@@ -194,14 +233,17 @@ int DirectReadBioRead(BIO *bio, char *out, int out_len) {
   return -1;
 }
 
-long DirectReadBioCtrl(BIO * /*bio*/,
-                       int cmd,
-                       long /*num*/,
-                       void * /*ptr*/) {
+long DirectReadBioCtrl(BIO* bio, int cmd, long /*num*/, void* /*ptr*/) {
+  auto* state = static_cast<DirectReadBioState*>(BIO_get_data(bio));
   switch (cmd) {
     case BIO_CTRL_FLUSH:
       return 1;
     case BIO_CTRL_PENDING:
+      if (!state) {
+        return 0;
+      }
+      return static_cast<long>((state->pending.size() - state->pending_off) +
+                               (state->in_len - state->in_off));
     case BIO_CTRL_WPENDING:
       return 0;
     case BIO_CTRL_EOF:
@@ -211,9 +253,9 @@ long DirectReadBioCtrl(BIO * /*bio*/,
   }
 }
 
-const BIO_METHOD *DirectReadBioMethod() {
-  static const BIO_METHOD *method = [] {
-    BIO_METHOD *created =
+const BIO_METHOD* DirectReadBioMethod() {
+  static const BIO_METHOD* method = [] {
+    BIO_METHOD* created =
         BIO_meth_new(BIO_TYPE_SOURCE_SINK, "chrometls direct read");
     if (!created ||
         !BIO_meth_set_create(created, DirectReadBioCreate) ||
@@ -221,40 +263,30 @@ const BIO_METHOD *DirectReadBioMethod() {
         !BIO_meth_set_read(created, DirectReadBioRead) ||
         !BIO_meth_set_ctrl(created, DirectReadBioCtrl)) {
       BIO_meth_free(created);
-      return static_cast<const BIO_METHOD *>(nullptr);
+      return static_cast<const BIO_METHOD*>(nullptr);
     }
-    return static_cast<const BIO_METHOD *>(created);
+    return static_cast<const BIO_METHOD*>(created);
   }();
   return method;
 }
 
-struct DirectWriteBioState {
-  uint8_t *out = nullptr;
-  size_t out_cap = 0;
-  size_t out_len = 0;
-  std::vector<uint8_t> pending;
-  size_t pending_off = 0;
-};
-
-int DirectWriteBioCreate(BIO *bio) {
-  auto state = std::make_unique<DirectWriteBioState>();
-  BIO_set_data(bio, state.release());
+int DirectWriteBioCreate(BIO* bio) {
+  BIO_set_data(bio, nullptr);
   BIO_set_init(bio, 1);
   return 1;
 }
 
-int DirectWriteBioDestroy(BIO *bio) {
-  delete static_cast<DirectWriteBioState *>(BIO_get_data(bio));
+int DirectWriteBioDestroy(BIO* bio) {
   BIO_set_data(bio, nullptr);
   BIO_set_init(bio, 0);
   return 1;
 }
 
-int DirectWriteBioWrite(BIO *bio,
-                        const char *in,
+int DirectWriteBioWrite(BIO* bio,
+                        const char* in,
                         size_t len,
-                        size_t *out_written) {
-  auto *state = static_cast<DirectWriteBioState *>(BIO_get_data(bio));
+                        size_t* out_written) {
+  auto* state = static_cast<DirectWriteBioState*>(BIO_get_data(bio));
   if (!state || !out_written) {
     return 0;
   }
@@ -280,16 +312,17 @@ int DirectWriteBioWrite(BIO *bio,
   return 1;
 }
 
-long DirectWriteBioCtrl(BIO * /*bio*/,
-                        int cmd,
-                        long /*num*/,
-                        void * /*ptr*/) {
+long DirectWriteBioCtrl(BIO* bio, int cmd, long /*num*/, void* /*ptr*/) {
+  auto* state = static_cast<DirectWriteBioState*>(BIO_get_data(bio));
   switch (cmd) {
     case BIO_CTRL_FLUSH:
       return 1;
     case BIO_CTRL_PENDING:
     case BIO_CTRL_WPENDING:
-      return 0;
+      if (!state) {
+        return 0;
+      }
+      return static_cast<long>(state->pending.size() - state->pending_off);
     case BIO_CTRL_EOF:
       return 0;
     default:
@@ -297,9 +330,9 @@ long DirectWriteBioCtrl(BIO * /*bio*/,
   }
 }
 
-const BIO_METHOD *DirectWriteBioMethod() {
-  static const BIO_METHOD *method = [] {
-    BIO_METHOD *created =
+const BIO_METHOD* DirectWriteBioMethod() {
+  static const BIO_METHOD* method = [] {
+    BIO_METHOD* created =
         BIO_meth_new(BIO_TYPE_SOURCE_SINK, "chrometls direct write");
     if (!created ||
         !BIO_meth_set_create(created, DirectWriteBioCreate) ||
@@ -307,93 +340,92 @@ const BIO_METHOD *DirectWriteBioMethod() {
         !BIO_meth_set_write_ex(created, DirectWriteBioWrite) ||
         !BIO_meth_set_ctrl(created, DirectWriteBioCtrl)) {
       BIO_meth_free(created);
-      return static_cast<const BIO_METHOD *>(nullptr);
+      return static_cast<const BIO_METHOD*>(nullptr);
     }
-    return static_cast<const BIO_METHOD *>(created);
+    return static_cast<const BIO_METHOD*>(created);
   }();
   return method;
 }
 
-DirectWriteBioState *GetDirectWriteState(ChromeTLSConn *conn) {
-  if (!conn || !conn->direct_write || !conn->ssl) {
-    return nullptr;
+bool AttachDirectBios(ChromeTLSConn* conn) {
+  const BIO_METHOD* read_method = DirectReadBioMethod();
+  const BIO_METHOD* write_method = DirectWriteBioMethod();
+  if (!read_method || !write_method) {
+    return false;
   }
-  BIO *bio = SSL_get_wbio(conn->ssl.get());
-  if (!bio) {
-    return nullptr;
+  BIO* rbio = BIO_new(read_method);
+  BIO* wbio = BIO_new(write_method);
+  if (!rbio || !wbio) {
+    BIO_free(rbio);
+    BIO_free(wbio);
+    return false;
   }
-  return static_cast<DirectWriteBioState *>(BIO_get_data(bio));
+  BIO_set_data(rbio, &conn->read_bio);
+  BIO_set_data(wbio, &conn->write_bio);
+  SSL_set_bio(conn->ssl.get(), rbio, wbio);
+  conn->direct_read = true;
+  conn->direct_write = true;
+  return true;
 }
 
-DirectReadBioState *GetDirectReadState(ChromeTLSConn *conn) {
-  if (!conn || !conn->direct_read || !conn->ssl) {
-    return nullptr;
-  }
-  BIO *bio = SSL_get_rbio(conn->ssl.get());
-  if (!bio) {
-    return nullptr;
-  }
-  return static_cast<DirectReadBioState *>(BIO_get_data(bio));
+inline void BeginDirectInput(ChromeTLSConn* conn,
+                             const uint8_t* wire_in,
+                             size_t wire_len) {
+  conn->read_bio.in = wire_in;
+  conn->read_bio.in_len = wire_len;
+  conn->read_bio.in_off = 0;
 }
 
-void BeginDirectInput(ChromeTLSConn *conn,
-                      const uint8_t *wire_in,
-                      size_t wire_len) {
-  DirectReadBioState *state = GetDirectReadState(conn);
-  if (!state) {
-    return;
-  }
-  state->in = wire_in;
-  state->in_len = wire_len;
-  state->in_off = 0;
-}
-
-size_t EndDirectInput(ChromeTLSConn *conn) {
-  DirectReadBioState *state = GetDirectReadState(conn);
-  if (!state) {
-    return 0;
-  }
-  size_t consumed = state->in_off;
-  state->in = nullptr;
-  state->in_len = 0;
-  state->in_off = 0;
+inline size_t EndDirectInput(ChromeTLSConn* conn) {
+  size_t consumed = conn->read_bio.in_off;
+  conn->read_bio.in = nullptr;
+  conn->read_bio.in_len = 0;
+  conn->read_bio.in_off = 0;
   return consumed;
 }
 
-void BeginDirectOutput(ChromeTLSConn *conn,
-                       uint8_t *wire_out,
-                       size_t wire_cap) {
-  DirectWriteBioState *state = GetDirectWriteState(conn);
-  if (!state) {
-    return;
-  }
-  state->out = wire_out;
-  state->out_cap = wire_cap;
-  state->out_len = 0;
+inline void BeginDirectOutput(ChromeTLSConn* conn,
+                              uint8_t* wire_out,
+                              size_t wire_cap) {
+  DirectWriteBioState& state = conn->write_bio;
+  state.out = wire_out;
+  state.out_cap = wire_cap;
+  state.out_len = 0;
 
-  if (state->pending_off < state->pending.size() && wire_cap > 0) {
-    size_t copied = std::min(state->pending.size() - state->pending_off,
-                             static_cast<size_t>(wire_cap));
-    std::memcpy(wire_out, state->pending.data() + state->pending_off, copied);
-    state->pending_off += copied;
-    state->out_len = copied;
-    if (state->pending_off == state->pending.size()) {
-      state->pending.clear();
-      state->pending_off = 0;
+  if (state.pending_off < state.pending.size() && wire_cap > 0) {
+    size_t copied = std::min(state.pending.size() - state.pending_off, wire_cap);
+    std::memcpy(wire_out, state.pending.data() + state.pending_off, copied);
+    state.pending_off += copied;
+    state.out_len = copied;
+    if (state.pending_off == state.pending.size()) {
+      state.pending.clear();
+      state.pending_off = 0;
     }
   }
 }
 
-size_t EndDirectOutput(ChromeTLSConn *conn) {
-  DirectWriteBioState *state = GetDirectWriteState(conn);
-  if (!state) {
-    return 0;
-  }
-  size_t written = state->out_len;
-  state->out = nullptr;
-  state->out_cap = 0;
-  state->out_len = 0;
+inline size_t EndDirectOutput(ChromeTLSConn* conn) {
+  DirectWriteBioState& state = conn->write_bio;
+  size_t written = state.out_len;
+  state.out = nullptr;
+  state.out_cap = 0;
+  state.out_len = 0;
   return written;
+}
+
+void FreeChaCha20Ctx(void* /*parent*/,
+                     void* ptr,
+                     CRYPTO_EX_DATA* /*ad*/,
+                     int /*index*/,
+                     long /*argl*/,
+                     void* /*argp*/) {
+  SSL_CTX_free(static_cast<SSL_CTX*>(ptr));
+}
+
+int GetChaCha20CtxExDataIndex() {
+  static const int idx =
+      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, FreeChaCha20Ctx);
+  return idx;
 }
 
 int GetConnExDataIndex() {
@@ -459,6 +491,65 @@ int NewSessionCallback(SSL* ssl, SSL_SESSION* session) {
   return 0;
 }
 
+enum ssl_select_cert_result_t ServerSelectCertCallback(
+    const SSL_CLIENT_HELLO* ch) {
+  if (!ch || !ch->ssl) {
+    return ssl_select_cert_error;
+  }
+  ChromeTLSConn* conn = GetConn(ch->ssl);
+  if (!conn) {
+    return ssl_select_cert_error;
+  }
+  switch (conn->cert_state) {
+    case VerifyState::kPending:
+      if (ch->client_hello && ch->client_hello_len > 0) {
+        if (conn->ch_direct_out && conn->write_bio.out_len == 0 &&
+            ch->client_hello_len <= conn->ch_direct_cap) {
+          std::memcpy(conn->ch_direct_out, ch->client_hello,
+                      ch->client_hello_len);
+          conn->ch_direct_len = ch->client_hello_len;
+          conn->client_hello_raw.clear();
+        } else {
+          conn->ch_direct_len = 0;
+          conn->client_hello_raw.assign(
+              ch->client_hello, ch->client_hello + ch->client_hello_len);
+        }
+      } else {
+        conn->ch_direct_len = 0;
+        conn->client_hello_raw.clear();
+      }
+      return ssl_select_cert_retry;
+    case VerifyState::kOk:
+      return ssl_select_cert_success;
+    case VerifyState::kFailed:
+      return ssl_select_cert_error;
+  }
+  return ssl_select_cert_error;
+}
+
+int ServerAlpnSelectCallback(SSL* ssl,
+                             const uint8_t** out,
+                             uint8_t* out_len,
+                             const uint8_t* in,
+                             unsigned in_len,
+                             void* /*arg*/) {
+  ChromeTLSConn* conn = GetConn(ssl);
+  if (!conn || conn->server_alpn_wire.empty()) {
+    return SSL_TLSEXT_ERR_NOACK;
+  }
+  unsigned char* selected = nullptr;
+  unsigned char selected_len = 0;
+  if (SSL_select_next_proto(
+          &selected, &selected_len, conn->server_alpn_wire.data(),
+          static_cast<unsigned>(conn->server_alpn_wire.size()), in, in_len) ==
+      OPENSSL_NPN_NEGOTIATED) {
+    *out = selected;
+    *out_len = selected_len;
+    return SSL_TLSEXT_ERR_OK;
+  }
+  return SSL_TLSEXT_ERR_NOACK;
+}
+
 int32_t MapSSLError(ChromeTLSConn* conn, int ret) {
   int ssl_err = SSL_get_error(conn->ssl.get(), ret);
   switch (ssl_err) {
@@ -468,6 +559,8 @@ int32_t MapSSLError(ChromeTLSConn* conn, int ret) {
       return CHROME_TLS_WANT_WRITE;
     case SSL_ERROR_WANT_CERTIFICATE_VERIFY:
       return CHROME_TLS_WANT_VERIFY;
+    case SSL_ERROR_PENDING_CERTIFICATE:
+      return CHROME_TLS_WANT_CERT;
     case SSL_ERROR_ZERO_RETURN:
       return CHROME_TLS_OK;
     default:
@@ -516,11 +609,205 @@ uintptr_t chrome_tls_ctx_new(void) {
     return 0;
   }
 
+  // Move static Chrome client defaults onto SSL_CTX so per-connection creation
+  // avoids re-parsing cipher strings and copying static preference arrays.
+  static const uint16_t kGroupsChrome[] = {
+      SSL_GROUP_X25519_MLKEM768,
+      SSL_GROUP_X25519,
+      SSL_GROUP_SECP256R1,
+      SSL_GROUP_SECP384R1,
+  };
+  static const uint16_t kVerifyPrefs[] = {
+      SSL_SIGN_ML_DSA_44,
+      SSL_SIGN_ML_DSA_65,
+      SSL_SIGN_ML_DSA_87,
+      SSL_SIGN_ECDSA_SECP256R1_SHA256,
+      SSL_SIGN_RSA_PSS_RSAE_SHA256,
+      SSL_SIGN_RSA_PKCS1_SHA256,
+      SSL_SIGN_ECDSA_SECP384R1_SHA384,
+      SSL_SIGN_RSA_PSS_RSAE_SHA384,
+      SSL_SIGN_RSA_PKCS1_SHA384,
+      SSL_SIGN_RSA_PSS_RSAE_SHA512,
+      SSL_SIGN_RSA_PKCS1_SHA512,
+  };
+  if (!SSL_CTX_set_min_proto_version(ctx->ssl_ctx.get(), TLS1_2_VERSION) ||
+      !SSL_CTX_set_max_proto_version(ctx->ssl_ctx.get(), TLS1_3_VERSION) ||
+      !SSL_CTX_set_strict_cipher_list(ctx->ssl_ctx.get(),
+                                      "ALL:!aPSK:!ECDSA+SHA1:!3DES") ||
+      !SSL_CTX_set_verify_algorithm_prefs(ctx->ssl_ctx.get(), kVerifyPrefs,
+                                          std::size(kVerifyPrefs)) ||
+      !SSL_CTX_set1_group_ids(ctx->ssl_ctx.get(), kGroupsChrome,
+                              std::size(kGroupsChrome))) {
+    ERR_clear_error();
+    return 0;
+  }
+  SSL_CTX_set_options(ctx->ssl_ctx.get(), SSL_OP_LEGACY_SERVER_CONNECT);
+  SSL_CTX_set_mode(ctx->ssl_ctx.get(),
+                   SSL_MODE_CBC_RECORD_SPLITTING |
+                       SSL_MODE_ENABLE_FALSE_START |
+                       SSL_MODE_ENABLE_PARTIAL_WRITE |
+                       SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  SSL_CTX_enable_signed_cert_timestamps(ctx->ssl_ctx.get());
+  SSL_CTX_enable_ocsp_stapling(ctx->ssl_ctx.get());
+  SSL_CTX_set_permute_extensions(ctx->ssl_ctx.get(), 1);
+
+  return reinterpret_cast<uintptr_t>(ctx.release());
+}
+
+uintptr_t chrome_tls_server_ctx_new(void) {
+  auto ctx = std::make_unique<ChromeTLSContext>();
+  ctx->ssl_ctx.reset(SSL_CTX_new(TLS_server_method()));
+  if (!ctx->ssl_ctx) {
+    return 0;
+  }
+
+  // Stateless session tickets (TLS 1.2 + TLS 1.3) work lock-free without
+  // BoringSSL's internal stateful session-ID table.
+  SSL_CTX_set_session_cache_mode(
+      ctx->ssl_ctx.get(), SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_INTERNAL);
+  SSL_CTX_set_timeout(ctx->ssl_ctx.get(), 7200);
+  if (!SSL_CTX_set_min_proto_version(ctx->ssl_ctx.get(), TLS1_2_VERSION) ||
+      !SSL_CTX_set_max_proto_version(ctx->ssl_ctx.get(), TLS1_3_VERSION) ||
+      !SSL_CTX_set_strict_cipher_list(ctx->ssl_ctx.get(), "ALL:!aPSK:!3DES")) {
+    ERR_clear_error();
+    return 0;
+  }
+  SSL_CTX_set_mode(ctx->ssl_ctx.get(),
+                   SSL_MODE_ENABLE_PARTIAL_WRITE |
+                       SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+  SSL_CTX_set_select_certificate_cb(ctx->ssl_ctx.get(),
+                                    ServerSelectCertCallback);
+  SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx.get(), ServerAlpnSelectCallback,
+                             nullptr);
+
+  // Pre-build a sibling SSL_CTX with ChaCha20 cipher lists already parsed so
+  // PreferChaCha20 connections can switch via SSL_set_SSL_CTX (keeping
+  // ssl->session_ctx pointing to ctx->ssl_ctx for shared session tickets and
+  // automatic 48h ticket key rotation) without re-parsing the cipher string.
+  bssl::UniquePtr<SSL_CTX> chacha_ctx(SSL_CTX_new(TLS_server_method()));
+  if (chacha_ctx &&
+      SSL_CTX_set_min_proto_version(chacha_ctx.get(), TLS1_2_VERSION) &&
+      SSL_CTX_set_max_proto_version(chacha_ctx.get(), TLS1_3_VERSION) &&
+      SSL_CTX_set1_tls13_ciphers(chacha_ctx.get(), kTLS13ChaChaFirst,
+                                 kTLS13ChaChaFlags,
+                                 std::size(kTLS13ChaChaFirst)) &&
+      SSL_CTX_set_strict_cipher_list(chacha_ctx.get(), kChaCha20CipherList)) {
+    SSL_CTX_set_options(chacha_ctx.get(), SSL_OP_CIPHER_SERVER_PREFERENCE);
+    SSL_CTX_set_mode(chacha_ctx.get(),
+                     SSL_MODE_ENABLE_PARTIAL_WRITE |
+                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    SSL_CTX_set_select_certificate_cb(chacha_ctx.get(),
+                                      ServerSelectCertCallback);
+    SSL_CTX_set_alpn_select_cb(chacha_ctx.get(), ServerAlpnSelectCallback,
+                               nullptr);
+    if (SSL_CTX_set_ex_data(ctx->ssl_ctx.get(), GetChaCha20CtxExDataIndex(),
+                            chacha_ctx.get())) {
+      chacha_ctx.release();
+    }
+  } else {
+    ERR_clear_error();
+  }
+
   return reinterpret_cast<uintptr_t>(ctx.release());
 }
 
 void chrome_tls_ctx_free(uintptr_t ctx_handle) {
   delete reinterpret_cast<ChromeTLSContext*>(ctx_handle);
+}
+
+uintptr_t chrome_tls_cred_new(uint32_t /*flags*/,
+                              const uint8_t* cert_chain_buf,
+                              int32_t cert_chain_len,
+                              const uint8_t* key_pkcs8_der,
+                              int32_t key_len) {
+  if (!cert_chain_buf || cert_chain_len <= 0 || !key_pkcs8_der ||
+      key_len <= 0) {
+    return 0;
+  }
+
+  std::vector<bssl::UniquePtr<CRYPTO_BUFFER>> owned_certs;
+  std::vector<CRYPTO_BUFFER*> raw_certs;
+  size_t off = 0;
+  const size_t total = static_cast<size_t>(cert_chain_len);
+  while (off < total) {
+    if (off + 4 > total) {
+      return 0;
+    }
+    uint32_t der_len =
+        static_cast<uint32_t>(cert_chain_buf[off + 0]) |
+        (static_cast<uint32_t>(cert_chain_buf[off + 1]) << 8) |
+        (static_cast<uint32_t>(cert_chain_buf[off + 2]) << 16) |
+        (static_cast<uint32_t>(cert_chain_buf[off + 3]) << 24);
+    off += 4;
+    if (der_len == 0 || off + der_len > total) {
+      return 0;
+    }
+    bssl::UniquePtr<CRYPTO_BUFFER> buf(
+        CRYPTO_BUFFER_new(cert_chain_buf + off, der_len, nullptr));
+    if (!buf) {
+      return 0;
+    }
+    raw_certs.push_back(buf.get());
+    owned_certs.push_back(std::move(buf));
+    off += der_len;
+  }
+  if (raw_certs.empty()) {
+    return 0;
+  }
+
+  CBS key_cbs;
+  CBS_init(&key_cbs, key_pkcs8_der, static_cast<size_t>(key_len));
+  bssl::UniquePtr<EVP_PKEY> pkey(EVP_parse_private_key(&key_cbs));
+  if (!pkey || CBS_len(&key_cbs) != 0) {
+    ERR_clear_error();
+    return 0;
+  }
+
+  bssl::UniquePtr<SSL_CREDENTIAL> cred(SSL_CREDENTIAL_new_x509());
+  if (!cred ||
+      !SSL_CREDENTIAL_set1_cert_chain(cred.get(), raw_certs.data(),
+                                      raw_certs.size()) ||
+      !SSL_CREDENTIAL_set1_private_key(cred.get(), pkey.get())) {
+    ERR_clear_error();
+    return 0;
+  }
+
+  return reinterpret_cast<uintptr_t>(cred.release());
+}
+
+int32_t chrome_tls_cred_set_extensions(uintptr_t cred_handle,
+                                       const uint8_t* ocsp_staple,
+                                       int32_t ocsp_len,
+                                       const uint8_t* sct_list,
+                                       int32_t sct_len) {
+  auto* cred = reinterpret_cast<SSL_CREDENTIAL*>(cred_handle);
+  if (!cred) {
+    return CHROME_TLS_ERR;
+  }
+  if (ocsp_staple && ocsp_len > 0) {
+    bssl::UniquePtr<CRYPTO_BUFFER> ocsp_buf(
+        CRYPTO_BUFFER_new(ocsp_staple, static_cast<size_t>(ocsp_len), nullptr));
+    if (!ocsp_buf ||
+        !SSL_CREDENTIAL_set1_ocsp_response(cred, ocsp_buf.get())) {
+      ERR_clear_error();
+      return CHROME_TLS_ERR;
+    }
+  }
+  if (sct_list && sct_len > 0) {
+    bssl::UniquePtr<CRYPTO_BUFFER> sct_buf(
+        CRYPTO_BUFFER_new(sct_list, static_cast<size_t>(sct_len), nullptr));
+    if (!sct_buf ||
+        !SSL_CREDENTIAL_set1_signed_cert_timestamp_list(cred, sct_buf.get())) {
+      ERR_clear_error();
+      return CHROME_TLS_ERR;
+    }
+  }
+  return CHROME_TLS_OK;
+}
+
+void chrome_tls_cred_free(uintptr_t cred_handle) {
+  SSL_CREDENTIAL_free(reinterpret_cast<SSL_CREDENTIAL*>(cred_handle));
 }
 
 uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
@@ -543,14 +830,9 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
   SSL* ssl = conn->ssl.get();
   SSL_set_ex_data(ssl, GetConnExDataIndex(), conn.get());
 
-  BIO* internal_bio = nullptr;
-  BIO* network_bio = nullptr;
-  if (!BIO_new_bio_pair(&internal_bio, kBioPairSize, &network_bio,
-                        kBioPairSize)) {
+  if (!AttachDirectBios(conn.get())) {
     return 0;
   }
-  SSL_set_bio(ssl, internal_bio, internal_bio);
-  conn->network_bio.reset(network_bio);
 
   if (sni && sni[0] != '\0') {
     if (!SSL_set_tlsext_host_name(ssl, sni)) {
@@ -558,10 +840,8 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
     }
   }
 
-  // In normal mode, mirror kDefaultSSLSupportedGroups from
-  // SSLContextConfig::SSLContextConfig() in
-  // chromium/src/net/ssl/ssl_config_service.cc. NO_POST_QUANTUM is a
-  // chrometls extension that removes X25519MLKEM768 from that list.
+  // In normal mode, SSL_CTX already carries kGroupsChrome. NO_POST_QUANTUM
+  // overrides supported groups and key shares to drop X25519MLKEM768.
   if ((flags & CHROME_TLS_FLAG_NO_POST_QUANTUM) != 0) {
     static const uint16_t kGroupsNoPQ[] = {
         SSL_GROUP_X25519,
@@ -577,66 +857,22 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
       return 0;
     }
   } else {
-    static const uint16_t kGroupsChrome[] = {
-        SSL_GROUP_X25519_MLKEM768,
-        SSL_GROUP_X25519,
-        SSL_GROUP_SECP256R1,
-        SSL_GROUP_SECP384R1,
-    };
     static const uint16_t kKeySharesChrome[] = {
         SSL_GROUP_X25519_MLKEM768,
         SSL_GROUP_X25519,
     };
-    if (!SSL_set1_group_ids(ssl, kGroupsChrome, std::size(kGroupsChrome)) ||
-        !SSL_set1_client_key_shares(ssl, kKeySharesChrome,
+    if (!SSL_set1_client_key_shares(ssl, kKeySharesChrome,
                                     std::size(kKeySharesChrome))) {
       return 0;
     }
   }
 
-  // Mirror connection-level TLS setup from
-  // chromium/src/net/socket/ssl_client_socket_impl.cc,
-  // SSLClientSocketImpl::Init(). Chromium feature-gated choices affected by
-  // the CHROME_TLS_FLAG_* options are documented in chrome_tls.h.
-  uint16_t min_ver = (flags & CHROME_TLS_FLAG_TLS13_ONLY) ? TLS1_3_VERSION
-                                                          : TLS1_2_VERSION;
-  if (!SSL_set_min_proto_version(ssl, min_ver) ||
-      !SSL_set_max_proto_version(ssl, TLS1_3_VERSION)) {
-    return 0;
-  }
-
-  SSL_set_options(ssl, SSL_OP_LEGACY_SERVER_CONNECT);
-  SSL_set_mode(ssl, SSL_MODE_CBC_RECORD_SPLITTING |
-                        SSL_MODE_ENABLE_FALSE_START |
-                        SSL_MODE_ENABLE_PARTIAL_WRITE |
-                        SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-
-  // Mirror the default cipher exclusions in
-  // chromium/src/net/socket/ssl_client_socket_impl.cc,
-  // SSLClientSocketImpl::Init().
-  if (!SSL_set_strict_cipher_list(ssl, "ALL:!aPSK:!ECDSA+SHA1:!3DES")) {
-    return 0;
-  }
-
-  // Mirror kVerifyPrefs in
-  // chromium/src/net/socket/ssl_client_socket_impl.cc,
-  // SSLClientSocketImpl::Init().
-  static const uint16_t kVerifyPrefs[] = {
-      SSL_SIGN_ML_DSA_44,
-      SSL_SIGN_ML_DSA_65,
-      SSL_SIGN_ML_DSA_87,
-      SSL_SIGN_ECDSA_SECP256R1_SHA256,
-      SSL_SIGN_RSA_PSS_RSAE_SHA256,
-      SSL_SIGN_RSA_PKCS1_SHA256,
-      SSL_SIGN_ECDSA_SECP384R1_SHA384,
-      SSL_SIGN_RSA_PSS_RSAE_SHA384,
-      SSL_SIGN_RSA_PKCS1_SHA384,
-      SSL_SIGN_RSA_PSS_RSAE_SHA512,
-      SSL_SIGN_RSA_PKCS1_SHA512,
-  };
-  if (!SSL_set_verify_algorithm_prefs(ssl, kVerifyPrefs,
-                                      std::size(kVerifyPrefs))) {
-    return 0;
+  // Static version, cipher list, verify prefs, options, modes, SCT, OCSP, and
+  // extension permutation defaults are inherited from SSL_CTX.
+  if ((flags & CHROME_TLS_FLAG_TLS13_ONLY) != 0) {
+    if (!SSL_set_min_proto_version(ssl, TLS1_3_VERSION)) {
+      return 0;
+    }
   }
 
   SSL_set_alps_use_new_codepoint(
@@ -656,19 +892,190 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
     }
   }
 
-  SSL_enable_signed_cert_timestamps(ssl);
-  SSL_enable_ocsp_stapling(ssl);
   SSL_set_renegotiate_mode(ssl, ssl_renegotiate_explicit);
   SSL_set_shed_handshake_config(ssl, 1);
 
   if ((flags & CHROME_TLS_FLAG_NO_ECH_GREASE) == 0) {
     SSL_set_enable_ech_grease(ssl, 1);
   }
-  if ((flags & CHROME_TLS_FLAG_NO_PERMUTE_EXT) == 0) {
-    SSL_set_permute_extensions(ssl, 1);
+  if ((flags & CHROME_TLS_FLAG_NO_PERMUTE_EXT) != 0) {
+    SSL_set_permute_extensions(ssl, 0);
   }
 
   SSL_set_connect_state(ssl);
+  return reinterpret_cast<uintptr_t>(conn.release());
+}
+
+static int32_t ApplyServerParams(ChromeTLSConn* conn,
+                                 const uint8_t* alpn_wire,
+                                 int32_t alpn_len,
+                                 const uint64_t* params,
+                                 int32_t params_count) {
+  if (!conn || !conn->ssl || !conn->is_server || !params || params_count < 1 ||
+      (alpn_len > 0 && !alpn_wire) || alpn_len < 0) {
+    return CHROME_TLS_ERR;
+  }
+
+  std::vector<uint8_t>().swap(conn->client_hello_raw);
+
+  const uint64_t opts = params[0];
+  if ((opts & CHROME_TLS_SERVER_OPT_REJECT) != 0) {
+    conn->cert_state = VerifyState::kFailed;
+    return CHROME_TLS_OK;
+  }
+
+  SSL* ssl = conn->ssl.get();
+  ERR_clear_error();
+
+  uint16_t min_ver = static_cast<uint16_t>(opts & 0xffffu);
+  uint16_t max_ver = static_cast<uint16_t>((opts >> 16) & 0xffffu);
+  if (min_ver == 0) {
+    min_ver = TLS1_2_VERSION;
+  }
+  if (max_ver == 0) {
+    max_ver = TLS1_3_VERSION;
+  }
+  if (min_ver > max_ver) {
+    conn->last_error = "invalid server protocol version range";
+    conn->cert_state = VerifyState::kFailed;
+    return CHROME_TLS_ERR;
+  }
+  if (min_ver != TLS1_2_VERSION && !SSL_set_min_proto_version(ssl, min_ver)) {
+    CaptureLastError(conn, "invalid server min protocol version");
+    conn->cert_state = VerifyState::kFailed;
+    return CHROME_TLS_ERR;
+  }
+  if (max_ver != TLS1_3_VERSION && !SSL_set_max_proto_version(ssl, max_ver)) {
+    CaptureLastError(conn, "invalid server max protocol version");
+    conn->cert_state = VerifyState::kFailed;
+    return CHROME_TLS_ERR;
+  }
+
+  if ((opts & CHROME_TLS_SERVER_OPT_DISABLE_TICKETS) != 0) {
+    SSL_set_options(ssl, SSL_OP_NO_TICKET);
+  }
+
+  if ((opts & CHROME_TLS_SERVER_OPT_NO_POST_QUANTUM) != 0) {
+    static const uint16_t kGroupsNoPQ[] = {
+        SSL_GROUP_X25519,
+        SSL_GROUP_SECP256R1,
+        SSL_GROUP_SECP384R1,
+    };
+    if (!SSL_set1_group_ids(ssl, kGroupsNoPQ, std::size(kGroupsNoPQ))) {
+      CaptureLastError(conn, "SSL_set1_group_ids failed");
+      conn->cert_state = VerifyState::kFailed;
+      return CHROME_TLS_ERR;
+    }
+  }
+
+  if ((opts & CHROME_TLS_SERVER_OPT_PREFER_CHACHA20) != 0) {
+    auto* chacha_ctx = static_cast<SSL_CTX*>(
+        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), GetChaCha20CtxExDataIndex()));
+    if (chacha_ctx) {
+      if (!SSL_set_SSL_CTX(ssl, chacha_ctx) ||
+          !SSL_set1_tls13_ciphers(ssl, kTLS13ChaChaFirst, kTLS13ChaChaFlags,
+                                  std::size(kTLS13ChaChaFirst))) {
+        CaptureLastError(conn, "configure chacha20 cipher preference failed");
+        conn->cert_state = VerifyState::kFailed;
+        return CHROME_TLS_ERR;
+      }
+      SSL_set_options(ssl, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    } else if (!SSL_set1_tls13_ciphers(ssl, kTLS13ChaChaFirst,
+                                       kTLS13ChaChaFlags,
+                                       std::size(kTLS13ChaChaFirst)) ||
+               !SSL_set_strict_cipher_list(ssl, kChaCha20CipherList)) {
+      CaptureLastError(conn, "configure chacha20 cipher preference failed");
+      conn->cert_state = VerifyState::kFailed;
+      return CHROME_TLS_ERR;
+    } else {
+      SSL_set_options(ssl, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    }
+  } else if ((opts & CHROME_TLS_SERVER_OPT_PREFER_SERVER_CIPHERS) != 0) {
+    SSL_set_options(ssl, SSL_OP_CIPHER_SERVER_PREFERENCE);
+  }
+
+  if (alpn_wire && alpn_len > 0) {
+    conn->server_alpn_wire.assign(alpn_wire, alpn_wire + alpn_len);
+  } else {
+    conn->server_alpn_wire.clear();
+  }
+
+  for (int32_t i = 1; i < params_count; ++i) {
+    if (params[i] == 0) {
+      continue;
+    }
+    auto* cred = reinterpret_cast<const SSL_CREDENTIAL*>(
+        static_cast<uintptr_t>(params[i]));
+    if (!SSL_add1_credential(ssl, cred)) {
+      CaptureLastError(conn, "SSL_add1_credential failed");
+      conn->cert_state = VerifyState::kFailed;
+      return CHROME_TLS_ERR;
+    }
+  }
+
+  conn->cert_state = VerifyState::kOk;
+  return CHROME_TLS_OK;
+}
+
+uintptr_t chrome_tls_server_conn_new(uintptr_t ctx_handle, uint32_t /*flags*/) {
+  auto* ctx = reinterpret_cast<ChromeTLSContext*>(ctx_handle);
+  if (!ctx || !ctx->ssl_ctx) {
+    return 0;
+  }
+
+  auto conn = std::make_unique<ChromeTLSConn>();
+  conn->is_server = true;
+  conn->ssl.reset(SSL_new(ctx->ssl_ctx.get()));
+  if (!conn->ssl) {
+    return 0;
+  }
+
+  SSL* ssl = conn->ssl.get();
+  SSL_set_ex_data(ssl, GetConnExDataIndex(), conn.get());
+
+  if (!AttachDirectBios(conn.get())) {
+    return 0;
+  }
+
+  SSL_set_shed_handshake_config(ssl, 1);
+  SSL_set_accept_state(ssl);
+
+  return reinterpret_cast<uintptr_t>(conn.release());
+}
+
+uintptr_t chrome_tls_server_conn_new_params(uintptr_t ctx_handle,
+                                            const uint8_t* alpn_wire,
+                                            int32_t alpn_len,
+                                            const uint64_t* params,
+                                            int32_t params_count) {
+  auto* ctx = reinterpret_cast<ChromeTLSContext*>(ctx_handle);
+  if (!ctx || !ctx->ssl_ctx || !params || params_count < 1 ||
+      (alpn_len > 0 && !alpn_wire) || alpn_len < 0) {
+    return 0;
+  }
+
+  auto conn = std::make_unique<ChromeTLSConn>();
+  conn->is_server = true;
+  conn->ssl.reset(SSL_new(ctx->ssl_ctx.get()));
+  if (!conn->ssl) {
+    return 0;
+  }
+
+  SSL* ssl = conn->ssl.get();
+  SSL_set_ex_data(ssl, GetConnExDataIndex(), conn.get());
+
+  if (!AttachDirectBios(conn.get())) {
+    return 0;
+  }
+
+  SSL_set_shed_handshake_config(ssl, 1);
+  SSL_set_accept_state(ssl);
+
+  if (ApplyServerParams(conn.get(), alpn_wire, alpn_len, params,
+                        params_count) != CHROME_TLS_OK) {
+    return 0;
+  }
+
   return reinterpret_cast<uintptr_t>(conn.release());
 }
 
@@ -676,73 +1083,31 @@ void chrome_tls_conn_free(uintptr_t conn_handle) {
   delete reinterpret_cast<ChromeTLSConn*>(conn_handle);
 }
 
+int32_t chrome_tls_conn_close(uintptr_t conn_handle,
+                              uint8_t* wire_out,
+                              int32_t wire_cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn) {
+    return 0;
+  }
+  int32_t written = 0;
+  if (conn->ssl && wire_out && wire_cap > 0) {
+    ERR_clear_error();
+    BeginDirectOutput(conn, wire_out, static_cast<size_t>(wire_cap));
+    (void)SSL_shutdown(conn->ssl.get());
+    written = static_cast<int32_t>(EndDirectOutput(conn));
+  }
+  delete conn;
+  return written;
+}
+
 int32_t chrome_tls_conn_enable_direct_io(uintptr_t conn_handle) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
   if (!conn || !conn->ssl) {
     return CHROME_TLS_ERR;
   }
-  if (conn->direct_read && conn->direct_write) {
-    return CHROME_TLS_OK;
-  }
-
-  const BIO_METHOD* read_method = DirectReadBioMethod();
-  const BIO_METHOD* write_method = DirectWriteBioMethod();
-  if (!read_method || !write_method) {
-    return CHROME_TLS_ERR;
-  }
-  BIO* direct_read_bio = BIO_new(read_method);
-  BIO* direct_write_bio = BIO_new(write_method);
-  if (!direct_read_bio || !direct_write_bio) {
-    BIO_free(direct_read_bio);
-    BIO_free(direct_write_bio);
-    return CHROME_TLS_ERR;
-  }
-
-  auto* direct_read =
-      static_cast<DirectReadBioState*>(BIO_get_data(direct_read_bio));
-  auto* direct_write =
-      static_cast<DirectWriteBioState*>(BIO_get_data(direct_write_bio));
-
-  BIO* old_rbio = SSL_get_rbio(conn->ssl.get());
-  BIO* old_wbio = SSL_get_wbio(conn->ssl.get());
-  if (old_rbio) {
-    size_t pending = BIO_ctrl_pending(old_rbio);
-    if (pending > 0) {
-      direct_read->pending.resize(pending);
-      size_t off = 0;
-      while (off < pending) {
-        int n = BIO_read(old_rbio, direct_read->pending.data() + off,
-                         static_cast<int>(pending - off));
-        if (n <= 0) {
-          break;
-        }
-        off += static_cast<size_t>(n);
-      }
-      direct_read->pending.resize(off);
-    }
-  }
-  if (old_wbio == old_rbio && conn->network_bio) {
-    size_t pending = BIO_ctrl_pending(conn->network_bio.get());
-    if (pending > 0) {
-      direct_write->pending.resize(pending);
-      size_t off = 0;
-      while (off < pending) {
-        int n = BIO_read(conn->network_bio.get(),
-                         direct_write->pending.data() + off,
-                         static_cast<int>(pending - off));
-        if (n <= 0) {
-          break;
-        }
-        off += static_cast<size_t>(n);
-      }
-      direct_write->pending.resize(off);
-    }
-  }
-
-  SSL_set_bio(conn->ssl.get(), direct_read_bio, direct_write_bio);
-  conn->direct_read = true;
-  conn->direct_write = true;
-  return CHROME_TLS_OK;
+  return (conn->direct_read && conn->direct_write) ? CHROME_TLS_OK
+                                                   : CHROME_TLS_ERR;
 }
 
 uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
@@ -772,12 +1137,8 @@ uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
       !impl->s3->pending_write.empty() || impl->s3->pending_flight ||
       (impl->s3->pending_hs_data && impl->s3->pending_hs_data->length > 0) ||
       impl->s3->alert_dispatch ||
-      impl->s3->key_update_pending) {
-    return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
-  }
-
-  DirectWriteBioState* direct = GetDirectWriteState(conn);
-  if (!direct || direct->pending_off < direct->pending.size()) {
+      impl->s3->key_update_pending ||
+      conn->write_bio.pending_off < conn->write_bio.pending.size()) {
     return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
   }
 
@@ -792,6 +1153,7 @@ uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
   size_t output_off = 0;
   size_t plain_written = 0;
   const size_t seal_overhead = SSL_max_seal_overhead(conn->ssl.get());
+  ERR_clear_error();
   while (input_left > 0) {
     size_t fragment = std::min(input_left, max_fragment);
     size_t output_cap = static_cast<size_t>(wire_cap) - output_off;
@@ -803,7 +1165,6 @@ uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
     }
 
     size_t record_len = 0;
-    ERR_clear_error();
     if (!bssl::tls_seal_record(impl, wire_out + output_off, &record_len,
                                output_cap, SSL3_RT_APPLICATION_DATA, input,
                                fragment)) {
@@ -933,9 +1294,174 @@ int32_t chrome_tls_conn_handshake(uintptr_t conn_handle) {
     // Mirror SSLClientSocketImpl::DoHandshakeComplete(): disallow
     // post-handshake renegotiation once the initial handshake completes.
     SSL_set_renegotiate_mode(conn->ssl.get(), ssl_renegotiate_never);
+    if (conn->is_server) {
+      std::vector<uint8_t>().swap(conn->client_hello_raw);
+      std::vector<uint8_t>().swap(conn->server_alpn_wire);
+    }
     return 1;
   }
   return MapSSLError(conn, ret);
+}
+
+int32_t chrome_tls_conn_handshake_io(uintptr_t conn_handle,
+                                     chrome_tls_handshake_io* io) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl || !io ||
+      (io->wire_in_len > 0 && !io->wire_in) || io->wire_in_len < 0 ||
+      (io->wire_out_cap > 0 && !io->wire_out) || io->wire_out_cap < 0) {
+    return CHROME_TLS_ERR;
+  }
+
+  io->wire_in_consumed = 0;
+  io->wire_out_len = 0;
+  io->out_pending = 0;
+  io->client_hello_len = 0;
+
+  BeginDirectInput(conn, io->wire_in, static_cast<size_t>(io->wire_in_len));
+  BeginDirectOutput(conn, io->wire_out, static_cast<size_t>(io->wire_out_cap));
+
+  // If the output buffer is currently empty, allow ServerSelectCertCallback to
+  // copy raw ClientHello bytes directly into wire_out without allocating
+  // client_hello_raw or needing a second FFI call.
+  if (conn->is_server && conn->cert_state == VerifyState::kPending &&
+      conn->write_bio.out_len == 0 && io->wire_out && io->wire_out_cap > 0) {
+    conn->ch_direct_out = io->wire_out;
+    conn->ch_direct_cap = static_cast<size_t>(io->wire_out_cap);
+    conn->ch_direct_len = 0;
+  } else {
+    conn->ch_direct_out = nullptr;
+    conn->ch_direct_cap = 0;
+    conn->ch_direct_len = 0;
+  }
+
+  SSL* ssl = conn->ssl.get();
+  ERR_clear_error();
+  int ret = SSL_do_handshake(ssl);
+
+  size_t ch_direct_len = conn->ch_direct_len;
+  conn->ch_direct_out = nullptr;
+  conn->ch_direct_cap = 0;
+  conn->ch_direct_len = 0;
+
+  io->wire_in_consumed = static_cast<int32_t>(EndDirectInput(conn));
+  io->wire_out_len = static_cast<int32_t>(EndDirectOutput(conn));
+  io->out_pending =
+      (conn->write_bio.pending_off < conn->write_bio.pending.size()) ? 1 : 0;
+
+  if (ret == 1) {
+    SSL_set_renegotiate_mode(ssl, ssl_renegotiate_never);
+    if (conn->is_server) {
+      std::vector<uint8_t>().swap(conn->client_hello_raw);
+      std::vector<uint8_t>().swap(conn->server_alpn_wire);
+    }
+
+    io->version = static_cast<uint16_t>(SSL_version(ssl));
+    const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl);
+    io->cipher_id =
+        cipher ? static_cast<uint16_t>(SSL_CIPHER_get_protocol_id(cipher)) : 0;
+    io->group_id = SSL_get_group_id(ssl);
+    io->did_resume = SSL_session_reused(ssl) ? 1 : 0;
+    io->used_hrr = SSL_used_hello_retry_request(ssl) ? 1 : 0;
+    io->has_sessions = conn->pending_sessions.empty() ? 0 : 1;
+    auto* impl = static_cast<bssl::SSLImpl*>(ssl);
+    bool pending_read =
+        SSL_pending(ssl) > 0 ||
+        (impl->s3 && (!impl->s3->read_buffer.empty() ||
+                      !impl->s3->pending_app_data.empty() ||
+                      bssl::tls_has_unprocessed_handshake_data(impl))) ||
+        conn->read_bio.pending_off < conn->read_bio.pending.size();
+    io->has_pending_read = pending_read ? 1 : 0;
+
+    const uint8_t* alpn_data = nullptr;
+    unsigned alpn_len = 0;
+    SSL_get0_alpn_selected(ssl, &alpn_data, &alpn_len);
+    if (alpn_data && alpn_len > 0) {
+      if (alpn_len <= sizeof(io->alpn)) {
+        std::memcpy(io->alpn, alpn_data, alpn_len);
+        io->alpn_len = static_cast<uint16_t>(alpn_len);
+      } else {
+        io->alpn_len = 0xffffu;
+      }
+    } else {
+      io->alpn_len = 0;
+    }
+
+    if (conn->is_server) {
+      const char* sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+      if (sni && sni[0] != '\0') {
+        size_t sni_len = std::strlen(sni);
+        if (sni_len <= sizeof(io->server_name)) {
+          std::memcpy(io->server_name, sni, sni_len);
+          io->server_name_len = static_cast<uint16_t>(sni_len);
+        } else {
+          io->server_name_len = 0xffffu;
+        }
+      } else {
+        io->server_name_len = 0;
+      }
+    } else {
+      io->server_name_len = 0;
+    }
+    return 1;
+  }
+
+  int32_t status = MapSSLError(conn, ret);
+  if (status == CHROME_TLS_WANT_CERT && ch_direct_len > 0 &&
+      io->wire_out_len == 0) {
+    io->client_hello_len = static_cast<int32_t>(ch_direct_len);
+  }
+  return status;
+}
+
+int32_t chrome_tls_conn_get_client_hello(uintptr_t conn_handle,
+                                         uint8_t* out_buf,
+                                         int32_t cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || conn->client_hello_raw.empty()) {
+    return 0;
+  }
+  if (conn->client_hello_raw.size() > static_cast<size_t>(INT32_MAX)) {
+    return CHROME_TLS_ERR;
+  }
+  int32_t needed = static_cast<int32_t>(conn->client_hello_raw.size());
+  if (!out_buf || cap < needed) {
+    return needed;
+  }
+  std::memcpy(out_buf, conn->client_hello_raw.data(),
+              conn->client_hello_raw.size());
+  return needed;
+}
+
+int32_t chrome_tls_conn_set_server_params(uintptr_t conn_handle,
+                                          const uint8_t* alpn_wire,
+                                          int32_t alpn_len,
+                                          const uint64_t* params,
+                                          int32_t params_count) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  return ApplyServerParams(conn, alpn_wire, alpn_len, params, params_count);
+}
+
+int32_t chrome_tls_conn_get_servername(uintptr_t conn_handle,
+                                       char* out_buf,
+                                       int32_t cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl) {
+    return 0;
+  }
+  const char* name = SSL_get_servername(conn->ssl.get(), TLSEXT_NAMETYPE_host_name);
+  if (!name || name[0] == '\0') {
+    return 0;
+  }
+  size_t len = std::strlen(name);
+  if (len > static_cast<size_t>(INT32_MAX)) {
+    return CHROME_TLS_ERR;
+  }
+  int32_t needed = static_cast<int32_t>(len);
+  if (!out_buf || cap < needed) {
+    return needed;
+  }
+  std::memcpy(out_buf, name, len);
+  return needed;
 }
 
 void chrome_tls_conn_set_verify_result(uintptr_t conn_handle,
@@ -1000,67 +1526,111 @@ int32_t chrome_tls_conn_bio_write(uintptr_t conn_handle,
                                   const uint8_t* wire_in,
                                   int32_t len) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
-  if (!conn || !conn->network_bio || (!wire_in && len > 0) || len < 0) {
+  if (!conn || !conn->ssl || (!wire_in && len > 0) || len < 0) {
     return CHROME_TLS_ERR;
   }
   if (len == 0) {
     return 0;
   }
-  int n = BIO_write(conn->network_bio.get(), wire_in, len);
-  if (n <= 0) {
-    if (BIO_should_retry(conn->network_bio.get())) {
-      return 0;
-    }
-    return CHROME_TLS_ERR;
+  DirectReadBioState& state = conn->read_bio;
+  if (state.pending_off == state.pending.size()) {
+    state.pending.clear();
+    state.pending_off = 0;
   }
-  return n;
+  state.pending.insert(state.pending.end(), wire_in, wire_in + len);
+  return len;
 }
 
 int32_t chrome_tls_conn_bio_read(uintptr_t conn_handle,
                                  uint8_t* wire_out,
                                  int32_t cap) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
-  if (!conn || !conn->network_bio || !wire_out || cap <= 0) {
+  if (!conn || !conn->ssl || !wire_out || cap <= 0) {
     return CHROME_TLS_ERR;
   }
-  DirectWriteBioState* direct = GetDirectWriteState(conn);
-  if (direct && direct->pending_off < direct->pending.size()) {
-    size_t copied = std::min(direct->pending.size() - direct->pending_off,
+  DirectWriteBioState& direct = conn->write_bio;
+  if (direct.pending_off < direct.pending.size()) {
+    size_t copied = std::min(direct.pending.size() - direct.pending_off,
                              static_cast<size_t>(cap));
-    std::memcpy(wire_out, direct->pending.data() + direct->pending_off,
-                copied);
-    direct->pending_off += copied;
-    if (direct->pending_off == direct->pending.size()) {
-      direct->pending.clear();
-      direct->pending_off = 0;
+    std::memcpy(wire_out, direct.pending.data() + direct.pending_off, copied);
+    direct.pending_off += copied;
+    if (direct.pending_off == direct.pending.size()) {
+      direct.pending.clear();
+      direct.pending_off = 0;
     }
     return static_cast<int32_t>(copied);
   }
-
-  int n = BIO_read(conn->network_bio.get(), wire_out, cap);
-  if (n <= 0) {
-    if (BIO_should_retry(conn->network_bio.get())) {
-      return 0;
-    }
-    return 0;
-  }
-  return n;
+  return 0;
 }
 
 int32_t chrome_tls_conn_bio_pending(uintptr_t conn_handle) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
-  if (!conn || !conn->network_bio) {
+  if (!conn || !conn->ssl) {
     return 0;
   }
-  size_t pending = BIO_ctrl_pending(conn->network_bio.get());
-  DirectWriteBioState* direct = GetDirectWriteState(conn);
-  if (direct) {
-    pending += direct->pending.size() - direct->pending_off;
-  }
+  size_t pending = conn->write_bio.pending.size() - conn->write_bio.pending_off;
   if (pending > static_cast<size_t>(INT32_MAX)) {
     return INT32_MAX;
   }
   return static_cast<int32_t>(pending);
+}
+
+static inline uint64_t PackReadIOResult(ChromeTLSConn* conn,
+                                        int32_t result,
+                                        uint32_t consumed) {
+  uint64_t packed = static_cast<uint32_t>(result);
+  packed |= static_cast<uint64_t>(consumed) << 32;
+  packed |= static_cast<uint64_t>(
+                conn->write_bio.pending_off < conn->write_bio.pending.size())
+            << 52;
+  packed |= static_cast<uint64_t>(!conn->pending_sessions.empty()) << 53;
+  bool more_read_ready =
+      SSL_pending(conn->ssl.get()) > 0 ||
+      conn->deferred_read_status != DeferredReadStatus::kNone ||
+      conn->read_bio.pending_off < conn->read_bio.pending.size();
+  packed |= static_cast<uint64_t>(more_read_ready) << 54;
+  return packed;
+}
+
+static uint64_t ReadIOSlowPath(ChromeTLSConn* conn,
+                               const uint8_t* wire_in,
+                               size_t wire_len,
+                               uint8_t* plain_out,
+                               int32_t plain_cap,
+                               int32_t plain_total,
+                               size_t base_consumed) {
+  BeginDirectInput(conn, wire_in, wire_len);
+  ERR_clear_error();
+  int32_t result = CHROME_TLS_WANT_READ;
+  while (plain_total < plain_cap) {
+    int n = SSL_read(conn->ssl.get(), plain_out + plain_total,
+                     plain_cap - plain_total);
+    if (n > 0) {
+      plain_total += n;
+      if (plain_total < plain_cap &&
+          (SSL_pending(conn->ssl.get()) > 0 ||
+           conn->read_bio.in_off < conn->read_bio.in_len ||
+           conn->read_bio.pending_off < conn->read_bio.pending.size())) {
+        continue;
+      }
+      break;
+    }
+    int32_t status = MapSSLError(conn, n);
+    if (status == CHROME_TLS_OK) {
+      conn->deferred_read_status = DeferredReadStatus::kEOF;
+    } else if (status == CHROME_TLS_ERR) {
+      conn->deferred_read_status = DeferredReadStatus::kError;
+    }
+    if (plain_total == 0) {
+      result = status;
+    }
+    break;
+  }
+  if (plain_total > 0) {
+    result = plain_total;
+  }
+  size_t total_consumed = base_consumed + EndDirectInput(conn);
+  return PackReadIOResult(conn, result, static_cast<uint32_t>(total_consumed));
 }
 
 int32_t chrome_tls_conn_read(uintptr_t conn_handle,
@@ -1096,91 +1666,151 @@ uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
                                  uint8_t* plain_out,
                                  int32_t plain_cap) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
-  if (!conn || !conn->ssl || !conn->network_bio ||
+  if (!conn || !conn->ssl ||
       (!wire_in && wire_len > 0) || wire_len < 0 || wire_len > 0xfffff ||
       !plain_out || plain_cap <= 0) {
     return static_cast<uint32_t>(CHROME_TLS_ERR);
   }
-
-  auto pack_result = [&](int32_t result, uint32_t consumed) -> uint64_t {
-    uint64_t packed = static_cast<uint32_t>(result);
-    packed |= static_cast<uint64_t>(consumed) << 32;
-    DirectWriteBioState* direct_write = GetDirectWriteState(conn);
-    packed |= static_cast<uint64_t>(
-                  BIO_ctrl_pending(conn->network_bio.get()) > 0 ||
-                  (direct_write &&
-                   direct_write->pending_off < direct_write->pending.size()))
-              << 52;
-    packed |= static_cast<uint64_t>(!conn->pending_sessions.empty()) << 53;
-    DirectReadBioState* direct_read = GetDirectReadState(conn);
-    bool more_read_ready =
-        SSL_pending(conn->ssl.get()) > 0 ||
-        conn->deferred_read_status != DeferredReadStatus::kNone ||
-        (direct_read &&
-         direct_read->pending_off < direct_read->pending.size());
-    packed |= static_cast<uint64_t>(more_read_ready) << 54;
-    return packed;
-  };
-
   if (conn->deferred_read_status == DeferredReadStatus::kEOF) {
-    return pack_result(CHROME_TLS_OK, 0);
+    return PackReadIOResult(conn, CHROME_TLS_OK, 0);
   }
   if (conn->deferred_read_status == DeferredReadStatus::kError) {
-    return pack_result(CHROME_TLS_ERR, 0);
+    return PackReadIOResult(conn, CHROME_TLS_ERR, 0);
+  }
+  return ReadIOSlowPath(conn, wire_in, static_cast<size_t>(wire_len), plain_out,
+                        plain_cap, 0, 0);
+}
+
+uint64_t chrome_tls_conn_open_app_data(uintptr_t conn_handle,
+                                       uint8_t* wire_in,
+                                       int32_t wire_len,
+                                       uint8_t* plain_out,
+                                       int32_t plain_cap) {
+  auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
+  if (!conn || !conn->ssl ||
+      (!wire_in && wire_len > 0) || wire_len < 0 || wire_len > 0xfffff ||
+      !plain_out || plain_cap <= 0) {
+    return static_cast<uint32_t>(CHROME_TLS_ERR);
+  }
+  if (conn->deferred_read_status == DeferredReadStatus::kEOF) {
+    return PackReadIOResult(conn, CHROME_TLS_OK, 0);
+  }
+  if (conn->deferred_read_status == DeferredReadStatus::kError) {
+    return PackReadIOResult(conn, CHROME_TLS_ERR, 0);
   }
 
-  uint32_t consumed = 0;
-  if (conn->direct_read) {
-    BeginDirectInput(conn, wire_in, static_cast<size_t>(wire_len));
-  } else if (wire_len > 0) {
-    int fed = BIO_write(conn->network_bio.get(), wire_in, wire_len);
-    if (fed < 0 ||
-        (fed == 0 && !BIO_should_retry(conn->network_bio.get()))) {
-      CaptureLastError(conn, "failed to feed network BIO");
-      return static_cast<uint32_t>(CHROME_TLS_ERR);
-    }
-    consumed = static_cast<uint32_t>(fed);
+  auto* impl = static_cast<bssl::SSLImpl*>(conn->ssl.get());
+  const bool can_fast_open =
+      conn->direct_read && wire_len > 0 &&
+      impl->s3 && bssl::ssl_can_read(impl) && !SSL_in_init(conn->ssl.get()) &&
+      impl->s3->aead_read_ctx && !impl->s3->aead_read_ctx->is_null_cipher() &&
+      !impl->s3->read_error &&
+      impl->s3->pending_app_data.empty() &&
+      impl->s3->read_buffer.empty() &&
+      !impl->s3->renegotiate_pending &&
+      !bssl::tls_has_unprocessed_handshake_data(impl) &&
+      impl->s3->read_shutdown == bssl::ssl_shutdown_none &&
+      !impl->s3->skip_early_data &&
+      conn->read_bio.pending_off == conn->read_bio.pending.size();
+  if (!can_fast_open) {
+    return ReadIOSlowPath(conn, wire_in, static_cast<size_t>(wire_len),
+                          plain_out, plain_cap, 0, 0);
   }
 
-  ERR_clear_error();
+  const bssl::SSLAEADContext* aead = impl->s3->aead_read_ctx.get();
+  const bool is_block = SSL_CIPHER_is_block_cipher(aead->cipher());
+  const bool is_tls13 = bssl::ssl_protocol_version(impl) >= TLS1_3_VERSION;
+  const size_t min_overhead =
+      is_block ? 0 : (aead->MaxOverhead() + (is_tls13 ? 1 : 0));
+
+  size_t off = 0;
+  const size_t total_in = static_cast<size_t>(wire_len);
   int32_t plain_total = 0;
   int32_t result = CHROME_TLS_WANT_READ;
-  while (plain_total < plain_cap) {
-    ERR_clear_error();
-    int n = SSL_read(conn->ssl.get(), plain_out + plain_total,
-                     plain_cap - plain_total);
-    if (n > 0) {
-      plain_total += n;
-      DirectReadBioState* direct = GetDirectReadState(conn);
-      if (plain_total < plain_cap &&
-          (SSL_pending(conn->ssl.get()) > 0 ||
-           BIO_ctrl_pending(conn->network_bio.get()) >= kReadBatchThreshold ||
-           (direct && (direct->in_off < direct->in_len ||
-                       direct->pending_off < direct->pending.size())))) {
-        continue;
+  bool need_fallback = false;
+  ERR_clear_error();
+
+  while (plain_total < plain_cap && total_in - off >= SSL3_RT_HEADER_LENGTH) {
+    const uint16_t rec_len =
+        (static_cast<uint16_t>(wire_in[off + 3]) << 8) | wire_in[off + 4];
+    if (rec_len > SSL3_RT_MAX_ENCRYPTED_LENGTH) {
+      need_fallback = true;
+      break;
+    }
+    const size_t total_rec =
+        SSL3_RT_HEADER_LENGTH + static_cast<size_t>(rec_len);
+    if (total_rec > total_in - off) {
+      break;  // Incomplete record; leave untouched for next network read.
+    }
+    const size_t max_plain =
+        rec_len > min_overhead
+            ? std::min<size_t>(rec_len - min_overhead, SSL3_RT_MAX_PLAIN_LENGTH)
+            : 0;
+    const size_t rem_cap = static_cast<size_t>(plain_cap - plain_total);
+    if (max_plain > rem_cap) {
+      if (plain_total == 0) {
+        need_fallback = true;
       }
       break;
     }
-    int32_t status = MapSSLError(conn, n);
-    if (status == CHROME_TLS_OK) {
-      conn->deferred_read_status = DeferredReadStatus::kEOF;
-    } else if (status == CHROME_TLS_ERR) {
-      conn->deferred_read_status = DeferredReadStatus::kError;
+
+    bssl::Span<uint8_t> body;
+    size_t rec_consumed = 0;
+    uint8_t alert = SSL_AD_DECODE_ERROR;
+    auto open_ret = bssl::tls_open_app_data(
+        impl, &body, &rec_consumed, &alert,
+        bssl::Span<uint8_t>(wire_in + off, total_rec));
+    switch (open_ret) {
+      case bssl::ssl_open_record_success:
+        off += rec_consumed;
+        impl->s3->key_update_count = 0;
+        std::memcpy(plain_out + plain_total, body.data(), body.size());
+        plain_total += static_cast<int32_t>(body.size());
+        break;
+      case bssl::ssl_open_record_discard:
+        off += rec_consumed;
+        if (bssl::tls_has_unprocessed_handshake_data(impl)) {
+          need_fallback = true;
+        }
+        break;
+      case bssl::ssl_open_record_close_notify:
+        off += rec_consumed;
+        impl->s3->read_shutdown = bssl::ssl_shutdown_close_notify;
+        impl->s3->rwstate = SSL_ERROR_ZERO_RETURN;
+        conn->deferred_read_status = DeferredReadStatus::kEOF;
+        if (plain_total == 0) {
+          result = CHROME_TLS_OK;
+        }
+        goto fast_done;
+      case bssl::ssl_open_record_error:
+        off += rec_consumed;
+        if (alert != 0) {
+          bssl::ssl_send_alert(impl, SSL3_AL_FATAL, alert);
+        }
+        CaptureLastError(conn, "tls open app data failed");
+        conn->deferred_read_status = DeferredReadStatus::kError;
+        if (plain_total == 0) {
+          result = CHROME_TLS_ERR;
+        }
+        goto fast_done;
+      case bssl::ssl_open_record_partial:
+        goto fast_done;
     }
-    if (plain_total == 0) {
-      result = status;
+    if (need_fallback) {
+      break;
     }
-    break;
   }
+
+  if (need_fallback) {
+    return ReadIOSlowPath(conn, wire_in + off, total_in - off, plain_out,
+                          plain_cap, plain_total, off);
+  }
+
+fast_done:
   if (plain_total > 0) {
     result = plain_total;
   }
-
-  if (conn->direct_read) {
-    consumed = static_cast<uint32_t>(EndDirectInput(conn));
-  }
-
-  return pack_result(result, consumed);
+  return PackReadIOResult(conn, result, static_cast<uint32_t>(off));
 }
 
 int32_t chrome_tls_conn_write(uintptr_t conn_handle,
@@ -1207,7 +1837,7 @@ uint64_t chrome_tls_conn_write_bio(uintptr_t conn_handle,
                                    uint8_t* wire_out,
                                    int32_t wire_cap) {
   auto* conn = reinterpret_cast<ChromeTLSConn*>(conn_handle);
-  if (!conn || !conn->ssl || !conn->network_bio ||
+  if (!conn || !conn->ssl ||
       (!plain_in && len > 0) || len < 0 || !wire_out || wire_cap <= 0) {
     return static_cast<uint32_t>(CHROME_TLS_ERR);
   }
@@ -1220,31 +1850,8 @@ uint64_t chrome_tls_conn_write_bio(uintptr_t conn_handle,
   int n = SSL_write(conn->ssl.get(), plain_in, len);
   int32_t result = n > 0 ? n : MapSSLError(conn, n);
   size_t direct_written = EndDirectOutput(conn);
-  if (conn->direct_write) {
-    return static_cast<uint32_t>(result) |
-           (static_cast<uint64_t>(direct_written) << 32);
-  }
-
-  // A single SSL_write may leave more output than the caller's buffer can
-  // hold, particularly when control records were already pending. Drain what
-  // fits and let Go drain the remainder before issuing the next SSL_write.
-  size_t pending = BIO_ctrl_pending(conn->network_bio.get());
-  size_t to_drain = pending < static_cast<size_t>(wire_cap)
-                        ? pending
-                        : static_cast<size_t>(wire_cap);
-
-  size_t total = 0;
-  while (total < to_drain) {
-    int written = BIO_read(conn->network_bio.get(), wire_out + total,
-                           static_cast<int>(to_drain - total));
-    if (written <= 0) {
-      CaptureLastError(conn, "failed to drain network BIO");
-      return static_cast<uint32_t>(CHROME_TLS_ERR);
-    }
-    total += static_cast<size_t>(written);
-  }
   return static_cast<uint32_t>(result) |
-         (static_cast<uint64_t>(total) << 32);
+         (static_cast<uint64_t>(direct_written) << 32);
 }
 
 int32_t chrome_tls_conn_shutdown(uintptr_t conn_handle) {

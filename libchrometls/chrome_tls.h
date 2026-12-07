@@ -21,6 +21,7 @@ extern "C" {
 #define CHROME_TLS_ERR          -4
 #define CHROME_TLS_ECH_REJECTED -5
 #define CHROME_TLS_UNAVAILABLE  -6
+#define CHROME_TLS_WANT_CERT    -7
 
 // Configuration flags for chrome_tls_conn_new.
 #define CHROME_TLS_FLAG_NO_POST_QUANTUM  (1u << 0)
@@ -31,9 +32,36 @@ extern "C" {
 #define CHROME_TLS_FLAG_TLS13_ONLY       (1u << 5)
 #define CHROME_TLS_FLAG_USE_OLD_ALPS     (1u << 6)
 
+// Packed option bits for chrome_tls_conn_set_server_params (params[0]).
+//   bits  0..15: min_version (0 = default TLS 1.2)
+//   bits 16..31: max_version (0 = default TLS 1.3)
+//   bits 32..39: alert_code (reserved for future alert customization)
+#define CHROME_TLS_SERVER_OPT_REJECT                (1ull << 40)
+#define CHROME_TLS_SERVER_OPT_PREFER_SERVER_CIPHERS (1ull << 41)
+#define CHROME_TLS_SERVER_OPT_PREFER_CHACHA20       (1ull << 42)
+#define CHROME_TLS_SERVER_OPT_NO_POST_QUANTUM       (1ull << 43)
+#define CHROME_TLS_SERVER_OPT_DISABLE_TICKETS       (1ull << 44)
+
 // Context lifecycle (thread-safe to share across connections).
 CHROME_TLS_EXPORT uintptr_t chrome_tls_ctx_new(void);
+CHROME_TLS_EXPORT uintptr_t chrome_tls_server_ctx_new(void);
 CHROME_TLS_EXPORT void chrome_tls_ctx_free(uintptr_t ctx_handle);
+
+// Server credential lifecycle (immutable once configured, thread-safe to share).
+// cert_chain_buf uses [uint32_le len][der bytes]... starting with the leaf cert.
+// key_pkcs8_der is a PKCS#8 DER-encoded private key.
+CHROME_TLS_EXPORT uintptr_t chrome_tls_cred_new(uint32_t flags,
+                                                const uint8_t* cert_chain_buf,
+                                                int32_t cert_chain_len,
+                                                const uint8_t* key_pkcs8_der,
+                                                int32_t key_len);
+CHROME_TLS_EXPORT int32_t chrome_tls_cred_set_extensions(
+    uintptr_t cred_handle,
+    const uint8_t* ocsp_staple,
+    int32_t ocsp_len,
+    const uint8_t* sct_list,
+    int32_t sct_len);
+CHROME_TLS_EXPORT void chrome_tls_cred_free(uintptr_t cred_handle);
 
 // Connection lifecycle (single connection must be externally synchronized).
 // alpn_wire uses TLS wire format: length-prefixed strings (e.g. "\x02h2\x08http/1.1").
@@ -42,7 +70,24 @@ CHROME_TLS_EXPORT uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
                                                 const uint8_t* alpn_wire,
                                                 int32_t alpn_len,
                                                 uint32_t flags);
+CHROME_TLS_EXPORT uintptr_t chrome_tls_server_conn_new(uintptr_t ctx_handle,
+                                                       uint32_t flags);
+// Create a server connection and apply static server parameters in one call.
+// Returns 0 on failure.
+CHROME_TLS_EXPORT uintptr_t chrome_tls_server_conn_new_params(
+    uintptr_t ctx_handle,
+    const uint8_t* alpn_wire,
+    int32_t alpn_len,
+    const uint64_t* params,
+    int32_t params_count);
 CHROME_TLS_EXPORT void chrome_tls_conn_free(uintptr_t conn_handle);
+
+// Optionally emit close_notify into wire_out (when wire_out != NULL and
+// wire_cap > 0) and destroy conn_handle in a single call. Returns the number
+// of wire bytes written to wire_out.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_close(uintptr_t conn_handle,
+                                                uint8_t* wire_out,
+                                                int32_t wire_cap);
 
 // Replace the post-handshake BIO pair with direct read/write BIOs that use
 // caller-provided buffers without an intermediate ring buffer.
@@ -82,6 +127,61 @@ CHROME_TLS_EXPORT int32_t chrome_tls_conn_set_trust_anchors(uintptr_t conn_handl
 // Handshake state machine.
 // Returns 1 when complete, or negative CHROME_TLS_WANT_* / CHROME_TLS_ERR.
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_handshake(uintptr_t conn_handle);
+
+// Combined handshake I/O state for chrome_tls_conn_handshake_io.
+// Feeds wire_in directly into BoringSSL, runs SSL_do_handshake, drains output
+// directly into wire_out, and on completion (return == 1) populates negotiated
+// connection metadata in the same call. On CHROME_TLS_WANT_CERT, copies raw
+// ClientHello body bytes into wire_out when it fits (setting client_hello_len).
+typedef struct chrome_tls_handshake_io {
+  const uint8_t* wire_in;
+  uint8_t* wire_out;
+  int32_t wire_in_len;
+  int32_t wire_in_consumed;
+  int32_t wire_out_cap;
+  int32_t wire_out_len;
+  int32_t out_pending;
+  int32_t client_hello_len;
+  uint16_t version;
+  uint16_t cipher_id;
+  uint16_t group_id;
+  uint16_t alpn_len;
+  uint16_t server_name_len;
+  uint16_t pad0;
+  uint8_t did_resume;
+  uint8_t used_hrr;
+  uint8_t has_sessions;
+  uint8_t has_pending_read;
+  uint8_t alpn[256];
+  char server_name[256];
+} chrome_tls_handshake_io;
+
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_handshake_io(
+    uintptr_t conn_handle,
+    chrome_tls_handshake_io* io);
+
+// Resume server handshake after CHROME_TLS_WANT_CERT.
+// Returns raw ClientHello body bytes captured in select_certificate_cb.
+// If out_buf is NULL or cap < required, returns required size without copying.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_get_client_hello(
+    uintptr_t conn_handle,
+    uint8_t* out_buf,
+    int32_t cap);
+
+// Configure server handshake parameters and resume after CHROME_TLS_WANT_CERT.
+// params[0] holds packed CHROME_TLS_SERVER_OPT_* and version bounds;
+// params[1..params_count-1] hold zero or more chrome_tls_cred_new handles.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_set_server_params(
+    uintptr_t conn_handle,
+    const uint8_t* alpn_wire,
+    int32_t alpn_len,
+    const uint64_t* params,
+    int32_t params_count);
+
+// Returns the client SNI hostname received by a server connection.
+CHROME_TLS_EXPORT int32_t chrome_tls_conn_get_servername(uintptr_t conn_handle,
+                                                         char* out_buf,
+                                                         int32_t cap);
 
 // Resume handshake after CHROME_TLS_WANT_VERIFY.
 // If ok != 0, verification succeeded. Otherwise BoringSSL sends alert_code
@@ -125,6 +225,18 @@ CHROME_TLS_EXPORT uint64_t chrome_tls_conn_read_io(uintptr_t conn_handle,
                                                    int32_t wire_len,
                                                    uint8_t* plain_out,
                                                    int32_t plain_cap);
+// Direct application-data read path. Decrypts complete TLS records in-place in
+// wire_in and copies plaintext to plain_out without copying through SSL's
+// internal read buffer, seamlessly falling back to SSL_read for control
+// records, post-handshake messages, or partial-buffer cases.
+// Consumed bytes in wire_in may be modified in place.
+// Uses the same packed uint64_t return format as chrome_tls_conn_read_io.
+CHROME_TLS_EXPORT uint64_t chrome_tls_conn_open_app_data(
+    uintptr_t conn_handle,
+    uint8_t* wire_in,
+    int32_t wire_len,
+    uint8_t* plain_out,
+    int32_t plain_cap);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_write(uintptr_t conn_handle,
                                                 const uint8_t* plain_in,
                                                 int32_t len);

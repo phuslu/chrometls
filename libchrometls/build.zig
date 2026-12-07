@@ -262,7 +262,7 @@ fn buildChromeTLSLib(
     lib.root_module.addIncludePath(b.path(brotli_root ++ "/include"));
 
     var cxx_flags = emptyStringList();
-    // Keep unused BoringSSL server, DTLS, and certificate paths discardable.
+    // Keep unused BoringSSL DTLS and verification paths discardable.
     try cxx_flags.appendSlice(b.allocator, &.{
         "-std=c++17",
         "-fno-exceptions",

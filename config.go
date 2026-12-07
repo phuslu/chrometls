@@ -3,6 +3,7 @@ package chrometls
 import (
 	"bytes"
 	"container/list"
+	"crypto/tls"
 	"crypto/x509"
 	"slices"
 	"sync"
@@ -114,16 +115,10 @@ func (c *Config) Clone() *Config {
 	return &cp
 }
 
-// ConnectionState records basic TLS details about an established Conn.
-type ConnectionState struct {
-	Version            uint16
-	CipherSuite        uint16
-	NegotiatedProtocol string
-	DidResume          bool
-	ServerName         string
-	PeerCertificates   []*x509.Certificate
-	VerifiedChains     [][]*x509.Certificate
-}
+// ConnectionState records TLS details about an established Conn.
+// It is an alias for crypto/tls.ConnectionState so *Conn satisfies net/http's
+// TLS connection interfaces directly.
+type ConnectionState = tls.ConnectionState
 
 type lruSessionCache struct {
 	mu       sync.Mutex

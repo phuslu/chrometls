@@ -21,6 +21,7 @@ const (
 	bsslErrFatal       int32 = -4
 	bsslErrECHRejected int32 = -5
 	bsslUnavailable    int32 = -6
+	bsslWantCert       int32 = -7
 )
 
 const (
@@ -55,16 +56,36 @@ const (
 	bsslFlagUseOldALPS    uint32 = 1 << 6
 )
 
+// Server option flags mirroring CHROME_TLS_SERVER_OPT_* in chrome_tls.h.
+const (
+	bsslServerOptReject              uint64 = 1 << 40
+	bsslServerOptPreferServerCiphers uint64 = 1 << 41
+	bsslServerOptPreferChaCha20      uint64 = 1 << 42
+	bsslServerOptNoPostQuantum       uint64 = 1 << 43
+	bsslServerOptDisableTickets      uint64 = 1 << 44
+)
+
 // bsslLib holds the dynamically loaded chrome_tls C ABI function addresses.
 type bsslLib struct {
 	handle uintptr
 	opened bsslOpenedLibrary
 
-	ctxNewAddr  uintptr
-	ctxFreeAddr uintptr
+	ctxNewAddr       uintptr
+	serverCtxNewAddr uintptr
+	ctxFreeAddr      uintptr
+
+	credNewAddr    uintptr
+	credSetExtAddr uintptr
+	credFreeAddr   uintptr
 
 	connNewAddr             uintptr
+	serverConnNewAddr       uintptr
+	serverConnNewParamsAddr uintptr
 	connFreeAddr            uintptr
+	connCloseAddr           uintptr
+	connGetClientHelloAddr  uintptr
+	connSetServerParamsAddr uintptr
+	connGetServerNameAddr   uintptr
 	connSetECHConfigAddr    uintptr
 	connGetECHNameAddr      uintptr
 	connGetECHRetryAddr     uintptr
@@ -80,16 +101,55 @@ type bsslLib struct {
 	connLastErrorAddr       uintptr
 
 	connHandshakeAddr   uintptr
+	connHandshakeIOAddr uintptr
 	connBioWriteAddr    uintptr
 	connBioReadAddr     uintptr
 	connBioPendingAddr  uintptr
 	connReadAddr        uintptr
 	connWriteAddr       uintptr
 	connReadIOAddr      uintptr
+	connOpenAppAddr     uintptr
 	connWriteBioAddr    uintptr
 	connDirectIOAddr    uintptr
 	connSealAppAddr     uintptr
 	connTakeSessionAddr uintptr
+}
+
+// bsslHandshakeIO mirrors struct chrome_tls_handshake_io in chrome_tls.h.
+type bsslHandshakeIO struct {
+	wireIn         uintptr
+	wireOut        uintptr
+	wireInLen      int32
+	wireInConsumed int32
+	wireOutCap     int32
+	wireOutLen     int32
+	outPending     int32
+	clientHelloLen int32
+	version        uint16
+	cipherID       uint16
+	groupID        uint16
+	alpnLen        uint16
+	serverNameLen  uint16
+	pad0           uint16
+	didResume      uint8
+	usedHRR        uint8
+	hasSessions    uint8
+	hasPendingRead uint8
+	alpn           [256]byte
+	serverName     [256]byte
+
+	// Go-only GC roots keeping caller buffers off the movable goroutine stack
+	// and alive across runtime.cgocall.
+	wireInRef  unsafe.Pointer
+	wireOutRef unsafe.Pointer
+}
+
+var bsslHandshakeIOPool = sync.Pool{
+	New: func() any { return new(bsslHandshakeIO) },
+}
+
+var peerCertsBufPool = sync.Pool{
+	New: func() any { return new([8192]byte) },
 }
 
 var (
@@ -352,8 +412,32 @@ func (l *bsslLib) bsslRegisterSymbols() error {
 		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
 			l.connReadIOAddr = sym
 		}
+		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_open_app_data"); err == nil {
+			l.connOpenAppAddr = sym
+		}
 		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
 			l.connWriteBioAddr = sym
+		}
+	}
+	optSyms := []struct {
+		name string
+		addr *uintptr
+	}{
+		{"chrome_tls_server_ctx_new", &l.serverCtxNewAddr},
+		{"chrome_tls_cred_new", &l.credNewAddr},
+		{"chrome_tls_cred_set_extensions", &l.credSetExtAddr},
+		{"chrome_tls_cred_free", &l.credFreeAddr},
+		{"chrome_tls_server_conn_new", &l.serverConnNewAddr},
+		{"chrome_tls_server_conn_new_params", &l.serverConnNewParamsAddr},
+		{"chrome_tls_conn_close", &l.connCloseAddr},
+		{"chrome_tls_conn_handshake_io", &l.connHandshakeIOAddr},
+		{"chrome_tls_conn_get_client_hello", &l.connGetClientHelloAddr},
+		{"chrome_tls_conn_set_server_params", &l.connSetServerParamsAddr},
+		{"chrome_tls_conn_get_servername", &l.connGetServerNameAddr},
+	}
+	for _, s := range optSyms {
+		if sym, err := l.opened.loadSymbol(l.handle, s.name); err == nil {
+			*s.addr = sym
 		}
 	}
 	return nil
@@ -369,6 +453,202 @@ func bsslSlicePtr(b []byte) unsafe.Pointer {
 func (l *bsslLib) bsslCtxNew() uintptr {
 	r, _ := bsslCallC(l.ctxNewAddr, 0, 0, nil, 0, nil, 0)
 	return r
+}
+
+func (l *bsslLib) bsslSupportsServer() bool {
+	return l.serverCtxNewAddr != 0 &&
+		l.credNewAddr != 0 &&
+		l.credFreeAddr != 0 &&
+		l.serverConnNewAddr != 0 &&
+		l.connGetClientHelloAddr != 0 &&
+		l.connSetServerParamsAddr != 0 &&
+		l.connGetServerNameAddr != 0
+}
+
+func (l *bsslLib) bsslServerCtxNew() uintptr {
+	if l.serverCtxNewAddr == 0 {
+		return 0
+	}
+	r, _ := bsslCallC(l.serverCtxNewAddr, 0, 0, nil, 0, nil, 0)
+	return r
+}
+
+func (l *bsslLib) bsslCredNew(certChainBuf, keyPKCS8 []byte) uintptr {
+	if l.credNewAddr == 0 || len(certChainBuf) == 0 || len(keyPKCS8) == 0 {
+		return 0
+	}
+	r, _ := bsslCallC(
+		l.credNewAddr,
+		5,
+		0,
+		bsslSlicePtr(certChainBuf),
+		uintptr(len(certChainBuf)),
+		bsslSlicePtr(keyPKCS8),
+		uintptr(len(keyPKCS8)),
+	)
+	runtime.KeepAlive(certChainBuf)
+	runtime.KeepAlive(keyPKCS8)
+	return r
+}
+
+func (l *bsslLib) bsslCredSetExtensions(cred uintptr, ocsp, sct []byte) int32 {
+	if len(ocsp) == 0 && len(sct) == 0 {
+		return bsslOK
+	}
+	if l.credSetExtAddr == 0 || cred == 0 {
+		return bsslErrFatal
+	}
+	r, _ := bsslCallC(
+		l.credSetExtAddr,
+		5,
+		cred,
+		bsslSlicePtr(ocsp),
+		uintptr(len(ocsp)),
+		bsslSlicePtr(sct),
+		uintptr(len(sct)),
+	)
+	runtime.KeepAlive(ocsp)
+	runtime.KeepAlive(sct)
+	return int32(uint32(r))
+}
+
+func (l *bsslLib) bsslCredFree(cred uintptr) {
+	if l.credFreeAddr == 0 || cred == 0 {
+		return
+	}
+	_, _ = bsslCallC(l.credFreeAddr, 1, cred, nil, 0, nil, 0)
+}
+
+func (l *bsslLib) bsslServerConnNew(ctx uintptr, flags uint32) uintptr {
+	if l.serverConnNewAddr == 0 {
+		return 0
+	}
+	r, _ := bsslCall3Int(l.serverConnNewAddr, ctx, uintptr(flags), 0)
+	return r
+}
+
+func (l *bsslLib) bsslSupportsServerConnNewParams() bool {
+	return l.serverConnNewParamsAddr != 0
+}
+
+func (l *bsslLib) bsslServerConnNewParams(ctx uintptr, alpnWire []byte, params []uint64) uintptr {
+	if l.serverConnNewParamsAddr == 0 || len(params) == 0 {
+		return 0
+	}
+	r, _ := bsslCallC(
+		l.serverConnNewParamsAddr,
+		5,
+		ctx,
+		bsslSlicePtr(alpnWire),
+		uintptr(len(alpnWire)),
+		unsafe.Pointer(&params[0]),
+		uintptr(len(params)),
+	)
+	runtime.KeepAlive(alpnWire)
+	runtime.KeepAlive(params)
+	return r
+}
+
+func (l *bsslLib) bsslSupportsConnClose() bool {
+	return l.connCloseAddr != 0
+}
+
+func (l *bsslLib) bsslConnClose(conn uintptr, wireOut []byte) []byte {
+	r, _ := bsslCallC(l.connCloseAddr, 3, conn, bsslSlicePtr(wireOut), uintptr(len(wireOut)), nil, 0)
+	runtime.KeepAlive(wireOut)
+	n := int32(uint32(r))
+	if n <= 0 || int(n) > len(wireOut) {
+		return nil
+	}
+	return wireOut[:n]
+}
+
+func (l *bsslLib) bsslSupportsHandshakeIO() bool {
+	return l.connHandshakeIOAddr != 0
+}
+
+func (l *bsslLib) bsslConnHandshakeIO(conn uintptr, io *bsslHandshakeIO, wireIn, wireOut []byte) int32 {
+	inPtr := bsslSlicePtr(wireIn)
+	outPtr := bsslSlicePtr(wireOut)
+	io.wireInRef = inPtr
+	io.wireOutRef = outPtr
+	io.wireIn = uintptr(inPtr)
+	io.wireOut = uintptr(outPtr)
+	io.wireInLen = int32(len(wireIn))
+	io.wireOutCap = int32(len(wireOut))
+	r, _ := bsslCallC(l.connHandshakeIOAddr, 2, conn, unsafe.Pointer(io), 0, nil, 0)
+	io.wireInRef = nil
+	io.wireOutRef = nil
+	runtime.KeepAlive(wireIn)
+	runtime.KeepAlive(wireOut)
+	return int32(uint32(r))
+}
+
+func (l *bsslLib) bsslConnGetClientHello(conn uintptr, scratch []byte) []byte {
+	if l.connGetClientHelloAddr == 0 {
+		return nil
+	}
+	r, _ := bsslCallC(l.connGetClientHelloAddr, 3, conn, bsslSlicePtr(scratch), uintptr(len(scratch)), nil, 0)
+	runtime.KeepAlive(scratch)
+	n := int32(uint32(r))
+	if n <= 0 {
+		return nil
+	}
+	if int(n) <= len(scratch) {
+		out := make([]byte, n)
+		copy(out, scratch[:n])
+		return out
+	}
+	out := make([]byte, n)
+	r, _ = bsslCallC(l.connGetClientHelloAddr, 3, conn, bsslSlicePtr(out), uintptr(len(out)), nil, 0)
+	runtime.KeepAlive(out)
+	got := int32(uint32(r))
+	if got <= 0 || got > int32(len(out)) {
+		return nil
+	}
+	return out[:got]
+}
+
+func (l *bsslLib) bsslConnSetServerParams(conn uintptr, alpnWire []byte, params []uint64) int32 {
+	if l.connSetServerParamsAddr == 0 || len(params) == 0 {
+		return bsslErrFatal
+	}
+	r, _ := bsslCallC(
+		l.connSetServerParamsAddr,
+		5,
+		conn,
+		bsslSlicePtr(alpnWire),
+		uintptr(len(alpnWire)),
+		unsafe.Pointer(&params[0]),
+		uintptr(len(params)),
+	)
+	runtime.KeepAlive(alpnWire)
+	runtime.KeepAlive(params)
+	return int32(uint32(r))
+}
+
+func (l *bsslLib) bsslConnGetServerName(conn uintptr) string {
+	if l.connGetServerNameAddr == 0 {
+		return ""
+	}
+	var buf [256]byte
+	r, _ := bsslCallC(l.connGetServerNameAddr, 3, conn, unsafe.Pointer(&buf[0]), uintptr(len(buf)), nil, 0)
+	runtime.KeepAlive(&buf)
+	n := int32(uint32(r))
+	if n <= 0 {
+		return ""
+	}
+	if int(n) <= len(buf) {
+		return string(buf[:n])
+	}
+	dyn := make([]byte, n)
+	r, _ = bsslCallC(l.connGetServerNameAddr, 3, conn, bsslSlicePtr(dyn), uintptr(len(dyn)), nil, 0)
+	runtime.KeepAlive(dyn)
+	got := int32(uint32(r))
+	if got <= 0 || got > int32(len(dyn)) {
+		return ""
+	}
+	return string(dyn[:got])
 }
 
 func (l *bsslLib) bsslCtxFree(ctx uintptr) {
@@ -462,7 +742,11 @@ func (l *bsslLib) bsslConnSetVerifyResult(conn uintptr, ok bool, alertCode uint8
 }
 
 func (l *bsslLib) bsslConnGetPeerCerts(conn uintptr) ([][]byte, error) {
-	r, _ := bsslCallC(l.connGetPeerCertsAddr, 3, conn, nil, 0, nil, 0)
+	scratchPtr := peerCertsBufPool.Get().(*[8192]byte)
+	defer peerCertsBufPool.Put(scratchPtr)
+
+	r, _ := bsslCallC(l.connGetPeerCertsAddr, 3, conn, unsafe.Pointer(&scratchPtr[0]), uintptr(len(scratchPtr)), nil, 0)
+	runtime.KeepAlive(scratchPtr)
 	need := int32(uint32(r))
 	if need < 0 {
 		return nil, errors.New("chrome_tls_conn_get_peer_certs failed")
@@ -470,27 +754,58 @@ func (l *bsslLib) bsslConnGetPeerCerts(conn uintptr) ([][]byte, error) {
 	if need == 0 {
 		return nil, nil
 	}
-	buf := make([]byte, need)
-	r, _ = bsslCallC(l.connGetPeerCertsAddr, 3, conn, bsslSlicePtr(buf), uintptr(len(buf)), nil, 0)
-	runtime.KeepAlive(buf)
-	got := int32(uint32(r))
-	if got < 0 || got > int32(len(buf)) {
-		return nil, errors.New("chrome_tls_conn_get_peer_certs truncated")
+
+	var src []byte
+	var owned bool
+	if int(need) <= len(scratchPtr) {
+		src = scratchPtr[:need]
+	} else {
+		buf := make([]byte, need)
+		r, _ = bsslCallC(l.connGetPeerCertsAddr, 3, conn, bsslSlicePtr(buf), uintptr(len(buf)), nil, 0)
+		runtime.KeepAlive(buf)
+		got := int32(uint32(r))
+		if got < 0 || got > int32(len(buf)) {
+			return nil, errors.New("chrome_tls_conn_get_peer_certs truncated")
+		}
+		src = buf[:got]
+		owned = true
 	}
 
-	var certs [][]byte
-	for off := 0; off < int(got); {
-		if off+4 > int(got) {
+	count := 0
+	payloadTotal := 0
+	for off := 0; off < len(src); {
+		if off+4 > len(src) {
 			return nil, errors.New("malformed peer cert buffer")
 		}
-		n := int(binary.LittleEndian.Uint32(buf[off:]))
+		n := int(binary.LittleEndian.Uint32(src[off:]))
 		off += 4
-		if off+n > int(got) {
+		if off+n > len(src) {
 			return nil, errors.New("malformed peer cert entry")
 		}
-		cert := make([]byte, n)
-		copy(cert, buf[off:off+n])
-		certs = append(certs, cert)
+		count++
+		payloadTotal += n
+		off += n
+	}
+
+	certs := make([][]byte, 0, count)
+	if owned {
+		for off := 0; off < len(src); {
+			n := int(binary.LittleEndian.Uint32(src[off:]))
+			off += 4
+			certs = append(certs, src[off:off+n:off+n])
+			off += n
+		}
+		return certs, nil
+	}
+
+	backing := make([]byte, payloadTotal)
+	dstOff := 0
+	for off := 0; off < len(src); {
+		n := int(binary.LittleEndian.Uint32(src[off:]))
+		off += 4
+		copy(backing[dstOff:dstOff+n], src[off:off+n])
+		certs = append(certs, backing[dstOff:dstOff+n:dstOff+n])
+		dstOff += n
 		off += n
 	}
 	return certs, nil
@@ -559,7 +874,41 @@ func (l *bsslLib) bsslConnReadIO(conn uintptr, wireIn, plainOut []byte) (int32, 
 }
 
 func (l *bsslLib) bsslSupportsConnReadIO() bool {
-	return l.connReadIOAddr != 0
+	return l.connReadIOAddr != 0 || l.connOpenAppAddr != 0
+}
+
+func (l *bsslLib) bsslConnOpenApp(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool, bool) {
+	fn := l.connOpenAppAddr
+	if fn == 0 {
+		fn = l.connReadIOAddr
+	}
+	if len(plainOut) == 0 || fn == 0 {
+		return 0, 0, false, false, false
+	}
+	if len(wireIn) > int(connReadIOConsumedMask) {
+		wireIn = wireIn[:connReadIOConsumedMask]
+	}
+	r1, r2 := bsslCallC(
+		fn,
+		5,
+		conn,
+		bsslSlicePtr(wireIn),
+		uintptr(len(wireIn)),
+		bsslSlicePtr(plainOut),
+		uintptr(len(plainOut)),
+	)
+	runtime.KeepAlive(wireIn)
+	runtime.KeepAlive(plainOut)
+
+	packed := bsslPackedSyscallResult(r1, r2)
+	consumed := int32((packed >> connReadIOConsumedShift) & connReadIOConsumedMask)
+	if int(consumed) > len(wireIn) {
+		return bsslErrFatal, 0, false, false, false
+	}
+	return int32(uint32(packed)), consumed,
+		packed&connReadIODrainFlag != 0,
+		packed&connReadIOSessionFlag != 0,
+		packed&connReadIOPendingFlag != 0
 }
 
 func (l *bsslLib) bsslConnWrite(conn uintptr, plainIn []byte) int32 {

@@ -60,3 +60,76 @@ func TestTLS12DirectIORoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestServerDirectIOSealAppFastPath(t *testing.T) {
+	pki := newTestPKI(t, "server-direct.example")
+	for _, ver := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
+		ln, err := Listen("tcp", "127.0.0.1:0", &ServerConfig{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   ver,
+			MaxVersion:   ver,
+		})
+		if err != nil {
+			t.Fatalf("Listen ver=%x: %v", ver, err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			raw, err := ln.Accept()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer raw.Close()
+			sc := raw.(*Conn)
+			if err := sc.Handshake(); err != nil {
+				errCh <- err
+				return
+			}
+			// First write flushes deferred TLS 1.3 NewSessionTicket via SSL_write;
+			// subsequent writes must take the direct bssl::tls_seal_record path.
+			if _, err := sc.Write([]byte("warmup")); err != nil {
+				errCh <- err
+				return
+			}
+			var wire [1024]byte
+			sc.sslMu.Lock()
+			n, out, ok := sc.lib.bsslConnSealApp(sc.connHandle, []byte("direct-ok"), wire[:])
+			sc.sslMu.Unlock()
+			if !ok || n != int32(len("direct-ok")) || len(out) == 0 {
+				errCh <- io.ErrShortWrite
+				return
+			}
+			if err := writeFull(sc.rawConn, out); err != nil {
+				errCh <- err
+				return
+			}
+			errCh <- nil
+		}()
+
+		client, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+			ServerName: "server-direct.example",
+			RootCAs:    pki.caPool,
+			MinVersion: ver,
+			MaxVersion: ver,
+		})
+		if err != nil {
+			ln.Close()
+			t.Fatalf("Dial ver=%x: %v", ver, err)
+		}
+		buf := make([]byte, len("warmup")+len("direct-ok"))
+		if _, err := io.ReadFull(client, buf); err != nil {
+			client.Close()
+			ln.Close()
+			t.Fatalf("ReadFull ver=%x: %v", ver, err)
+		}
+		client.Close()
+		ln.Close()
+		if err := <-errCh; err != nil {
+			t.Fatalf("server direct IO ver=%x: %v", ver, err)
+		}
+		if string(buf) != "warmupdirect-ok" {
+			t.Fatalf("ver=%x got %q, want warmupdirect-ok", ver, buf)
+		}
+	}
+}
