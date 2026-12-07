@@ -126,6 +126,43 @@ response body to stdout. All report output, including headers and the timing
 chart, is written to stderr. ANSI colors are enabled only when stderr is a
 terminal and can be disabled with `NO_COLOR`.
 
+### HTTPie-style CLI
+
+`cmd/httpie` is a terminal client with an HTTPie-style request syntax. Every
+request uses Chrome-compatible TCP/IP, TLS, HTTP/2 framing, header ordering,
+client hints, and User-Agent values through `chrometls`.
+
+```sh
+go run ./cmd/httpie https://example.com/
+go run ./cmd/httpie POST https://example.com/api name=alice count:=3 X-Token:secret
+go run ./cmd/httpie --sync-chrome https://example.com/account
+go run ./cmd/httpie --chrome-dir ~/.config/google-chrome/Default https://example.com/
+```
+
+Supported request items include `Header:value`, `name=value`, `name:=json`,
+`name==query`, `name@file`, and `@file`. JSON is the default body format; use
+`-f`/`--form` for `application/x-www-form-urlencoded`. Response headers and
+JSON bodies are printed to stdout. Use `--print`, `-h`, `-b`, `-v`, or `-q` to
+select output parts.
+
+Cookies are loaded from and atomically saved back to `./cookies.txt` by default
+in Netscape cookie-file format. `--cookies FILE` selects another file, and
+`--no-cookies` disables loading and persistence.
+
+`--sync-chrome` locates Chrome, Chromium, Chrome Beta, or Chrome Canary in their
+default user-data locations and merges their cookie databases into the selected
+cookies file before the request. `--chrome-dir DIR` accepts either a Chrome
+user-data directory, a specific profile such as `Default`, or a `Cookies`
+database file. Sync is additive: cookies are keyed by domain, path, name, and
+host-only/domain-cookie scope. Matching Chrome entries replace local values,
+while unrelated local cookies and comments remain intact. Cookies set by the
+response or redirects are persisted after the request.
+
+The command supports HTTPS with ALPN `h2` only. `-k`/`--insecure` disables
+certificate verification. On Windows, current Chrome releases that use
+App-Bound Encryption (`v20` cookies) may require an explicit profile export or
+administrative access before their cookie database can be read.
+
 ---
 
 ## Maintenance

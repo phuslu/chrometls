@@ -3,3 +3,5 @@ libchrometls/.zig-cache/
 internal/bssl/lib/
 zig-out/
 .zig-cache/
+cookies.txt
+.httpie-cookies-*
