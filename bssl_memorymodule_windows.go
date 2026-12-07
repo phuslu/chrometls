@@ -2,7 +2,8 @@
 //
 // This pure-Go PE memory loader is derived from the loading design in
 // fancycode/MemoryModule and hajimehoshi/go-memorymodule (MPL-2.0), with
-// additional support for TLS, exception tables, validation, and cleanup.
+// additional support for TLS callbacks, exception tables, validation, and
+// cleanup.
 
 //go:build windows && (amd64 || arm64)
 
@@ -31,7 +32,6 @@ const (
 	bsslPageExecuteRead      = 0x20
 	bsslPageExecuteReadWrite = 0x40
 	bsslDLLProcessAttach     = 1
-	bsslDLLThreadAttach      = 2
 	bsslDLLProcessDetach     = 0
 	bsslLoadLibrarySystem32  = 0x00000800
 	bsslMaxMemoryImage       = 1 << 30
@@ -41,7 +41,6 @@ const (
 	bsslSectionRead uint8 = 1 << iota
 	bsslSectionWrite
 	bsslSectionExecute
-	bsslSectionNoAccess
 )
 
 var (
@@ -53,12 +52,15 @@ var (
 	bsslProcFlushInstructionCache  = bsslKernel32.NewProc("FlushInstructionCache")
 	bsslProcLoadLibraryExW         = bsslKernel32.NewProc("LoadLibraryExW")
 	bsslProcGetProcAddress         = bsslKernel32.NewProc("GetProcAddress")
-	bsslProcTlsAlloc               = bsslKernel32.NewProc("TlsAlloc")
-	bsslProcTlsFree                = bsslKernel32.NewProc("TlsFree")
-	bsslProcTlsSetValue            = bsslKernel32.NewProc("TlsSetValue")
 	bsslProcRtlAddFunctionTable    = bsslNtdll.NewProc("RtlAddFunctionTable")
 	bsslProcRtlDeleteFunctionTable = bsslNtdll.NewProc("RtlDeleteFunctionTable")
 )
+
+type bsslPageRange struct {
+	offset     uintptr
+	length     uintptr
+	protection uint32
+}
 
 // bsslMemoryModule is a manually mapped PE image.
 type bsslMemoryModule struct {
@@ -66,18 +68,17 @@ type bsslMemoryModule struct {
 	image         []byte
 	size          uintptr
 	preferredBase uint64
+	optHeader     pe.OptionalHeader64
+	sections      []pe.SectionHeader
 	relocated     bool
 	imports       []syscall.Handle
-	blocked       []uintptr
 
 	entry       uintptr
 	initialized bool
 	tlsAttached bool
 
-	tlsIndex     uint32
-	tlsIndexSet  bool
-	tlsData      []byte
-	tlsCallbacks uintptr
+	tlsCallbacksRVA uint32
+	hasTLSCallbacks bool
 
 	functionTable uintptr
 	functionCount uint32
@@ -104,6 +105,9 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 	if f.Characteristics&pe.IMAGE_FILE_DLL == 0 {
 		return nil, errors.New("PE image is not a DLL")
 	}
+	if oh.SectionAlignment == 0 {
+		return nil, errors.New("invalid SectionAlignment 0")
+	}
 	if oh.SizeOfImage == 0 || oh.SizeOfImage > bsslMaxMemoryImage {
 		return nil, fmt.Errorf("invalid SizeOfImage %#x", oh.SizeOfImage)
 	}
@@ -114,8 +118,10 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 		return nil, fmt.Errorf("invalid SizeOfHeaders %#x", oh.SizeOfHeaders)
 	}
 
+	sections := make([]pe.SectionHeader, len(f.Sections))
 	lastSectionEnd := uint64(oh.SizeOfHeaders)
-	for _, section := range f.Sections {
+	for i, section := range f.Sections {
+		sections[i] = section.SectionHeader
 		if section.VirtualAddress > oh.SizeOfImage {
 			return nil, fmt.Errorf("section %s virtual address is outside the image", section.Name)
 		}
@@ -138,9 +144,9 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 		return nil, errors.New("sections exceed SizeOfImage")
 	}
 
-	base, err := bsslVirtualAlloc(uintptr(oh.ImageBase), uintptr(oh.SizeOfImage),
+	base, allocErr := bsslVirtualAlloc(uintptr(oh.ImageBase), uintptr(oh.SizeOfImage),
 		bsslMemReserve|bsslMemCommit, bsslPageReadWrite)
-	if err != nil {
+	if allocErr != nil {
 		base = 0
 	}
 
@@ -148,7 +154,11 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 		base:          base,
 		size:          uintptr(oh.SizeOfImage),
 		preferredBase: oh.ImageBase,
+		optHeader:     *oh,
+		sections:      sections,
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	defer func() {
 		if err != nil {
 			module.bsslFree()
@@ -156,19 +166,29 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 	}()
 
 	if base == 0 {
-		for len(module.blocked) < 64 {
-			base, err = bsslVirtualAlloc(0, uintptr(oh.SizeOfImage),
-				bsslMemReserve|bsslMemCommit, bsslPageReadWrite)
-			if err != nil {
-				return nil, fmt.Errorf("reserve image memory: %w", err)
+		var blocked []uintptr
+		defer func() {
+			for _, addr := range blocked {
+				_, _, _ = bsslProcVirtualFree.Call(addr, 0, bsslMemRelease)
 			}
-			module.base = base
-			if base>>32 == (base+uintptr(oh.SizeOfImage)-1)>>32 {
-				err = nil
+		}()
+		for len(blocked) < 64 {
+			reserved, reserveErr := bsslVirtualAlloc(0, uintptr(oh.SizeOfImage),
+				bsslMemReserve, bsslPageNoAccess)
+			if reserveErr != nil {
+				return nil, fmt.Errorf("reserve image memory: %w", reserveErr)
+			}
+			if reserved>>32 == (reserved+uintptr(oh.SizeOfImage)-1)>>32 {
+				committed, commitErr := bsslVirtualAlloc(reserved, uintptr(oh.SizeOfImage),
+					bsslMemCommit, bsslPageReadWrite)
+				if commitErr != nil {
+					_, _, _ = bsslProcVirtualFree.Call(reserved, 0, bsslMemRelease)
+					return nil, fmt.Errorf("commit image memory: %w", commitErr)
+				}
+				module.base = committed
 				break
 			}
-			module.blocked = append(module.blocked, base)
-			module.base = 0
+			blocked = append(blocked, reserved)
 		}
 		if module.base == 0 {
 			return nil, errors.New("could not allocate an image that stays within one 4 GiB region")
@@ -177,7 +197,7 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 
 	module.image = bsslExternalBytes(module.base, int(oh.SizeOfImage))
 	copy(module.image[:oh.SizeOfHeaders], data[:oh.SizeOfHeaders])
-	for _, section := range f.Sections {
+	for _, section := range sections {
 		if section.Size == 0 {
 			continue
 		}
@@ -187,8 +207,11 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 		)
 	}
 
-	delta := int64(module.base) - int64(module.preferredBase)
+	delta := uint64(module.base) - module.preferredBase
 	if delta != 0 {
+		if f.Characteristics&pe.IMAGE_FILE_RELOCS_STRIPPED != 0 {
+			return nil, errors.New("image relocations are stripped and could not load at its preferred base")
+		}
 		if err := module.applyBaseRelocations(delta); err != nil {
 			return nil, err
 		}
@@ -213,18 +236,15 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 	flushed, _, flushErr := bsslProcFlushInstructionCache.Call(
 		uintptr(currentProcess), module.base, module.size,
 	)
-	if flushed == 0 {
+	if uint32(flushed) == 0 {
 		return nil, fmt.Errorf("flush instruction cache: %w", flushErr)
 	}
 
-	if module.tlsCallbacks != 0 {
+	if module.hasTLSCallbacks {
 		if err := module.callTLSCallbacks(bsslDLLProcessAttach); err != nil {
 			return nil, err
 		}
 		module.tlsAttached = true
-		if err := module.callTLSCallbacks(bsslDLLThreadAttach); err != nil {
-			return nil, err
-		}
 	}
 	if oh.AddressOfEntryPoint != 0 {
 		if uint64(oh.AddressOfEntryPoint) >= uint64(oh.SizeOfImage) {
@@ -232,7 +252,7 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 		}
 		module.entry = module.base + uintptr(oh.AddressOfEntryPoint)
 		r1, _, _ := syscall.SyscallN(module.entry, module.base, bsslDLLProcessAttach, 0)
-		if r1 == 0 {
+		if uint32(r1) == 0 {
 			return nil, errors.New("DLL process attach failed")
 		}
 		module.initialized = true
@@ -240,15 +260,11 @@ func bsslLoadMemoryModule(data []byte) (module *bsslMemoryModule, err error) {
 	return module, nil
 }
 
-func (m *bsslMemoryModule) applyBaseRelocations(delta int64) error {
+func (m *bsslMemoryModule) applyBaseRelocations(delta uint64) error {
 	if m == nil {
 		return errors.New("nil memory module")
 	}
-	oh, err := m.optionalHeader()
-	if err != nil {
-		return err
-	}
-	directory := bsslDataDirectory(oh, pe.IMAGE_DIRECTORY_ENTRY_BASERELOC)
+	directory := bsslDataDirectory(&m.optHeader, pe.IMAGE_DIRECTORY_ENTRY_BASERELOC)
 	if directory.Size == 0 {
 		return errors.New("image has no base relocations but could not load at its preferred base")
 	}
@@ -262,7 +278,7 @@ func (m *bsslMemoryModule) applyBaseRelocations(delta int64) error {
 		}
 		bsslPageRVA := binary.LittleEndian.Uint32(relocations[offset:])
 		blockSize := binary.LittleEndian.Uint32(relocations[offset+4:])
-		if blockSize < 8 || blockSize > directory.Size-offset {
+		if blockSize < 8 || blockSize%2 != 0 || blockSize > directory.Size-offset {
 			return fmt.Errorf("invalid base relocation block size %#x", blockSize)
 		}
 		for entryOffset := offset + 8; entryOffset < offset+blockSize; entryOffset += 2 {
@@ -276,13 +292,13 @@ func (m *bsslMemoryModule) applyBaseRelocations(delta int64) error {
 					return errors.New("HIGHLOW relocation is outside the image")
 				}
 				value := binary.LittleEndian.Uint32(m.image[patchRVA:])
-				binary.LittleEndian.PutUint32(m.image[patchRVA:], uint32(uint64(value)+uint64(delta)))
+				binary.LittleEndian.PutUint32(m.image[patchRVA:], uint32(uint64(value)+delta))
 			case 10: // IMAGE_REL_BASED_DIR64
 				if patchRVA+8 > uint64(len(m.image)) {
 					return errors.New("DIR64 relocation is outside the image")
 				}
 				value := binary.LittleEndian.Uint64(m.image[patchRVA:])
-				binary.LittleEndian.PutUint64(m.image[patchRVA:], value+uint64(delta))
+				binary.LittleEndian.PutUint64(m.image[patchRVA:], value+delta)
 			default:
 				return fmt.Errorf("unsupported base relocation type %d", typ)
 			}
@@ -299,19 +315,16 @@ func (m *bsslMemoryModule) writeOptionalImageBase() error {
 	peOffset := uint64(binary.LittleEndian.Uint32(m.image[0x3c:]))
 	optionalOffset := peOffset + 4 + uint64(binary.Size(pe.FileHeader{}))
 	imageBaseOffset := optionalOffset + 24
-	if imageBaseOffset+8 > uint64(len(m.image)) {
+	if imageBaseOffset+8 > uint64(m.optHeader.SizeOfHeaders) || imageBaseOffset+8 > uint64(len(m.image)) {
 		return errors.New("optional header is outside the image")
 	}
 	binary.LittleEndian.PutUint64(m.image[imageBaseOffset:], uint64(m.base))
+	m.optHeader.ImageBase = uint64(m.base)
 	return nil
 }
 
 func (m *bsslMemoryModule) buildImportTable() error {
-	oh, err := m.optionalHeader()
-	if err != nil {
-		return err
-	}
-	directory := bsslDataDirectory(oh, pe.IMAGE_DIRECTORY_ENTRY_IMPORT)
+	directory := bsslDataDirectory(&m.optHeader, pe.IMAGE_DIRECTORY_ENTRY_IMPORT)
 	if directory.Size == 0 {
 		return nil
 	}
@@ -332,6 +345,9 @@ func (m *bsslMemoryModule) buildImportTable() error {
 		if originalFirstThunk == 0 && nameRVA == 0 && firstThunk == 0 {
 			return nil
 		}
+		if nameRVA == 0 {
+			return errors.New("import descriptor has null DLL name")
+		}
 		bsslDLLName, err := m.cstring(nameRVA)
 		if err != nil {
 			return fmt.Errorf("import DLL name: %w", err)
@@ -349,8 +365,8 @@ func (m *bsslMemoryModule) buildImportTable() error {
 		if lookupRVA == 0 || firstThunk == 0 {
 			return fmt.Errorf("import DLL %q has no thunk table", bsslDLLName)
 		}
-		for index := uint32(0); ; index += 8 {
-			lookup, err := m.rvaSlice(lookupRVA+index, 8)
+		for index := uint64(0); ; index += 8 {
+			lookup, err := m.rvaSlice64(uint64(lookupRVA)+index, 8)
 			if err != nil {
 				return fmt.Errorf("import lookup table for %q: %w", bsslDLLName, err)
 			}
@@ -358,23 +374,28 @@ func (m *bsslMemoryModule) buildImportTable() error {
 			if thunk == 0 {
 				break
 			}
-			var address uintptr
+			var (
+				address    uintptr
+				importName string
+			)
 			if thunk&(uint64(1)<<63) != 0 {
-				address, err = bsslGetProcAddressOrdinal(handle, uint16(thunk))
+				ordinal := uint16(thunk)
+				importName = fmt.Sprintf("#%d", ordinal)
+				address, err = bsslGetProcAddressOrdinal(handle, ordinal)
 			} else {
-				if thunk > math.MaxUint32 {
+				if thunk > math.MaxUint32-2 {
 					return fmt.Errorf("invalid import-by-name RVA %#x for %q", thunk, bsslDLLName)
 				}
-				name, err := m.cstring(uint32(thunk) + 2)
+				importName, err = m.cstring(uint32(thunk) + 2)
 				if err != nil {
 					return fmt.Errorf("import name for %q: %w", bsslDLLName, err)
 				}
-				address, err = bsslGetProcAddress(handle, name)
+				address, err = bsslGetProcAddress(handle, importName)
 			}
 			if err != nil {
-				return fmt.Errorf("resolve %s!%s: %w", bsslDLLName, bsslImportDescription(thunk), err)
+				return fmt.Errorf("resolve %s!%s: %w", bsslDLLName, importName, err)
 			}
-			target, err := m.rvaSlice(firstThunk+index, 8)
+			target, err := m.rvaSlice64(uint64(firstThunk)+index, 8)
 			if err != nil {
 				return fmt.Errorf("import address table for %q: %w", bsslDLLName, err)
 			}
@@ -383,12 +404,16 @@ func (m *bsslMemoryModule) buildImportTable() error {
 	}
 }
 
+// initializeTLS validates the PE TLS directory and locates any TLS callbacks.
+//
+// Implicit PE TLS (__declspec(thread) / _tls_index) reads from
+// TEB->ThreadLocalStoragePointer managed by the Windows loader, which is
+// separate from kernel32's explicit TlsAlloc/TlsSetValue slots. We therefore
+// do not allocate a Win32 TlsAlloc slot or write a dynamic slot index into
+// AddressOfIndex. chrometls is compiled with -fno-exceptions and uses explicit
+// Win32 TLS APIs at runtime, while CRT initialization uses the TLS callbacks.
 func (m *bsslMemoryModule) initializeTLS() error {
-	oh, err := m.optionalHeader()
-	if err != nil {
-		return err
-	}
-	directory := bsslDataDirectory(oh, pe.IMAGE_DIRECTORY_ENTRY_TLS)
+	directory := bsslDataDirectory(&m.optHeader, pe.IMAGE_DIRECTORY_ENTRY_TLS)
 	if directory.Size == 0 {
 		return nil
 	}
@@ -412,61 +437,50 @@ func (m *bsslMemoryModule) initializeTLS() error {
 	if rawSize > m.size || zeroFill > m.size || rawSize > m.size-zeroFill {
 		return errors.New("TLS data size exceeds the image")
 	}
-	if indexAddress == 0 {
-		return errors.New("TLS AddressOfIndex is null")
+	if rawSize != 0 {
+		if _, err := m.vaToRVA(start, uint32(rawSize)); err != nil {
+			return fmt.Errorf("TLS raw data: %w", err)
+		}
 	}
-	indexRVA, err := m.vaToRVA(indexAddress, 4)
-	if err != nil {
-		return fmt.Errorf("TLS AddressOfIndex: %w", err)
+	if indexAddress != 0 {
+		if _, err := m.vaToRVA(indexAddress, 4); err != nil {
+			return fmt.Errorf("TLS AddressOfIndex: %w", err)
+		}
 	}
 	if callbackAddress != 0 {
 		callbackRVA, err := m.vaToRVA(callbackAddress, 8)
 		if err != nil {
 			return fmt.Errorf("TLS callbacks: %w", err)
 		}
-		m.tlsCallbacks = m.base + uintptr(callbackRVA)
-	}
-
-	m.tlsData = make([]byte, rawSize+zeroFill)
-	if len(m.tlsData) != 0 {
-		if rawSize != 0 {
-			sourceRVA, err := m.vaToRVA(start, uint32(rawSize))
+		for offset := uint64(0); ; offset += 8 {
+			entry, err := m.rvaSlice64(uint64(callbackRVA)+offset, 8)
 			if err != nil {
-				return fmt.Errorf("TLS raw data: %w", err)
+				return fmt.Errorf("TLS callback table: %w", err)
 			}
-			copy(m.tlsData, m.image[sourceRVA:uint64(sourceRVA)+uint64(rawSize)])
+			address := uintptr(binary.LittleEndian.Uint64(entry))
+			if address == 0 {
+				break
+			}
+			if address < m.base || address >= m.base+m.size {
+				return fmt.Errorf("TLS callback %#x is outside the image", address)
+			}
 		}
-	}
-
-	index, _, callErr := bsslProcTlsAlloc.Call()
-	if index == uintptr(^uint32(0)) {
-		return fmt.Errorf("TlsAlloc: %w", callErr)
-	}
-	m.tlsIndex = uint32(index)
-	m.tlsIndexSet = true
-	binary.LittleEndian.PutUint32(m.image[indexRVA:], m.tlsIndex)
-	var tlsDataPointer uintptr
-	if len(m.tlsData) != 0 {
-		tlsDataPointer = uintptr(unsafe.Pointer(&m.tlsData[0]))
-	}
-	ok, _, callErr := bsslProcTlsSetValue.Call(index, tlsDataPointer)
-	if ok == 0 {
-		return fmt.Errorf("TlsSetValue: %w", callErr)
+		m.tlsCallbacksRVA = callbackRVA
+		m.hasTLSCallbacks = true
 	}
 	return nil
 }
 
 func (m *bsslMemoryModule) callTLSCallbacks(reason uintptr) error {
-	if m.tlsCallbacks == 0 {
+	if !m.hasTLSCallbacks {
 		return nil
 	}
-	for offset := uintptr(0); ; offset += unsafe.Sizeof(uintptr(0)) {
-		callbackRVA := m.tlsCallbacks - m.base + offset
-		callback, err := m.at(callbackRVA, uintptr(unsafe.Sizeof(uintptr(0))))
+	for offset := uint64(0); ; offset += 8 {
+		entry, err := m.rvaSlice64(uint64(m.tlsCallbacksRVA)+offset, 8)
 		if err != nil {
 			return fmt.Errorf("TLS callback table: %w", err)
 		}
-		address := *(*uintptr)(callback)
+		address := uintptr(binary.LittleEndian.Uint64(entry))
 		if address == 0 {
 			return nil
 		}
@@ -477,57 +491,74 @@ func (m *bsslMemoryModule) callTLSCallbacks(reason uintptr) error {
 	}
 }
 
-func (m *bsslMemoryModule) finalizeSections() error {
-	oh, err := m.optionalHeader()
-	if err != nil {
-		return err
+func bsslBuildPageProtections(size uintptr, oh *pe.OptionalHeader64, sections []pe.SectionHeader) []bsslPageRange {
+	pageSize := uintptr(oh.SectionAlignment)
+	if pageSize < 0x1000 {
+		pageSize = 0x1000
 	}
-	bsslPageSize := uintptr(oh.SectionAlignment)
-	if bsslPageSize < 0x1000 {
-		bsslPageSize = 0x1000
+	pageCount := (size + pageSize - 1) / pageSize
+	pageFlags := make([]uint8, pageCount)
+
+	headerPages := (uintptr(oh.SizeOfHeaders) + pageSize - 1) / pageSize
+	if headerPages > pageCount {
+		headerPages = pageCount
 	}
-	bsslPageCount := (m.size + bsslPageSize - 1) / bsslPageSize
-	bsslPageFlags := make([]uint8, bsslPageCount)
-	for i := range bsslPageFlags {
-		bsslPageFlags[i] = bsslSectionRead
+	for p := uintptr(0); p < headerPages; p++ {
+		pageFlags[p] |= bsslSectionRead
 	}
 
-	f, err := pe.NewFile(bytes.NewReader(m.image))
-	if err != nil {
-		return fmt.Errorf("parse mapped PE sections: %w", err)
-	}
-	for _, section := range f.Sections {
-		start := uintptr(section.VirtualAddress) / bsslPageSize
-		end := (uintptr(section.VirtualAddress) + uintptr(max(section.VirtualSize, section.Size)) + bsslPageSize - 1) / bsslPageSize
-		if end > bsslPageCount {
-			end = bsslPageCount
-		}
-		flags := bsslSectionPageFlags(section.Characteristics)
-		for page := start; page < end; page++ {
-			bsslPageFlags[page] |= flags
-		}
-	}
-
-	for page := uintptr(0); page < bsslPageCount; {
-		start := page
-		protection := bsslPageProtection(bsslPageFlags[page])
-		for page < bsslPageCount && bsslPageProtection(bsslPageFlags[page]) == protection {
-			page++
-		}
-		address := m.base + start*bsslPageSize
-		length := (page - start) * bsslPageSize
-		if start == 0 {
-			length = uintptr(oh.SizeOfHeaders)
-		}
-		if length == 0 {
+	for _, section := range sections {
+		span := uintptr(max(section.VirtualSize, section.Size))
+		if span == 0 {
 			continue
 		}
+		start := uintptr(section.VirtualAddress) / pageSize
+		if start >= pageCount {
+			continue
+		}
+		end := (uintptr(section.VirtualAddress) + span + pageSize - 1) / pageSize
+		if end > pageCount {
+			end = pageCount
+		}
+		flags := bsslSectionPageFlags(section.Characteristics)
+		for p := start; p < end; p++ {
+			pageFlags[p] |= flags
+		}
+	}
+
+	var ranges []bsslPageRange
+	for page := uintptr(0); page < pageCount; {
+		start := page
+		protection := bsslPageProtection(pageFlags[page])
+		for page < pageCount && bsslPageProtection(pageFlags[page]) == protection {
+			page++
+		}
+		offset := start * pageSize
+		endOffset := page * pageSize
+		if endOffset > size {
+			endOffset = size
+		}
+		if endOffset <= offset {
+			continue
+		}
+		ranges = append(ranges, bsslPageRange{
+			offset:     offset,
+			length:     endOffset - offset,
+			protection: protection,
+		})
+	}
+	return ranges
+}
+
+func (m *bsslMemoryModule) finalizeSections() error {
+	for _, r := range bsslBuildPageProtections(m.size, &m.optHeader, m.sections) {
+		address := m.base + r.offset
 		var oldProtection uint32
 		ok, _, callErr := bsslProcVirtualProtect.Call(
-			address, length, uintptr(protection), uintptr(unsafe.Pointer(&oldProtection)),
+			address, r.length, uintptr(r.protection), uintptr(unsafe.Pointer(&oldProtection)),
 		)
-		if ok == 0 {
-			return fmt.Errorf("VirtualProtect %#x+%#x: %w", address, length, callErr)
+		if uint32(ok) == 0 {
+			return fmt.Errorf("VirtualProtect %#x+%#x: %w", address, r.length, callErr)
 		}
 	}
 	return nil
@@ -544,9 +575,6 @@ func bsslSectionPageFlags(characteristics uint32) uint8 {
 	if characteristics&pe.IMAGE_SCN_MEM_EXECUTE != 0 {
 		flags |= bsslSectionExecute
 	}
-	if flags == 0 {
-		flags = bsslSectionNoAccess
-	}
 	return flags
 }
 
@@ -554,9 +582,6 @@ func bsslPageProtection(flags uint8) uint32 {
 	execute := flags&bsslSectionExecute != 0
 	read := flags&bsslSectionRead != 0
 	write := flags&bsslSectionWrite != 0
-	if flags&bsslSectionNoAccess != 0 {
-		return bsslPageNoAccess
-	}
 	switch {
 	case execute && write:
 		return bsslPageExecuteReadWrite
@@ -574,11 +599,7 @@ func bsslPageProtection(flags uint8) uint32 {
 }
 
 func (m *bsslMemoryModule) registerExceptionTable() error {
-	oh, err := m.optionalHeader()
-	if err != nil {
-		return err
-	}
-	directory := bsslDataDirectory(oh, pe.IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+	directory := bsslDataDirectory(&m.optHeader, pe.IMAGE_DIRECTORY_ENTRY_EXCEPTION)
 	if directory.Size == 0 {
 		return nil
 	}
@@ -590,12 +611,17 @@ func (m *bsslMemoryModule) registerExceptionTable() error {
 	if err != nil {
 		return fmt.Errorf("exception directory: %w", err)
 	}
-	m.functionTable = uintptr(unsafe.Pointer(&table[0]))
-	m.functionCount = directory.Size / bsslMemoryRuntimeFunctionSize
-	ok, _, callErr := bsslProcRtlAddFunctionTable.Call(m.functionTable, uintptr(m.functionCount), m.base)
-	if ok == 0 {
-		return fmt.Errorf("RtlAddFunctionTable: %w", callErr)
+	tableAddr := uintptr(unsafe.Pointer(&table[0]))
+	count := directory.Size / bsslMemoryRuntimeFunctionSize
+	ok, _, callErr := bsslProcRtlAddFunctionTable.Call(tableAddr, uintptr(count), m.base)
+	if byte(ok) == 0 {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return fmt.Errorf("RtlAddFunctionTable: %w", callErr)
+		}
+		return errors.New("RtlAddFunctionTable failed")
 	}
+	m.functionTable = tableAddr
+	m.functionCount = count
 	return nil
 }
 
@@ -604,10 +630,7 @@ func (m *bsslMemoryModule) bsslGetProcAddress(name string) (uintptr, error) {
 	if m == nil || m.base == 0 || len(name) == 0 {
 		return 0, errors.New("invalid memory module or empty export name")
 	}
-	oh, err := m.optionalHeader()
-	if err != nil {
-		return 0, err
-	}
+	oh := &m.optHeader
 	directory := bsslDataDirectory(oh, pe.IMAGE_DIRECTORY_ENTRY_EXPORT)
 	if directory.Size == 0 {
 		return 0, fmt.Errorf("export %q not found: image has no export directory", name)
@@ -625,8 +648,10 @@ func (m *bsslMemoryModule) bsslGetProcAddress(name string) (uintptr, error) {
 		return 0, fmt.Errorf("export %q not found: image exports no names", name)
 	}
 
+	exportStart := uint64(directory.VirtualAddress)
+	exportEnd := exportStart + uint64(directory.Size)
 	for index := uint32(0); index < numberOfNames; index++ {
-		nameRVA, err := m.uint32At(addressOfNames + index*4)
+		nameRVA, err := m.uint32At64(uint64(addressOfNames) + uint64(index)*4)
 		if err != nil {
 			return 0, err
 		}
@@ -637,18 +662,21 @@ func (m *bsslMemoryModule) bsslGetProcAddress(name string) (uintptr, error) {
 		if exportName != name {
 			continue
 		}
-		ordinalIndex, err := m.uint16At(addressOfNameOrdinals + index*2)
+		ordinalIndex, err := m.uint16At64(uint64(addressOfNameOrdinals) + uint64(index)*2)
 		if err != nil {
 			return 0, err
 		}
 		if uint32(ordinalIndex) >= numberOfFunctions {
 			return 0, fmt.Errorf("export %q has invalid ordinal index %d", name, ordinalIndex)
 		}
-		functionRVA, err := m.uint32At(addressOfFunctions + uint32(ordinalIndex)*4)
+		functionRVA, err := m.uint32At64(uint64(addressOfFunctions) + uint64(ordinalIndex)*4)
 		if err != nil {
 			return 0, err
 		}
-		if functionRVA >= directory.VirtualAddress && functionRVA < directory.VirtualAddress+directory.Size {
+		if functionRVA == 0 {
+			return 0, fmt.Errorf("export %q has null RVA", name)
+		}
+		if uint64(functionRVA) >= exportStart && uint64(functionRVA) < exportEnd {
 			return 0, fmt.Errorf("forwarded export %q is unsupported", name)
 		}
 		if functionRVA >= oh.SizeOfImage {
@@ -676,12 +704,6 @@ func (m *bsslMemoryModule) bsslFree() {
 		_, _, _ = bsslProcRtlDeleteFunctionTable.Call(m.functionTable)
 		m.functionTable = 0
 	}
-	if m.tlsIndexSet {
-		_, _, _ = bsslProcTlsSetValue.Call(uintptr(m.tlsIndex), 0)
-		_, _, _ = bsslProcTlsFree.Call(uintptr(m.tlsIndex))
-		m.tlsIndexSet = false
-	}
-	m.tlsData = nil
 	for _, handle := range m.imports {
 		_ = syscall.FreeLibrary(handle)
 	}
@@ -691,39 +713,18 @@ func (m *bsslMemoryModule) bsslFree() {
 		m.base = 0
 		m.image = nil
 	}
-	for _, address := range m.blocked {
-		_, _, _ = bsslProcVirtualFree.Call(address, 0, bsslMemRelease)
-	}
-	m.blocked = nil
-}
-
-func (m *bsslMemoryModule) optionalHeader() (*pe.OptionalHeader64, error) {
-	if m == nil || len(m.image) < 0x40 {
-		return nil, errors.New("mapped PE image is truncated")
-	}
-	file, err := pe.NewFile(bytes.NewReader(m.image))
-	if err != nil {
-		return nil, fmt.Errorf("parse mapped PE: %w", err)
-	}
-	oh, ok := file.OptionalHeader.(*pe.OptionalHeader64)
-	if !ok {
-		return nil, errors.New("mapped image has no PE32+ optional header")
-	}
-	return oh, nil
 }
 
 func (m *bsslMemoryModule) rvaSlice(rva uint32, size uint32) ([]byte, error) {
-	if uint64(rva)+uint64(size) > uint64(len(m.image)) {
-		return nil, fmt.Errorf("RVA range %#x+%#x is outside the image", rva, size)
-	}
-	return m.image[rva : uint64(rva)+uint64(size)], nil
+	return m.rvaSlice64(uint64(rva), uint64(size))
 }
 
-func (m *bsslMemoryModule) at(rva, size uintptr) (unsafe.Pointer, error) {
-	if size > m.size || rva > m.size-size || m.base == 0 {
-		return nil, fmt.Errorf("image range %#x+%#x is invalid", rva, size)
+func (m *bsslMemoryModule) rvaSlice64(rva uint64, size uint64) ([]byte, error) {
+	imageLen := uint64(len(m.image))
+	if size > imageLen || rva > imageLen-size {
+		return nil, fmt.Errorf("RVA range %#x+%#x is outside the image", rva, size)
 	}
-	return unsafe.Pointer(&m.image[rva]), nil
+	return m.image[rva : rva+size], nil
 }
 
 func bsslExternalBytes(address uintptr, size int) []byte {
@@ -743,16 +744,16 @@ func (m *bsslMemoryModule) cstring(rva uint32) (string, error) {
 	return "", fmt.Errorf("unterminated string at RVA %#x", rva)
 }
 
-func (m *bsslMemoryModule) uint16At(rva uint32) (uint16, error) {
-	data, err := m.rvaSlice(rva, 2)
+func (m *bsslMemoryModule) uint16At64(rva uint64) (uint16, error) {
+	data, err := m.rvaSlice64(rva, 2)
 	if err != nil {
 		return 0, err
 	}
 	return binary.LittleEndian.Uint16(data), nil
 }
 
-func (m *bsslMemoryModule) uint32At(rva uint32) (uint32, error) {
-	data, err := m.rvaSlice(rva, 4)
+func (m *bsslMemoryModule) uint32At64(rva uint64) (uint32, error) {
+	data, err := m.rvaSlice64(rva, 4)
 	if err != nil {
 		return 0, err
 	}
@@ -824,11 +825,4 @@ func bsslGetProcAddressOrdinal(handle syscall.Handle, ordinal uint16) (uintptr, 
 		return 0, callErr
 	}
 	return address, nil
-}
-
-func bsslImportDescription(thunk uint64) string {
-	if thunk&(uint64(1)<<63) != 0 {
-		return fmt.Sprintf("#%d", uint16(thunk))
-	}
-	return "name"
 }
