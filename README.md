@@ -33,13 +33,13 @@ if err != nil {
 defer conn.Close()
 ```
 
-### Reusable `Dialer` & TCP Fingerprint
+### Reusable `Dialer`
 
 ```go
 dialer := chrometls.Dialer{
 	NetDialer: &net.Dialer{
 		Timeout: 10 * time.Second,
-		Control: chrometls.TCPDialerControl,
+		Control: chrometls.TCPDialerControl, // TCP Fingerprint in local platform
 	},
 	Config: &chrometls.Config{
 		ServerName:         "example.com",
@@ -51,27 +51,6 @@ defer dialer.Close()
 
 conn, err := dialer.DialContext(ctx, "tcp", "example.com:443")
 ```
-
-### HTTP/2 (`chrometls/http2`)
-
-```go
-dialer := chrometls.Dialer{
-	Config: &chrometls.Config{NextProtos: []string{"h2"}},
-}
-defer dialer.Close()
-
-client := &http.Client{
-	Transport: &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addr)
-		},
-	},
-}
-resp, err := client.Get("https://www.google.com/")
-```
-
-See [http2/README.md](http2/README.md) for HTTP/2 profile options (`RequestOptions`,
-`ChromeNavigationHeaders`, `DisableChromeFingerprint`, `WindowUpdateThreshold`).
 
 ### Wrapping an Existing `net.Conn`
 
@@ -93,6 +72,37 @@ if err := tlsConn.HandshakeContext(ctx); err != nil {
 Runtime overrides: `Config.LibraryPath` / `CHROMETLS_LIB_PATH` (custom shared
 library path), `CHROMETLS_CACHE_DIR` (fallback extract directory), `dialer.Init()`
 (eager load check).
+
+### HTTP/2
+
+```go
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+
+	"github.com/phuslu/chrometls"
+	"github.com/phuslu/chrometls/http2"
+)
+
+dialer := chrometls.Dialer{
+	Config: &chrometls.Config{NextProtos: []string{"h2"}},
+}
+defer dialer.Close()
+
+client := &http.Client{
+	Transport: &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		},
+	},
+}
+resp, err := client.Get("https://www.google.com/")
+```
+
+See [http2/README.md](http2/README.md) for HTTP/2 profile options (`RequestOptions`,
+`ChromeNavigationHeaders`, `DisableChromeFingerprint`, `WindowUpdateThreshold`).
 
 ---
 
