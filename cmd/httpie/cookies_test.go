@@ -30,16 +30,12 @@ func TestCookieJarMergePreservesUnrelatedEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, updated := jar.merge([]cookieRecord{{
-		Domain:   "example.com",
-		Path:     "/",
-		Name:     "sid",
-		Value:    "new",
-		HostOnly: false,
+	jar.SetCookies(mustURL(t, "https://example.com/"), []*http.Cookie{{
+		Name:   "sid",
+		Value:  "new",
+		Domain: ".example.com",
+		Path:   "/",
 	}})
-	if added != 0 || updated != 1 {
-		t.Fatalf("merge counts = (%d, %d), want (0, 1)", added, updated)
-	}
 	if err := jar.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -107,88 +103,6 @@ func TestCookieJarSetCookiesAndExpiry(t *testing.T) {
 	got = cookieValues(reloaded.Cookies(mustURL(t, "http://api.example.com/v1/login")))
 	if _, ok := got["host"]; ok {
 		t.Fatal("secure cookie was sent over HTTP")
-	}
-}
-
-func TestFindChromeCookieDatabases(t *testing.T) {
-	root := t.TempDir()
-	files := []string{
-		filepath.Join(root, "Default", "Network", "Cookies"),
-		filepath.Join(root, "Profile 1", "Cookies"),
-	}
-	for _, filename := range files {
-		if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filename, []byte("database"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	got, err := findChromeCookieDatabases(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("found %d databases, want 2: %#v", len(got), got)
-	}
-	for _, want := range files {
-		absolute, _ := filepath.Abs(want)
-		if !containsString(got, absolute) {
-			t.Fatalf("database %s missing from %#v", absolute, got)
-		}
-	}
-}
-
-func TestFindDefaultChromeRootFromXDGConfig(t *testing.T) {
-	configHome := t.TempDir()
-	root := filepath.Join(configHome, "google-chrome")
-	cookieDB := filepath.Join(root, "Default", "Network", "Cookies")
-	if err := os.MkdirAll(filepath.Dir(cookieDB), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cookieDB, []byte("database"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CHROME_CONFIG_HOME", "")
-	t.Setenv("XDG_CONFIG_HOME", configHome)
-
-	got, err := findDefaultChromeRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != root {
-		t.Fatalf("root = %q, want %q", got, root)
-	}
-}
-
-func TestCookieJarMergeCountsAddsAndUpdates(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cookies.txt")
-	if err := os.WriteFile(path, []byte(netscapeCookieHeader+"\n"+".example.com\tTRUE\t/\tFALSE\t0\tkeep\tvalue\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	jar, err := loadCookieJar(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := syncResult{source: "/profile"}
-	added, updated := jar.merge([]cookieRecord{
-		{Domain: "example.com", Path: "/", Name: "new", Value: "cookie", HostOnly: false},
-		{Domain: "example.com", Path: "/", Name: "keep", Value: "replaced", HostOnly: false},
-	})
-	result.added, result.updated = added, updated
-	if result.added != 1 || result.updated != 1 {
-		t.Fatalf("counts = %#v", result)
-	}
-	if err := jar.save(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "new\tcookie") || !strings.Contains(string(data), "keep\treplaced") {
-		t.Fatalf("merged cookies:\n%s", data)
 	}
 }
 
@@ -317,13 +231,4 @@ func cookieValues(cookies []*http.Cookie) map[string]string {
 		values[cookie.Name] = cookie.Value
 	}
 	return values
-}
-
-func containsString(values []string, value string) bool {
-	for _, existing := range values {
-		if existing == value {
-			return true
-		}
-	}
-	return false
 }

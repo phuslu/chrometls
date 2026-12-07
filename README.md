@@ -135,8 +135,6 @@ client hints, and User-Agent values through `chrometls`.
 ```sh
 go -C cmd/httpie run . https://example.com/
 go -C cmd/httpie run . POST https://example.com/api name=alice count:=3 X-Token:secret
-go -C cmd/httpie run . --sync-chrome https://example.com/account
-go -C cmd/httpie run . --chrome-dir ~/.config/google-chrome/Default https://example.com/
 ```
 
 Supported request items include `Header:value`, `name=value`, `name:=json`,
@@ -147,24 +145,15 @@ select output parts.
 
 Cookies are loaded from and atomically saved back to `./cookies.txt` by default
 in Netscape cookie-file format. `--cookies FILE` selects another file, and
-`--no-cookies` disables loading and persistence.
-
-`--sync-chrome` locates Chrome, Chromium, Chrome Beta, or Chrome Canary in their
-default user-data locations and merges their cookie databases into the selected
-cookies file before the request. `--chrome-dir DIR` accepts either a Chrome
-user-data directory, a specific profile such as `Default`, or a `Cookies`
-database file. Sync is additive: cookies are keyed by domain, path, name, and
-host-only/domain-cookie scope. Matching Chrome entries replace local values,
-while unrelated local cookies and comments remain intact. Cookies set by the
-response or redirects are persisted after the request.
+`--no-cookies` disables loading and persistence. Cookies received from
+responses or redirects are merged into the same file without removing unrelated
+entries.
 
 The command supports HTTPS with ALPN `h2` only. `-k`/`--insecure` disables
-certificate verification. On Windows, current Chrome releases that use
-App-Bound Encryption (`v20` cookies) may require an explicit profile export or
-administrative access before their cookie database can be read.
+certificate verification.
 
-`cmd/httpie` is a separate Go module so browser-cookie dependencies stay out of
-the core `chrometls` module. Its `go.mod` uses
+`cmd/httpie` is a separate Go module so CLI dependencies stay out of the core
+`chrometls` module. Its `go.mod` uses
 `replace github.com/phuslu/chrometls => ../..` to build against the checkout.
 
 ---

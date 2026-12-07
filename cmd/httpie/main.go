@@ -23,8 +23,6 @@ type options struct {
 	insecure     bool
 	cookiesFile  string
 	noCookies    bool
-	syncChrome   bool
-	chromeDir    string
 	auth         string
 	output       string
 	printWhat    string
@@ -51,9 +49,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.cookiesFile, "cookies", defaultCookiesFile, "Netscape cookies file")
 	fs.StringVar(&opts.cookiesFile, "cookie-file", defaultCookiesFile, "Netscape cookies file")
 	fs.BoolVar(&opts.noCookies, "no-cookies", false, "disable loading and saving cookies")
-	fs.BoolVar(&opts.syncChrome, "sync-chrome", false, "merge cookies from the local Chrome user directory")
-	fs.BoolVar(&opts.syncChrome, "sync-cookies", false, "alias for --sync-chrome")
-	fs.StringVar(&opts.chromeDir, "chrome-dir", "", "Chrome user-data or profile directory to sync (implies --sync-chrome)")
 	fs.StringVar(&opts.auth, "a", "", "basic authentication in 'user:password' form")
 	fs.StringVar(&opts.auth, "auth", "", "basic authentication in 'user:password' form")
 	fs.StringVar(&opts.output, "o", "", "write the response body to a file")
@@ -76,8 +71,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Items: Name:value, name=value, name:=json, name==query, name@file, @file")
 		fmt.Fprintln(stderr)
 		fmt.Fprintln(stderr, "Cookies are loaded from and saved to ./cookies.txt by default.")
-		fmt.Fprintln(stderr, "Use --sync-chrome to merge local Chrome cookies before requesting, or")
-		fmt.Fprintln(stderr, "--chrome-dir DIR to select a Chrome user-data/profile directory.")
 		fmt.Fprintln(stderr)
 		fs.PrintDefaults()
 	}
@@ -104,16 +97,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "httpie: --json and --form are mutually exclusive")
 		return 2
 	}
-	if opts.noCookies && (opts.syncChrome || opts.chromeDir != "") {
-		fmt.Fprintln(stderr, "httpie: --no-cookies cannot be combined with Chrome cookie sync")
-		return 2
-	}
 	if opts.auth != "" && !strings.Contains(opts.auth, ":") {
 		fmt.Fprintln(stderr, "httpie: --auth must be in 'user:password' form")
 		return 2
-	}
-	if opts.chromeDir != "" {
-		opts.syncChrome = true
 	}
 	printWhat, err := resolvePrintMode(opts)
 	if err != nil {
@@ -133,17 +119,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(stderr, "httpie: load cookies: %v\n", err)
 			return 1
-		}
-		if opts.syncChrome {
-			result, syncErr := syncChromeCookies(context.Background(), jar, opts.chromeDir, stderr)
-			if syncErr != nil {
-				fmt.Fprintf(stderr, "httpie: sync Chrome cookies: %v\n", syncErr)
-				return 1
-			}
-			if !opts.quiet {
-				fmt.Fprintf(stderr, "Synced %d Chrome cookies from %s (%d added, %d updated)\n",
-					result.total, result.source, result.added, result.updated)
-			}
 		}
 		if err := jar.save(); err != nil {
 			fmt.Fprintf(stderr, "httpie: save cookies: %v\n", err)

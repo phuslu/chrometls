@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,14 +10,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/browserutils/kooky/browser/chrome"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -281,23 +278,6 @@ func (j *cookieJar) save() error {
 	return writeCookieFile(j.path, j.extras, j.records)
 }
 
-func (j *cookieJar) merge(records []cookieRecord) (added, updated int) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	for _, record := range records {
-		key := record.key()
-		if _, exists := j.records[key]; exists {
-			updated++
-		} else {
-			added++
-		}
-		record.order = j.next
-		j.next++
-		j.records[key] = record
-	}
-	return added, updated
-}
-
 func writeCookieFile(path string, extras []string, records map[string]cookieRecord) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -384,198 +364,4 @@ func writeNetscapeCookie(w io.Writer, record cookieRecord) error {
 		record.Value,
 	)
 	return err
-}
-
-type syncResult struct {
-	total   int
-	added   int
-	updated int
-	source  string
-}
-
-func syncChromeCookies(ctx context.Context, jar *cookieJar, requestedDir string, warningWriter io.Writer) (syncResult, error) {
-	var root string
-	var err error
-	if requestedDir != "" {
-		root, err = expandHome(requestedDir)
-		if err != nil {
-			return syncResult{}, err
-		}
-	} else {
-		root, err = findDefaultChromeRoot()
-		if err != nil {
-			return syncResult{}, err
-		}
-	}
-	databaseFiles, err := findChromeCookieDatabases(root)
-	if err != nil {
-		return syncResult{}, err
-	}
-	if len(databaseFiles) == 0 {
-		return syncResult{}, fmt.Errorf("no Chrome Cookies database found under %s", root)
-	}
-
-	var result syncResult
-	result.source = root
-	for _, filename := range databaseFiles {
-		cookies, readErr := chrome.ReadCookies(ctx, filename)
-		if readErr != nil && len(cookies) == 0 {
-			return syncResult{}, fmt.Errorf("%s: %w", filename, readErr)
-		}
-		if readErr != nil && warningWriter != nil {
-			fmt.Fprintf(warningWriter, "Warning: Chrome cookie read was partial for %s: %v\n", filename, readErr)
-		}
-		var records []cookieRecord
-		for _, cookie := range cookies {
-			if cookie == nil || cookie.Name == "" {
-				continue
-			}
-			if !cookie.Expires.IsZero() && !cookie.Expires.After(time.Now()) {
-				continue
-			}
-			domain := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cookie.Domain)), ".")
-			if domain == "" || cookie.Path == "" {
-				continue
-			}
-			record := cookieRecord{
-				Domain:   domain,
-				Path:     cookie.Path,
-				Secure:   cookie.Secure,
-				Expires:  cookie.Expires,
-				Name:     cookie.Name,
-				Value:    cookie.Value,
-				HTTPOnly: cookie.HttpOnly,
-				HostOnly: !strings.HasPrefix(cookie.Domain, "."),
-			}
-			records = append(records, record)
-		}
-		added, updated := jar.merge(records)
-		result.total += len(records)
-		result.added += added
-		result.updated += updated
-	}
-	return result, nil
-}
-
-func expandHome(path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		if path == "~" {
-			return home, nil
-		}
-		return filepath.Join(home, path[2:]), nil
-	}
-	return path, nil
-}
-
-func findDefaultChromeRoot() (string, error) {
-	candidates := chromeRootCandidates()
-	var existing []string
-	for _, candidate := range candidates {
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			files, findErr := findChromeCookieDatabases(candidate)
-			if findErr == nil && len(files) > 0 {
-				return candidate, nil
-			}
-			existing = append(existing, candidate)
-		}
-	}
-	if len(existing) == 0 {
-		return "", fmt.Errorf("Chrome user directory not found; tried %s", strings.Join(candidates, ", "))
-	}
-	return "", fmt.Errorf("Chrome user directory exists but contains no Cookies database: %s", strings.Join(existing, ", "))
-}
-
-func chromeRootCandidates() []string {
-	home, _ := os.UserHomeDir()
-	var roots []string
-	switch runtime.GOOS {
-	case "darwin":
-		roots = append(roots,
-			filepath.Join(home, "Library", "Application Support", "Google", "Chrome"),
-			filepath.Join(home, "Library", "Application Support", "Google", "Chrome Canary"),
-			filepath.Join(home, "Library", "Application Support", "Chromium"),
-		)
-	case "windows":
-		for _, base := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA")} {
-			if base == "" {
-				continue
-			}
-			roots = append(roots,
-				filepath.Join(base, "Google", "Chrome", "User Data"),
-				filepath.Join(base, "Google", "Chrome SxS", "User Data"),
-				filepath.Join(base, "Chromium", "User Data"),
-			)
-		}
-	default:
-		configHome := os.Getenv("CHROME_CONFIG_HOME")
-		if configHome == "" {
-			configHome = os.Getenv("XDG_CONFIG_HOME")
-		}
-		if configHome == "" && home != "" {
-			configHome = filepath.Join(home, ".config")
-		}
-		if configHome != "" {
-			roots = append(roots,
-				filepath.Join(configHome, "google-chrome"),
-				filepath.Join(configHome, "google-chrome-beta"),
-				filepath.Join(configHome, "google-chrome-unstable"),
-				filepath.Join(configHome, "chromium"),
-			)
-		}
-	}
-	return roots
-}
-
-func findChromeCookieDatabases(root string) ([]string, error) {
-	info, err := os.Stat(root)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		if info.Mode().IsRegular() && strings.EqualFold(filepath.Base(root), "Cookies") {
-			return []string{root}, nil
-		}
-		return nil, fmt.Errorf("%s is not a Chrome user directory or Cookies database", root)
-	}
-
-	var files []string
-	add := func(path string) {
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			return
-		}
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			absolute = path
-		}
-		for _, existing := range files {
-			if existing == absolute {
-				return
-			}
-		}
-		files = append(files, absolute)
-	}
-	add(filepath.Join(root, "Network", "Cookies"))
-	add(filepath.Join(root, "Cookies"))
-
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(entries, func(i, k int) bool { return entries[i].Name() < entries[k].Name() })
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == "Network" {
-			continue
-		}
-		profileDir := filepath.Join(root, entry.Name())
-		add(filepath.Join(profileDir, "Network", "Cookies"))
-		add(filepath.Join(profileDir, "Cookies"))
-	}
-	sort.Strings(files)
-	return files, nil
 }
