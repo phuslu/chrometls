@@ -12,3 +12,7 @@ func bsslOpenLibrary(path string) (uintptr, error) {
 func bsslLoadSymbol(handle uintptr, name string) (uintptr, error) {
 	return syscall.GetProcAddress(syscall.Handle(handle), name)
 }
+
+func bsslCloseLibrary(handle uintptr) {
+	_ = syscall.FreeLibrary(syscall.Handle(handle))
+}

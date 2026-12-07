@@ -58,6 +58,7 @@ const (
 // bsslLib holds the dynamically loaded chrome_tls C ABI function addresses.
 type bsslLib struct {
 	handle uintptr
+	opened bsslOpenedLibrary
 
 	ctxNewAddr  uintptr
 	ctxFreeAddr uintptr
@@ -143,10 +144,10 @@ func bsslLoad(path string) (*bsslLib, error) {
 	}
 	return nil, fmt.Errorf(
 		"chrometls: failed to load chrometls library: %w; "+
-			"if using embedded loading on Linux, verify /proc is mounted and "+
-			"memfd execution is permitted; otherwise verify the embedded library "+
-			"location is executable and that the executable directory or "+
-			"CHROMETLS_CACHE_DIR is writable",
+			"for embedded loading, verify the platform supports the embedded "+
+			"image (Linux memfd execution or Windows in-memory PE loading); "+
+			"otherwise verify the library path, dependencies, and executable "+
+			"directory or CHROMETLS_CACHE_DIR permissions",
 		errors.Join(errs...),
 	)
 }
@@ -156,8 +157,13 @@ type bsslLibraryCandidate struct {
 	prepare func() (bsslPreparedLibrary, error)
 }
 
+// bsslPreparedLibrary is the platform-neutral backing resource returned by a
+// library candidate's prepare step. Like a memfd_create descriptor, it is
+// opened through a common operation and then closed after the loader has
+// consumed it. The backing resource may be a disk path, memfd, or memory image.
 type bsslPreparedLibrary struct {
 	path  string
+	open  func() (bsslOpenedLibrary, error)
 	close func()
 }
 
@@ -167,11 +173,37 @@ func (p *bsslPreparedLibrary) bsslClose() {
 	}
 }
 
+type bsslOpenedLibrary struct {
+	handle     uintptr
+	loadSymbol func(uintptr, string) (uintptr, error)
+	keepAlive  any
+	close      func()
+}
+
 func bsslFixedLibraryCandidate(path string) bsslLibraryCandidate {
 	return bsslLibraryCandidate{
 		key: "path:" + path,
 		prepare: func() (bsslPreparedLibrary, error) {
-			return bsslPreparedLibrary{path: path}, nil
+			return bsslPreparedLibraryPath(path), nil
+		},
+	}
+}
+
+func bsslPreparedLibraryPath(path string) bsslPreparedLibrary {
+	return bsslPreparedLibrary{
+		path: path,
+		open: func() (bsslOpenedLibrary, error) {
+			handle, err := bsslOpenLibrary(path)
+			if err != nil {
+				return bsslOpenedLibrary{}, err
+			}
+			return bsslOpenedLibrary{
+				handle:     handle,
+				loadSymbol: bsslLoadSymbol,
+				close: func() {
+					bsslCloseLibrary(handle)
+				},
+			}, nil
 		},
 	}
 }
@@ -183,13 +215,19 @@ func bsslLoadLibraryCandidate(candidate bsslLibraryCandidate) (*bsslLib, error) 
 	}
 	defer prepared.bsslClose()
 
-	handle, err := bsslOpenLibrary(prepared.path)
-	if err != nil {
-		return nil, fmt.Errorf("dlopen %q (%s): %w", candidate.key, prepared.path, err)
+	if prepared.open == nil {
+		return nil, fmt.Errorf("prepare %q: library resource has no open operation", candidate.key)
 	}
-	lib := &bsslLib{handle: handle}
+	opened, err := prepared.open()
+	if err != nil {
+		return nil, fmt.Errorf("open %q (%s): %w", candidate.key, prepared.path, err)
+	}
+	lib := &bsslLib{handle: opened.handle, opened: opened}
 	if err := lib.bsslRegisterSymbols(); err != nil {
-		return nil, fmt.Errorf("dlsym %q (%s): %w", candidate.key, prepared.path, err)
+		if opened.close != nil {
+			opened.close()
+		}
+		return nil, fmt.Errorf("resolve symbols in %q (%s): %w", candidate.key, prepared.path, err)
 	}
 	return lib, nil
 }
@@ -292,7 +330,7 @@ func (l *bsslLib) bsslRegisterSymbols() error {
 		{"chrome_tls_conn_last_error", &l.connLastErrorAddr},
 	}
 	for _, s := range syms {
-		sym, err := bsslLoadSymbol(l.handle, s.name)
+		sym, err := l.opened.loadSymbol(l.handle, s.name)
 		if err != nil {
 			return err
 		}
@@ -303,18 +341,18 @@ func (l *bsslLib) bsslRegisterSymbols() error {
 	// consumes the first, so leave these addresses unset and use the separate
 	// I/O calls there.
 	if unsafe.Sizeof(uintptr(0)) == 8 {
-		if sym, err := bsslLoadSymbol(l.handle,
+		if sym, err := l.opened.loadSymbol(l.handle,
 			"chrome_tls_conn_enable_direct_io"); err == nil {
 			l.connDirectIOAddr = sym
 		}
-		if sym, err := bsslLoadSymbol(l.handle,
+		if sym, err := l.opened.loadSymbol(l.handle,
 			"chrome_tls_conn_seal_app_data"); err == nil {
 			l.connSealAppAddr = sym
 		}
-		if sym, err := bsslLoadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
+		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_read_io"); err == nil {
 			l.connReadIOAddr = sym
 		}
-		if sym, err := bsslLoadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
+		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
 			l.connWriteBioAddr = sym
 		}
 	}

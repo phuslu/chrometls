@@ -58,7 +58,7 @@ func bsslPrepareEmbeddedLibraryInDir(dir string) (bsslPreparedLibrary, error) {
 	if err != nil {
 		return bsslPreparedLibrary{}, err
 	}
-	return bsslPreparedLibrary{path: path}, nil
+	return bsslPreparedLibraryPath(path), nil
 }
 
 func bsslInstallEmbeddedLibrary(

@@ -82,8 +82,11 @@ func bsslPrepareEmbeddedMemfd() (bsslPreparedLibrary, error) {
 	}
 
 	ok = true
+	path := "/proc/self/fd/" + strconv.Itoa(fd)
+	prepared := bsslPreparedLibraryPath(path)
 	return bsslPreparedLibrary{
-		path: "/proc/self/fd/" + strconv.Itoa(fd),
+		path: path,
+		open: prepared.open,
 		close: func() {
 			_ = file.Close()
 		},

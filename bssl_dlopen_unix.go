@@ -11,3 +11,7 @@ func bsslOpenLibrary(path string) (uintptr, error) {
 func bsslLoadSymbol(handle uintptr, name string) (uintptr, error) {
 	return purego.Dlsym(handle, name)
 }
+
+func bsslCloseLibrary(handle uintptr) {
+	_ = purego.Dlclose(handle)
+}
