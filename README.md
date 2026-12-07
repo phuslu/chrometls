@@ -133,10 +133,10 @@ request uses Chrome-compatible TCP/IP, TLS, HTTP/2 framing, header ordering,
 client hints, and User-Agent values through `chrometls`.
 
 ```sh
-go run ./cmd/httpie https://example.com/
-go run ./cmd/httpie POST https://example.com/api name=alice count:=3 X-Token:secret
-go run ./cmd/httpie --sync-chrome https://example.com/account
-go run ./cmd/httpie --chrome-dir ~/.config/google-chrome/Default https://example.com/
+go -C cmd/httpie run . https://example.com/
+go -C cmd/httpie run . POST https://example.com/api name=alice count:=3 X-Token:secret
+go -C cmd/httpie run . --sync-chrome https://example.com/account
+go -C cmd/httpie run . --chrome-dir ~/.config/google-chrome/Default https://example.com/
 ```
 
 Supported request items include `Header:value`, `name=value`, `name:=json`,
@@ -162,6 +162,10 @@ The command supports HTTPS with ALPN `h2` only. `-k`/`--insecure` disables
 certificate verification. On Windows, current Chrome releases that use
 App-Bound Encryption (`v20` cookies) may require an explicit profile export or
 administrative access before their cookie database can be read.
+
+`cmd/httpie` is a separate Go module so browser-cookie dependencies stay out of
+the core `chrometls` module. Its `go.mod` uses
+`replace github.com/phuslu/chrometls => ../..` to build against the checkout.
 
 ---
 
