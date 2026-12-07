@@ -80,6 +80,18 @@ type transportTestHooks struct {
 	newclientconn func(*ClientConn)
 }
 
+const (
+	windowUpdateQueueSize       = 128
+	windowUpdateCoalesceDelay   = 100 * time.Microsecond
+	windowUpdateCoalesceMaxSize = 256 << 10
+)
+
+type windowUpdate struct {
+	streamID  uint32
+	connAdd   int32
+	streamAdd int32
+}
+
 func (t *Transport) maxHeaderListSize() uint32 {
 	n := int64(t.MaxHeaderListSize)
 	if t.t1 != nil && t.t1.MaxResponseHeaderBytes != 0 {
@@ -282,6 +294,10 @@ type ClientConn struct {
 	werr error        // first write error that has occurred
 	hbuf bytes.Buffer // HPACK encoder writes into this
 	henc *hpack.Encoder
+
+	// Window updates are emitted by a dedicated writer so response reads do
+	// not have to encrypt and write every flow-control update synchronously.
+	windowUpdateCh chan windowUpdate
 
 	// priorityDeps mirrors Chromium's HTTP/2 dependency tree. It maintains
 	// its own lock because stream destruction does not hold wmu.
@@ -508,6 +524,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 		pingTimeout:                 conf.PingTimeout,
 		pings:                       make(map[[8]byte]chan struct{}),
 		reqHeaderMu:                 make(chan struct{}, 1),
+		windowUpdateCh:              make(chan windowUpdate, windowUpdateQueueSize),
 		lastActive:                  time.Now(),
 		internalStateHook:           internalStateHook,
 	}
@@ -593,8 +610,121 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 		cc.idleTimer = time.AfterFunc(d, cc.onIdleTimeout)
 	}
 
+	go cc.windowUpdateWriter()
 	go cc.readLoop()
 	return cc, nil
+}
+
+func (cc *ClientConn) enqueueWindowUpdate(streamID uint32, connAdd, streamAdd int32) {
+	if connAdd == 0 && streamAdd == 0 {
+		return
+	}
+	select {
+	case cc.windowUpdateCh <- windowUpdate{
+		streamID:  streamID,
+		connAdd:   connAdd,
+		streamAdd: streamAdd,
+	}:
+	case <-cc.readerDone:
+	}
+}
+
+func (cc *ClientConn) windowUpdateWriter() {
+	timer := time.NewTimer(windowUpdateCoalesceDelay)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
+
+	streamAdds := make(map[uint32]int64)
+	for {
+		var first windowUpdate
+		select {
+		case first = <-cc.windowUpdateCh:
+		case <-cc.readerDone:
+			return
+		}
+
+		clear(streamAdds)
+		var connAdd int64
+		addWindowUpdate(streamAdds, &connAdd, first)
+		pendingSize := windowUpdateSize(first)
+		timer.Reset(windowUpdateCoalesceDelay)
+
+	collect:
+		for {
+			select {
+			case update := <-cc.windowUpdateCh:
+				addWindowUpdate(streamAdds, &connAdd, update)
+				pendingSize += windowUpdateSize(update)
+				if pendingSize >= windowUpdateCoalesceMaxSize {
+					break collect
+				}
+			case <-timer.C:
+				break collect
+			case <-cc.readerDone:
+				return
+			}
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+
+		if err := cc.writeWindowUpdates(connAdd, streamAdds); err != nil {
+			cc.closeForError(fmt.Errorf("http2: writing window update: %w", err))
+			return
+		}
+	}
+}
+
+func addWindowUpdate(streamAdds map[uint32]int64, connAdd *int64, update windowUpdate) {
+	*connAdd += int64(update.connAdd)
+	if update.streamAdd != 0 {
+		streamAdds[update.streamID] += int64(update.streamAdd)
+	}
+}
+
+func windowUpdateSize(update windowUpdate) int {
+	if update.streamAdd == 0 {
+		return int(update.connAdd)
+	}
+	return int(update.streamAdd)
+}
+
+func (cc *ClientConn) writeWindowUpdates(connAdd int64, streamAdds map[uint32]int64) error {
+	cc.wmu.Lock()
+	defer cc.wmu.Unlock()
+	if cc.werr != nil {
+		return cc.werr
+	}
+	if connAdd > 0 {
+		if err := writeWindowUpdateIncrement(cc.fr, 0, connAdd); err != nil {
+			return err
+		}
+	}
+	for streamID, add := range streamAdds {
+		if add <= 0 {
+			continue
+		}
+		if err := writeWindowUpdateIncrement(cc.fr, streamID, add); err != nil {
+			return err
+		}
+	}
+	return cc.bw.Flush()
+}
+
+func writeWindowUpdateIncrement(fr *Framer, streamID uint32, add int64) error {
+	for add > 0 {
+		increment := min(add, int64(maxFlowWindow))
+		if err := fr.WriteWindowUpdate(streamID, uint32(increment)); err != nil {
+			return err
+		}
+		add -= increment
+	}
+	return nil
 }
 
 func (cc *ClientConn) healthCheck() {
@@ -2547,15 +2677,7 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 	cc.mu.Unlock()
 
 	if connAdd != 0 || streamAdd != 0 {
-		cc.wmu.Lock()
-		defer cc.wmu.Unlock()
-		if connAdd != 0 {
-			cc.fr.WriteWindowUpdate(0, mustUint31(connAdd))
-		}
-		if streamAdd != 0 {
-			cc.fr.WriteWindowUpdate(cs.ID, mustUint31(streamAdd))
-		}
-		cc.bw.Flush()
+		cc.enqueueWindowUpdate(cs.ID, connAdd, streamAdd)
 	}
 	return
 }
@@ -2576,15 +2698,7 @@ func (b transportResponseBody) Close() error {
 		connAdd := cc.inflow.add(unread)
 		cc.mu.Unlock()
 
-		// TODO(dneil): Acquiring this mutex can block indefinitely.
-		// Move flow control return to a goroutine?
-		cc.wmu.Lock()
-		// Return connection-level flow control.
-		if connAdd > 0 {
-			cc.fr.WriteWindowUpdate(0, uint32(connAdd))
-		}
-		cc.bw.Flush()
-		cc.wmu.Unlock()
+		cc.enqueueWindowUpdate(0, connAdd, 0)
 	}
 
 	select {
@@ -2628,10 +2742,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 				return ConnectionError(ErrCodeFlowControl)
 			}
 			if connAdd > 0 {
-				cc.wmu.Lock()
-				cc.fr.WriteWindowUpdate(0, uint32(connAdd))
-				cc.bw.Flush()
-				cc.wmu.Unlock()
+				cc.enqueueWindowUpdate(0, connAdd, 0)
 			}
 		}
 		return nil
@@ -2693,15 +2804,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		cc.mu.Unlock()
 
 		if sendConn > 0 || sendStream > 0 {
-			cc.wmu.Lock()
-			if sendConn > 0 {
-				cc.fr.WriteWindowUpdate(0, uint32(sendConn))
-			}
-			if sendStream > 0 {
-				cc.fr.WriteWindowUpdate(cs.ID, uint32(sendStream))
-			}
-			cc.bw.Flush()
-			cc.wmu.Unlock()
+			cc.enqueueWindowUpdate(cs.ID, sendConn, sendStream)
 		}
 
 		if err != nil {

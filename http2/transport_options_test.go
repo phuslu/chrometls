@@ -5,6 +5,7 @@
 package http2
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -16,6 +17,54 @@ import (
 	"testing"
 	"time"
 )
+
+func TestWindowUpdateWriterCoalesces(t *testing.T) {
+	client, server := net.Pipe()
+	cc := &ClientConn{
+		tconn:          client,
+		readerDone:     make(chan struct{}),
+		windowUpdateCh: make(chan windowUpdate, windowUpdateQueueSize),
+	}
+	cc.bw = bufio.NewWriter(stickyErrWriter{
+		conn: client,
+		err:  &cc.werr,
+	})
+	cc.fr = NewFramer(cc.bw, bytes.NewReader(nil))
+	go cc.windowUpdateWriter()
+	defer func() {
+		close(cc.readerDone)
+		_ = client.Close()
+		_ = server.Close()
+	}()
+
+	cc.enqueueWindowUpdate(1, 100, 100)
+	cc.enqueueWindowUpdate(1, 200, 200)
+	cc.enqueueWindowUpdate(3, 0, 50)
+
+	_ = server.SetReadDeadline(time.Now().Add(time.Second))
+	fr := NewFramer(io.Discard, server)
+	got := make(map[uint32]uint32)
+	for len(got) < 3 {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		update, ok := f.(*WindowUpdateFrame)
+		if !ok {
+			t.Fatalf("frame = %T, want WINDOW_UPDATE", f)
+		}
+		got[update.StreamID] = update.Increment
+	}
+	if got[0] != 300 {
+		t.Fatalf("connection increment = %d, want 300", got[0])
+	}
+	if got[1] != 300 {
+		t.Fatalf("stream 1 increment = %d, want 300", got[1])
+	}
+	if got[3] != 50 {
+		t.Fatalf("stream 3 increment = %d, want 50", got[3])
+	}
+}
 
 func TestTransportReceiveBufferOverrides(t *testing.T) {
 	conn := newChromeCaptureConn()

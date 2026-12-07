@@ -33,9 +33,13 @@ client, zero keeps Chromium's half-window rule with the default fingerprint and
 uses the upstream 4 KiB threshold when `DisableChromeFingerprint` is set.
 
 For chrometls, the HTTP/2 client normally sends two WINDOW_UPDATE frames per
-response body read. Each such update becomes a tiny TLS write, and all writes
-must share BoringSSL's single `SSL` object with response decryption. Batching the
-updates reduces both TLS writes and contention on the chrometls `sslMu`.
+response body read. Each such update used to become a tiny TLS write, and all
+writes must share BoringSSL's single `SSL` object with response decryption.
+The client now queues flow-control credits to a dedicated per-connection writer.
+The writer coalesces updates over a short window, merges connection-level and
+stream-level increments, and flushes each batch once. This removes the
+synchronous TLS write from `Response.Body.Read` while retaining a single writer
+and the existing ciphertext ordering.
 
 The checked-in `BenchmarkHTTP2WindowUpdate` compares thresholds from 4 KiB to
 1 MiB. On the repository benchmark host, a 1 MiB response produced:
@@ -52,6 +56,18 @@ The checked-in `BenchmarkHTTP2WindowUpdate` compares thresholds from 4 KiB to
 The curve has mostly flattened by 256 KiB. The 1 MiB row is also biased by the
 1 MiB response size, so 256 KiB is the more conservative throughput setting for
 general use.
+
+On the same benchmark host, the asynchronous writer changed the 1 MiB result to:
+
+| Threshold | Before, 1 request | After, 1 request | Before, 4 requests | After, 4 requests |
+|---|---:|---:|---:|---:|
+| 4 KiB | 389 MB/s | 494 MB/s | 478 MB/s | 625 MB/s |
+| 256 KiB | 514 MB/s | 508 MB/s | 651 MB/s | 648 MB/s |
+
+These are medians from repeated localhost runs. At 4 KiB, coalescing reduced
+underlying TLS writes per request from 129 to about 10. The 256 KiB difference is
+within run-to-run noise. This makes the low-threshold path substantially less
+expensive without changing the recommended 256 KiB setting.
 
 This is a throughput tradeoff. Setting `WindowUpdateThreshold` explicitly for
 the client also disables Chromium's half-window replenishment rule, so it should

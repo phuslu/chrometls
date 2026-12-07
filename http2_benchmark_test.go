@@ -132,7 +132,9 @@ func TestHTTP2WindowUpdateThreshold(t *testing.T) {
 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, addr)
 		},
-		WindowUpdateThreshold: 64 << 10,
+		WindowUpdateThreshold:         64 << 10,
+		MaxReceiveBufferPerStream:     64 << 10,
+		MaxReceiveBufferPerConnection: 256 << 10,
 	}
 	client := &http.Client{Transport: transport}
 	defer client.CloseIdleConnections()
