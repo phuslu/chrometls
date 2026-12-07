@@ -27,12 +27,15 @@ const (
 	wireBufSize            = 132 * 1024
 	directWriteChunkSize   = 128 * 1024
 	fallbackWriteChunkSize = 48 * 1024
-	handshakeInBufSize   = 8 * 1024
-	handshakeWireBufSize = 16 * 1024
+	handshakeInBufSize     = 8 * 1024
+	handshakeWireBufSize   = 16 * 1024
 	// H2's framer commonly issues small reads. Decrypt into a larger buffer so
 	// one native call can serve several frame fragments.
 	plaintextBufSize     = 64 * 1024
 	smallReadCacheCutoff = 16 * 1024
+
+	tlsRecordHeaderLen       = 5
+	tlsMaxEncryptedRecordLen = 16384 + 256 + 64 // BoringSSL SSL3_RT_MAX_ENCRYPTED_LENGTH
 )
 
 var (
@@ -125,10 +128,11 @@ type Conn struct {
 	rawEOF       bool
 
 	// Buffered plaintext decrypted ahead of small Read calls.
-	plainBuf     []byte
-	plainPoolPtr *[plaintextBufSize]byte
-	plainOff     int
-	sslPlain     bool
+	plainBuf         []byte
+	plainPoolPtr     *[plaintextBufSize]byte
+	plainOff         int
+	sslPlain         bool
+	singleRecordRead atomic.Bool
 
 	handshakeMu   sync.Mutex
 	handshakeDone atomic.Bool
@@ -140,6 +144,7 @@ type Conn struct {
 	werr            error
 	closeNotifySent bool
 	closeNotifyErr  error
+	writeDetached   atomic.Bool
 
 	stateMu sync.RWMutex
 	state   ConnectionState
@@ -1212,6 +1217,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if c.plainOff < len(c.plainBuf) {
 		return c.copyBufferedPlaintext(p), nil
 	}
+	if c.singleRecordRead.Load() {
+		return c.readSingleRecordLocked(p)
+	}
 	if c.lib.bsslSupportsConnReadIO() && !c.hasBufferedInput() && !c.sslPlain {
 		if c.rawEOF {
 			return 0, io.ErrUnexpectedEOF
@@ -1343,7 +1351,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if c.werr != nil {
 		return 0, c.werr
 	}
-	if c.closeNotifySent {
+	if c.closeNotifySent || c.writeDetached.Load() {
 		return 0, errShutdown
 	}
 	if len(p) == 0 {
@@ -1431,6 +1439,9 @@ func (c *Conn) CloseWrite() error {
 	if c.closeNotifySent {
 		return c.closeNotifyErr
 	}
+	if c.writeDetached.Load() {
+		return errShutdown
+	}
 	if c.werr != nil {
 		c.closeNotifySent = true
 		c.closeNotifyErr = c.werr
@@ -1492,7 +1503,7 @@ func (c *Conn) Close() error {
 	if !c.closed {
 		c.closed = true
 		if c.connHandle != 0 {
-			sendShutdown := writeLocked && !c.closeNotifySent && c.werr == nil && c.handshakeDone.Load() && c.handshakeErr == nil
+			sendShutdown := writeLocked && !c.closeNotifySent && !c.writeDetached.Load() && c.werr == nil && c.handshakeDone.Load() && c.handshakeErr == nil
 			c.cleanup.Stop()
 			c.cleanup = runtime.Cleanup{}
 			if c.lib.bsslSupportsConnClose() {
@@ -1558,6 +1569,9 @@ func (c *Conn) flushReadOutput(blocking bool) error {
 	if c.werr != nil {
 		return c.werr
 	}
+	if c.writeDetached.Load() {
+		return nil
+	}
 	if c.closeNotifySent {
 		if blocking {
 			return errShutdown
@@ -1609,6 +1623,193 @@ func (c *Conn) SetWriteDeadline(t time.Time) error { return c.rawConn.SetWriteDe
 
 func (c *Conn) hasBufferedInput() bool {
 	return c.rawInOff < len(c.rawInBuf)
+}
+
+func (c *Conn) setSingleRecordRead(enabled bool) {
+	c.singleRecordRead.Store(enabled)
+}
+
+// detachWrite stops TLS writes on Conn so the caller can write raw bytes
+// directly to the underlying net.Conn while still decrypting incoming outer
+// TLS records until full Detach.
+func (c *Conn) detachWrite() (net.Conn, error) {
+	if c == nil {
+		return nil, errors.New("chrometls: nil connection")
+	}
+	if !c.handshakeDone.Load() || c.handshakeErr != nil {
+		return nil, errDetachBeforeHandshake
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.sslMu.Lock()
+	defer c.sslMu.Unlock()
+	if c.closed || c.connHandle == 0 {
+		return nil, net.ErrClosed
+	}
+	if c.werr != nil {
+		return nil, c.werr
+	}
+	if c.closeNotifySent || c.writeDetached.Load() {
+		return nil, errShutdown
+	}
+	if c.lib.bsslConnBioPending(c.connHandle) > 0 {
+		return nil, errDetachPending
+	}
+	c.writeDetached.Store(true)
+	return c.rawConn, nil
+}
+
+// readSingleRecordLocked decrypts at most one outer TLS record per iteration so
+// bytes arriving immediately after a protocol-switch record remain untouched in
+// c.rawInBuf for Detach. The caller must hold readMu.
+func (c *Conn) readSingleRecordLocked(p []byte) (int, error) {
+	triedInternal := false
+	for {
+		var recordLen int
+		drainInternal := c.sslPlain && !triedInternal
+		if drainInternal {
+			triedInternal = true
+		} else {
+			if err := c.readRawUntil(tlsRecordHeaderLen); err != nil {
+				return 0, err
+			}
+			hdr := c.rawInBuf[c.rawInOff : c.rawInOff+tlsRecordHeaderLen]
+			recPayloadLen := int(hdr[3])<<8 | int(hdr[4])
+			if recPayloadLen <= tlsMaxEncryptedRecordLen {
+				recordLen = tlsRecordHeaderLen + recPayloadLen
+				if err := c.readRawUntil(recordLen); err != nil {
+					return 0, err
+				}
+			} else {
+				recordLen = tlsRecordHeaderLen
+			}
+		}
+
+		c.sslMu.Lock()
+		if c.closed || c.connHandle == 0 {
+			c.sslMu.Unlock()
+			return 0, net.ErrClosed
+		}
+		var n int32
+		var consumed int32
+		var sessions [][]byte
+		var needDrain bool
+		var wireIn []byte
+		if !drainInternal {
+			wireIn = c.rawInBuf[c.rawInOff : c.rawInOff+recordLen]
+		}
+		// Always read into a buffer >= 64 KiB so a single TLS record (max 16 KiB
+		// plaintext) is completely drained out of BoringSSL in one call.
+		readBuf := p
+		useCache := len(p) < plaintextBufSize
+		if useCache {
+			c.ensurePlainBufLocked()
+			c.plainBuf = c.plainBuf[:cap(c.plainBuf)]
+			readBuf = c.plainBuf
+		}
+		if c.lib.bsslSupportsConnReadIO() {
+			var sessionReady, sslPlain bool
+			n, consumed, needDrain, sessionReady, sslPlain = c.lib.bsslConnOpenApp(c.connHandle, wireIn, readBuf)
+			c.sslPlain = sslPlain
+			c.rawInOff += int(consumed)
+			if c.rawInOff >= len(c.rawInBuf) {
+				c.releaseRawInBufLocked()
+			}
+			if sessionReady {
+				sessions = c.harvestSessionsLocked()
+			}
+		} else {
+			if len(wireIn) > 0 {
+				consumed = int32(c.feedSliceLocked(wireIn))
+			}
+			n = c.lib.bsslConnRead(c.connHandle, readBuf)
+			if n > 0 || n == bsslWantRead {
+				c.sslPlain = false
+			}
+			sessions = c.harvestSessionsLocked()
+			needDrain = c.lib.bsslConnBioPending(c.connHandle) > 0
+		}
+		var lastErr string
+		if n == bsslErrFatal {
+			lastErr = c.lib.bsslConnLastError(c.connHandle)
+		}
+		c.sslMu.Unlock()
+
+		c.storeSessions(sessions, c.sessionIsSingleUse())
+
+		if needDrain || n == bsslWantWrite {
+			if werr := c.flushReadOutput(n == bsslWantWrite); werr != nil && n == bsslWantWrite {
+				if useCache {
+					c.releasePlainBufLocked()
+				}
+				return 0, werr
+			}
+		}
+
+		if n > 0 {
+			if useCache {
+				c.plainBuf = c.plainBuf[:n]
+				c.plainOff = 0
+				return c.copyBufferedPlaintext(p), nil
+			}
+			return int(n), nil
+		}
+		if useCache {
+			c.releasePlainBufLocked()
+		}
+		if n == 0 {
+			return 0, io.EOF
+		}
+
+		switch n {
+		case bsslWantRead:
+			if len(wireIn) > 0 && consumed == 0 && !c.sslPlain {
+				return 0, io.ErrUnexpectedEOF
+			}
+			continue
+		case bsslWantWrite:
+			continue
+		default:
+			return 0, fmt.Errorf("chrometls: tls read failed: %s", lastErr)
+		}
+	}
+}
+
+func (c *Conn) readRawUntil(minBytes int) error {
+	for len(c.rawInBuf)-c.rawInOff < minBytes {
+		if c.rawEOF {
+			return io.ErrUnexpectedEOF
+		}
+		_, err := c.readRawInput()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				c.rawEOF = true
+				if len(c.rawInBuf)-c.rawInOff >= minBytes {
+					return nil
+				}
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Conn) feedSliceLocked(wire []byte) int {
+	total := 0
+	for len(wire) > 0 {
+		written := c.lib.bsslConnBioWrite(c.connHandle, wire)
+		if written <= 0 {
+			break
+		}
+		c.rawInOff += int(written)
+		total += int(written)
+		wire = wire[written:]
+	}
+	if c.rawInOff >= len(c.rawInBuf) {
+		c.releaseRawInBufLocked()
+	}
+	return total
 }
 
 func (c *Conn) ensurePlainBufLocked() {

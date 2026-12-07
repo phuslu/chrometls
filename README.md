@@ -78,6 +78,113 @@ library path), `CHROMETLS_CACHE_DIR` (fallback extract directory on platforms
 that cannot load the embedded image directly), `dialer.Init()` (eager load
 check).
 
+### Raw HTTP/1.1 CONNECT
+
+`DialHTTPConnect` writes the CONNECT request directly to the outer TLS connection
+instead of using `net/http.Transport`. This preserves exact control over
+request bytes, response parsing, buffered tunnel bytes, and connection
+ownership.
+
+```go
+tunnel, err := dialer.DialHTTPConnect(ctx, "tcp", proxyAddr, &chrometls.HTTPConnectOptions{
+	Authority: "example.com:443",
+	Header: map[string][]string{
+		"Proxy-Authorization": []string{"Bearer " + token},
+	},
+})
+if err != nil {
+	return err
+}
+
+// Use tunnel as an opaque stream, or call tunnel.Detach after both peers
+// coordinate the exact switch point and outer TLS is no longer needed.
+rawConn, err := tunnel.Detach()
+if err != nil {
+	return err
+}
+defer rawConn.Close()
+```
+
+The outer TLS connection must negotiate `http/1.1` (or omit ALPN). To preserve
+Chrome's ClientHello ALPN/ALPS fingerprint, keep the default `NextProtos`
+(`["h2", "http/1.1"]`) on the client and configure the proxy server to select
+`http/1.1`. `Detach` is irreversible, does not send TLS `close_notify`, and
+transfers ownership of the underlying network connection to the caller (with any
+untouched post-switch raw bytes preserved as a read prefix).
+
+For the usual nested-TLS workflow, `DialHTTPConnectChromeTLS` / `StartChromeTLS`
+(BoringSSL Chrome TLS 1.3 end-to-end) or `DialHTTPConnectTLS` / `StartTLS`
+(Go `crypto/tls` TLS 1.3) keeps the inner TLS 1.3 handshake inside the outer
+TLS 1.3 tunnel, then switches the same TCP connection to raw inner TLS 1.3
+application data in **2 RTT total** (coalescing `CONNECT` with the first `CTH1`
+DATA frame and switching the write side to raw mode immediately after
+`SWITCH_REQUEST`):
+
+```go
+inner, err := dialer.DialHTTPConnectChromeTLS(
+	ctx, "tcp", proxyAddr,
+	&chrometls.HTTPConnectOptions{
+		Authority: "example.com:443",
+		Header: map[string][]string{
+			"Proxy-Authorization": {"Bearer " + token},
+		},
+	},
+	&chrometls.Config{
+		ServerName: "example.com",
+		RootCAs:    roots,
+		NextProtos: []string{"h2", "http/1.1"},
+	},
+)
+if err != nil {
+	return err
+}
+defer inner.Close()
+```
+
+Both outer and inner connections must negotiate TLS 1.3 so post-switch records
+remain wire-compatible with the outer session. The proxy server stays pure Go
+standard library (`crypto/tls` + `net/http`, zero `chrometls` or `unsafe`
+dependency). Wrapping the TCP `net.Listener` with a ~40-line single-TLS-record
+`net.Conn` reader prevents `crypto/tls.Conn` from pre-reading past
+`SWITCH_REQUEST`, enabling lossless 2-RTT / 0-RTT switching with automatic
+Linux `splice(2)` via `io.Copy` on the unwrapped `*net.TCPConn`:
+
+```go
+// Pure Go stdlib 2-RTT / 0-RTT proxy server (crypto/tls + net/http):
+rawLn, err := net.Listen("tcp", ":443")
+ln := tls.NewListener(&tlsSingleRecordListener{Listener: rawLn}, &tls.Config{
+	Certificates: []tls.Certificate{cert},
+	MinVersion:   tls.VersionTLS13,
+	NextProtos:   []string{"http/1.1"},
+})
+// Inside http.HandlerFunc for CONNECT:
+conn, rw, err := http.NewResponseController(w).Hijack()
+_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n" +
+	"Date: " + time.Now().UTC().Format(http.TimeFormat) + "\r\n" +
+	"Connection: keep-alive\r\n\r\n")
+_ = rw.Flush()
+tlsConn := conn.(*tls.Conn)
+// Read pipelined CTH1 DATA frames from rw.Reader until SWITCH_REQUEST, send
+// SWITCH_ACK, then unwrap the bare *net.TCPConn and splice raw TCP:
+rawConn := tlsConn.NetConn().(*tlsSingleRecordConn).DetachRaw()
+```
+
+`StartTLS` / `StartChromeTLS` use the 18-byte `CTH1` v2 framing and
+`SWITCH_REQUEST`/`SWITCH_ACK` protocol defined in `http_connect.go` (see
+`tlsSingleRecordListener` and `serveStdlibHTTPConnectBridge` in
+`http_connect_test.go` for a complete pure stdlib implementation). Set
+`HTTPConnectOptions.SyncSwitch = true` only when talking to a plain
+`tls.Listen` server without a single-record listener wrapper. The low-level
+`Detach` API remains available for applications that coordinate a switch
+themselves.
+
+By default, `DialHTTPConnect` sends Chrome-ordered `Proxy-Connection` and
+`User-Agent` headers, the first eight inner-handshake DATA frames are shaped
+with realistic 1400–4096 B chunks and up to 1024 B of random padding, and
+switch control records (and small handshake frames) are padded into a
+browser-like 256–1024 B range. Use `HTTPConnectOptions.Padding` when a
+different shaping policy is required.
+
 ### Server / Listener
 
 ```go
