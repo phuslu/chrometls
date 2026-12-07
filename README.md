@@ -109,6 +109,23 @@ resp, err := client.Get("https://www.google.com/")
 See [http2/README.md](http2/README.md) for HTTP/2 profile options (`RequestOptions`,
 `ChromeNavigationHeaders`, `DisableChromeFingerprint`, `WindowUpdateThreshold`).
 
+### HTTP Statistics CLI
+
+`cmd/httpstat` measures an HTTPS URL over Chrome-like TCP, TLS, and HTTP/2. It
+prints the standard `httpstat` terminal report with a colored timing chart:
+
+```sh
+go run ./cmd/httpstat https://www.google.com/
+go run ./cmd/httpstat -H "Accept-Language: zh-CN" -timeout 5s example.com
+go run ./cmd/httpstat -v https://phus.lu/get
+```
+
+The command intentionally supports HTTPS with ALPN `h2` only. It accepts `-X`,
+`-H`, `-d`, `-timeout`, `-v`, and `-k`/`-insecure`. `-v` prints the complete
+response body to stdout. All report output, including headers and the timing
+chart, is written to stderr. ANSI colors are enabled only when stderr is a
+terminal and can be disabled with `NO_COLOR`.
+
 ---
 
 ## Maintenance
