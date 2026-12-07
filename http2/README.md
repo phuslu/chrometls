@@ -30,7 +30,9 @@ replacement.
 `Transport.WindowUpdateThreshold` and `Server.WindowUpdateThreshold` control how
 many received bytes accumulate before WINDOW_UPDATE frames are emitted. On the
 client, zero keeps Chromium's half-window rule with the default fingerprint and
-uses the upstream 4 KiB threshold when `DisableChromeFingerprint` is set.
+uses the upstream 4 KiB threshold when `DisableChromeFingerprint` is set. On the
+server, zero uses a 256 KiB threshold to reduce small flow-control writes during
+request uploads.
 
 For chrometls, the HTTP/2 client normally sends two WINDOW_UPDATE frames per
 response body read. Each such update used to become a tiny TLS write, and all

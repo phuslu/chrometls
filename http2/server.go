@@ -280,6 +280,7 @@ func (s *Server) serveConn(c net.Conn, opts *ServeConnOpts, newf func(*serverCon
 		advMaxStreams:               conf.MaxConcurrentStreams,
 		initialStreamRecvWindowSize: conf.MaxUploadBufferPerStream,
 		maxFrameSize:                initialMaxFrameSize,
+		windowUpdateThreshold:       conf.WindowUpdateThreshold,
 		pingTimeout:                 conf.PingTimeout,
 		countErrorFunc:              conf.CountError,
 		serveG:                      newGoroutineLock(),
@@ -318,7 +319,7 @@ func (s *Server) serveConn(c net.Conn, opts *ServeConnOpts, newf func(*serverCon
 	// configured value for inflow, that will be updated when we send a
 	// WINDOW_UPDATE shortly after sending SETTINGS.
 	sc.flow.init()
-	sc.inflow.init(initialWindowSize, sc.srv.WindowUpdateThreshold)
+	sc.inflow.init(initialWindowSize, sc.windowUpdateThreshold)
 	sc.hpackEncoder = hpack.NewEncoder(&sc.headerWriteBuf)
 	sc.hpackEncoder.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
 
@@ -411,25 +412,26 @@ func (sc *serverConn) rejectConn(err ErrCode, debug string) {
 
 type serverConn struct {
 	// Immutable:
-	srv              *Server
-	hs               *http.Server
-	conn             net.Conn
-	bw               *bufferedWriter // writing to conn
-	handler          http.Handler
-	baseCtx          context.Context
-	framer           *Framer
-	doneServing      chan struct{}          // closed when serverConn.serve ends
-	readFrameCh      chan readFrameResult   // written by serverConn.readFrames
-	wantWriteFrameCh chan FrameWriteRequest // from handlers -> serve
-	wroteFrameCh     chan frameWriteResult  // from writeFrameAsync -> serve, tickles more frame writes
-	bodyReadCh       chan bodyReadMsg       // from handlers -> serve
-	serveMsgCh       chan interface{}       // misc messages & code to send to / run on the serve loop
-	flow             connOutflow            // conn-wide (not stream-specific) outbound flow control
-	inflow           inflow                 // conn-wide inbound flow control
-	tlsState         *tls.ConnectionState   // shared by all handlers, like net/http
-	remoteAddrStr    string
-	writeSched       WriteScheduler
-	countErrorFunc   func(errType string)
+	srv                   *Server
+	hs                    *http.Server
+	conn                  net.Conn
+	bw                    *bufferedWriter // writing to conn
+	handler               http.Handler
+	baseCtx               context.Context
+	framer                *Framer
+	doneServing           chan struct{}          // closed when serverConn.serve ends
+	readFrameCh           chan readFrameResult   // written by serverConn.readFrames
+	wantWriteFrameCh      chan FrameWriteRequest // from handlers -> serve
+	wroteFrameCh          chan frameWriteResult  // from writeFrameAsync -> serve, tickles more frame writes
+	bodyReadCh            chan bodyReadMsg       // from handlers -> serve
+	serveMsgCh            chan interface{}       // misc messages & code to send to / run on the serve loop
+	flow                  connOutflow            // conn-wide (not stream-specific) outbound flow control
+	inflow                inflow                 // conn-wide inbound flow control
+	windowUpdateThreshold int32                  // receive-window replenishment threshold
+	tlsState              *tls.ConnectionState   // shared by all handlers, like net/http
+	remoteAddrStr         string
+	writeSched            WriteScheduler
+	countErrorFunc        func(errType string)
 
 	// Everything following is owned by the serve loop; use serveG.check():
 	serveG                      goroutineLock // used to verify funcs are on serve()
@@ -2111,7 +2113,7 @@ func (sc *serverConn) newStream(id, pusherID uint32, state streamState, priority
 	}
 	st.cw.Init()
 	st.flow.conn = &sc.flow // link to conn-level counter
-	st.inflow.init(sc.initialStreamRecvWindowSize, sc.srv.WindowUpdateThreshold)
+	st.inflow.init(sc.initialStreamRecvWindowSize, sc.windowUpdateThreshold)
 	if sc.hs.WriteTimeout > 0 {
 		st.writeDeadline = time.AfterFunc(sc.hs.WriteTimeout, st.onWriteTimeout)
 	}

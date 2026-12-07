@@ -140,7 +140,7 @@ type Server struct {
 	// WindowUpdateThreshold controls how many received bytes may accumulate
 	// before the server sends flow-control WINDOW_UPDATE frames. A larger
 	// value reduces tiny writes on TLS connections at the cost of increasing
-	// the window replenishment latency. Zero uses the upstream 4 KiB default.
+	// the window replenishment latency. Zero uses the 256 KiB default.
 	WindowUpdateThreshold int32
 
 	// MaxUploadBufferPerConnection is the size of the initial flow

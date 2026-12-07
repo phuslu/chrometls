@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const serverDefaultWindowUpdateThreshold = 256 << 10
+
 // http2Config is a package-internal version of net/http.HTTP2Config.
 //
 // http.HTTP2Config was added in Go 1.24.
@@ -133,6 +135,7 @@ func setConfigDefaults(conf *http2Config, server, chromeFingerprint bool) {
 	setDefault(&conf.MaxDecoderHeaderTableSize, 1, math.MaxUint32, decoderHeaderTableSize)
 	if server {
 		setDefault(&conf.MaxUploadBufferPerConnection, initialWindowSize, math.MaxInt32, 1<<20)
+		setDefault(&conf.WindowUpdateThreshold, 1, math.MaxInt32, serverDefaultWindowUpdateThreshold)
 	} else {
 		connFlow := int32(transportDefaultConnFlow)
 		if chromeFingerprint {
