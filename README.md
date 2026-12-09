@@ -1,75 +1,109 @@
 # chrometls
 
-Chrome-compatible TLS for Go with CGO-free builds, embedded BoringSSL and
-Brotli libraries, and a Chrome-fingerprinted HTTP/2 transport.
+Chrome-native TLS for Go, and a Chrome-fingerprinted HTTP/2 transport.
 
-Supported embedded targets:
-
-| Platform | `amd64` | `arm64` | `arm` |
+| Platform | `amd64` | `arm64` | `armv7` |
 |---|:---:|:---:|:---:|
 | Linux | ✅ | ✅ | ✅ |
 | macOS | ✅ | ✅ | — |
 | Windows | ✅ | ✅ | — |
 
-Linux `arm` builds require `GOARM=7` and glibc 2.17 or newer.
-
-On Windows, the embedded DLL is mapped and relocated directly in memory through
-Kernel32/ntdll `syscall` calls. It is not extracted to the executable directory
-or user cache before loading.
-
-## Install
-
-```sh
-go get github.com/phuslu/chrometls
-```
-
-## Usage
-
 ### Quick Start
 
 ```go
-conn, err := chrometls.Dial("tcp", "example.com:443", &chrometls.Config{
-	NextProtos: []string{"http/1.1"},
-})
-if err != nil {
-	log.Fatal(err)
+package main
+
+import (
+	"log"
+
+	"github.com/phuslu/chrometls"
+)
+
+func main() {
+	conn, err := chrometls.Dial("tcp", "example.com:443", &chrometls.Config{
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
 }
-defer conn.Close()
 ```
 
 ### Reusable `Dialer`
 
 ```go
-dialer := chrometls.Dialer{
-	NetDialer: &net.Dialer{
-		Timeout: 10 * time.Second,
-		Control: chrometls.TCPDialerControl, // TCP Fingerprint in local platform
-	},
-	Config: &chrometls.Config{
-		ServerName:         "example.com",
-		NextProtos:         []string{"http/1.1"},
-		ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
-	},
-}
-defer dialer.Close()
+package main
 
-conn, err := dialer.DialContext(ctx, "tcp", "example.com:443")
+import (
+	"context"
+	"log"
+	"net"
+	"time"
+
+	"github.com/phuslu/chrometls"
+)
+
+func main() {
+	dialer := chrometls.Dialer{
+		NetDialer: &net.Dialer{
+			Timeout: 10 * time.Second,
+			Control: chrometls.TCPDialerControl, // TCP Fingerprint in local platform
+		},
+		Config: &chrometls.Config{
+			ServerName:         "example.com",
+			NextProtos:         []string{"http/1.1"},
+			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
+		},
+	}
+	defer dialer.Close()
+
+	conn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+}
 ```
 
 ### Wrapping an Existing `net.Conn`
 
 ```go
-dialer := chrometls.Dialer{
-	Config: &chrometls.Config{ServerName: "example.com"},
-}
-defer dialer.Close()
+package main
 
-tlsConn, err := dialer.Client(rawConn, nil)
-if err != nil {
-	return err
-}
-if err := tlsConn.HandshakeContext(ctx); err != nil {
-	return err
+import (
+	"context"
+	"log"
+	"net"
+	"time"
+
+	"github.com/phuslu/chrometls"
+)
+
+func main() {
+	ctx := context.Background()
+	rawConn, err := (&net.Dialer{
+		Timeout: 10 * time.Second,
+	}).DialContext(ctx, "tcp", "example.com:443")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rawConn.Close()
+
+	dialer := chrometls.Dialer{
+		Config: &chrometls.Config{ServerName: "example.com"},
+	}
+	defer dialer.Close()
+
+	tlsConn, err := dialer.Client(rawConn, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tlsConn.Close()
+
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -81,9 +115,13 @@ check).
 ### HTTP/2
 
 ```go
+package main
+
 import (
 	"context"
 	"crypto/tls"
+	"io"
+	"log"
 	"net"
 	"net/http"
 
@@ -91,19 +129,31 @@ import (
 	"github.com/phuslu/chrometls/http2"
 )
 
-dialer := chrometls.Dialer{
-	Config: &chrometls.Config{NextProtos: []string{"h2"}},
-}
-defer dialer.Close()
+func main() {
+	dialer := chrometls.Dialer{
+		Config: &chrometls.Config{NextProtos: []string{"h2"}},
+	}
+	defer dialer.Close()
 
-client := &http.Client{
-	Transport: &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addr)
+	client := &http.Client{
+		Transport: &http2.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, addr)
+			},
 		},
-	},
+	}
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Get("https://www.google.com/")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		log.Fatal(err)
+	}
 }
-resp, err := client.Get("https://www.google.com/")
 ```
 
 See [http2/README.md](http2/README.md) for HTTP/2 profile options (`RequestOptions`,
