@@ -90,30 +90,31 @@ func (wr FrameWriteRequest) Consume(n int32) (FrameWriteRequest, FrameWriteReque
 	}
 	if len(wd.p) > int(allowed) {
 		wr.stream.flow.take(allowed)
+		chunk := wd.p[:allowed]
+		wd.p = wd.p[allowed:]
+		var consumedWD *writeData
+		if wr.stream != nil && wr.stream.sc != nil {
+			consumedWD = &wr.stream.sc.consumeWriteData
+			*consumedWD = writeData{
+				streamID:  wd.streamID,
+				p:         chunk,
+				endStream: false,
+			}
+		} else {
+			consumedWD = &writeData{
+				streamID:  wd.streamID,
+				p:         chunk,
+				endStream: false,
+			}
+		}
 		consumed := FrameWriteRequest{
 			stream: wr.stream,
-			write: &writeData{
-				streamID: wd.streamID,
-				p:        wd.p[:allowed],
-				// Even if the original had endStream set, there
-				// are bytes remaining because len(wd.p) > allowed,
-				// so we know endStream is false.
-				endStream: false,
-			},
+			write:  consumedWD,
 			// Our caller is blocking on the final DATA frame, not
 			// this intermediate frame, so no need to wait.
 			done: nil,
 		}
-		rest := FrameWriteRequest{
-			stream: wr.stream,
-			write: &writeData{
-				streamID:  wd.streamID,
-				p:         wd.p[allowed:],
-				endStream: wd.endStream,
-			},
-			done: wr.done,
-		}
-		return consumed, rest, 2
+		return consumed, wr, 2
 	}
 
 	// The frame is consumed whole.

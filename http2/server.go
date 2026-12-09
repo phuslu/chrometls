@@ -46,6 +46,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/phuslu/chrometls/http2/hpack"
@@ -56,7 +57,7 @@ import (
 const (
 	prefaceTimeout        = 10 * time.Second
 	firstSettingsTimeout  = 2 * time.Second // should be in-flight with preface anyway
-	handlerChunkWriteSize = 4 << 10
+	handlerChunkWriteSize = 16 << 10
 	defaultMaxStreams     = 250 // TODO: make this 100 as the GFE seems to?
 
 	// maxQueuedControlFrames is the maximum number of control frames like
@@ -75,9 +76,28 @@ var (
 var responseWriterStatePool = sync.Pool{
 	New: func() interface{} {
 		rws := &responseWriterState{}
-		rws.bw = bufio.NewWriterSize(chunkWriter{rws}, handlerChunkWriteSize)
+		rws.cw = chunkWriter{rws}
+		rws.bw = bufio.NewWriterSize(rws.cw, handlerChunkWriteSize)
 		return rws
 	},
+}
+
+type cachedHTTPDate struct {
+	sec int64
+	str string
+}
+
+var httpDateCache atomic.Pointer[cachedHTTPDate]
+
+func cachedHTTPDateString() string {
+	now := time.Now()
+	sec := now.Unix()
+	if cur := httpDateCache.Load(); cur != nil && cur.sec == sec {
+		return cur.str
+	}
+	s := now.UTC().Format(http.TimeFormat)
+	httpDateCache.Store(&cachedHTTPDate{sec: sec, str: s})
+	return s
 }
 
 // Test hooks.
@@ -323,14 +343,23 @@ func (s *Server) serveConn(c net.Conn, opts *ServeConnOpts, newf func(*serverCon
 	sc.hpackEncoder = hpack.NewEncoder(&sc.headerWriteBuf)
 	sc.hpackEncoder.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
 
-	fr := NewFramer(sc.bw, c)
+	br := getBufReader(c)
+	fr := NewFramer(sc.bw, br)
+	fr.SetReuseFrames()
 	if conf.CountError != nil {
 		fr.countError = conf.CountError
 	}
 	fr.ReadMetaHeaders = hpack.NewDecoder(conf.MaxDecoderHeaderTableSize, nil)
 	fr.MaxHeaderListSize = sc.maxHeaderListSize()
 	fr.SetMaxReadFrameSize(conf.MaxReadFrameSize)
+	sc.br = br
 	sc.framer = fr
+	defer func() {
+		if sc.br != nil {
+			putBufReader(sc.br)
+			sc.br = nil
+		}
+	}()
 
 	if tc, ok := c.(connectionStater); ok {
 		sc.tlsState = new(tls.ConnectionState)
@@ -415,6 +444,7 @@ type serverConn struct {
 	srv                   *Server
 	hs                    *http.Server
 	conn                  net.Conn
+	br                    *bufio.Reader   // reading from conn (handed off to readFrames)
 	bw                    *bufferedWriter // writing to conn
 	handler               http.Handler
 	baseCtx               context.Context
@@ -422,7 +452,8 @@ type serverConn struct {
 	doneServing           chan struct{}          // closed when serverConn.serve ends
 	readFrameCh           chan readFrameResult   // written by serverConn.readFrames
 	wantWriteFrameCh      chan FrameWriteRequest // from handlers -> serve
-	wroteFrameCh          chan frameWriteResult  // from writeFrameAsync -> serve, tickles more frame writes
+	writeFrameCh          chan writeFrameJob     // from serve -> writeFrames
+	wroteFrameCh          chan frameWriteResult  // from writeFrames -> serve, tickles more frame writes
 	bodyReadCh            chan bodyReadMsg       // from handlers -> serve
 	serveMsgCh            chan interface{}       // misc messages & code to send to / run on the serve loop
 	flow                  connOutflow            // conn-wide (not stream-specific) outbound flow control
@@ -435,6 +466,7 @@ type serverConn struct {
 
 	// Everything following is owned by the serve loop; use serveG.check():
 	serveG                      goroutineLock // used to verify funcs are on serve()
+	consumeWriteData            writeData     // reusable scratch writeData for FrameWriteRequest.Consume
 	pushEnabled                 bool
 	sawClientPreface            bool // preface has already been read, used in h2c upgrade
 	sawFirstSettings            bool // got the initial SETTINGS frame after the preface
@@ -524,6 +556,9 @@ type stream struct {
 	id        uint32
 	body      *pipe // non-nil if expecting DATA frames
 	reqBody   *requestBody
+	reqBodyVal requestBody
+	bodyPipe   pipe
+	bodyBuf    dataBuffer
 	cw        closeWaiter // closed wait stream transitions to closed state
 	ctx       context.Context
 	cancelCtx func()
@@ -694,7 +729,8 @@ type readFrameResult struct {
 // It takes care to only read one frame at a time, blocking until the
 // consumer is done with the frame.
 // It's run on its own goroutine.
-func (sc *serverConn) readFrames() {
+func (sc *serverConn) readFrames(br *bufio.Reader) {
+	defer putBufReader(br)
 	gate := make(chan struct{})
 	gateDone := func() { gate <- struct{}{} }
 	for {
@@ -722,18 +758,27 @@ type frameWriteResult struct {
 	err error             // result of the writeFrame call
 }
 
-// writeFrameAsync runs in its own goroutine and writes a single frame
-// and then reports when it's done.
-// At most one goroutine can be running writeFrameAsync at a time per
-// serverConn.
-func (sc *serverConn) writeFrameAsync(wr FrameWriteRequest, wd *writeData) {
-	var err error
-	if wd == nil {
-		err = wr.write.writeFrame(sc)
-	} else {
-		err = sc.framer.endWrite()
+type writeFrameJob struct {
+	wr FrameWriteRequest
+	wd *writeData
+}
+
+// writeFrames runs in a single persistent goroutine per serverConn, writing
+// frames that cannot complete synchronously within the write buffer.
+func (sc *serverConn) writeFrames(ch <-chan writeFrameJob) {
+	for job := range ch {
+		var err error
+		if job.wd == nil {
+			err = job.wr.write.writeFrame(sc)
+		} else {
+			err = sc.framer.endWrite()
+		}
+		select {
+		case sc.wroteFrameCh <- frameWriteResult{wr: job.wr, err: err}:
+		case <-sc.doneServing:
+			return
+		}
 	}
-	sc.wroteFrameCh <- frameWriteResult{wr: wr, err: err}
 }
 
 func (sc *serverConn) closeAllStreamsOnConnClose() {
@@ -767,7 +812,11 @@ func (sc *serverConn) notePanic() {
 
 func (sc *serverConn) serve(conf http2Config) {
 	sc.serveG.check()
+	writeFrameCh := make(chan writeFrameJob, 1)
+	sc.writeFrameCh = writeFrameCh
+	go sc.writeFrames(writeFrameCh)
 	defer sc.notePanic()
+	defer close(writeFrameCh)
 	defer sc.conn.Close()
 	defer sc.closeAllStreamsOnConnClose()
 	defer sc.stopShutdownTimer()
@@ -823,7 +872,9 @@ func (sc *serverConn) serve(conf http2Config) {
 		defer sc.readIdleTimer.Stop()
 	}
 
-	go sc.readFrames() // closed by defer sc.conn.Close above
+	br := sc.br
+	sc.br = nil
+	go sc.readFrames(br) // closed by defer sc.conn.Close above
 
 	settingsTimer := time.AfterFunc(firstSettingsTimeout, sc.onSettingsTimer)
 	defer settingsTimer.Stop()
@@ -1194,10 +1245,10 @@ func (sc *serverConn) startFrameWrite(wr FrameWriteRequest) {
 		// See https://go.dev/issue/58446.
 		sc.framer.startWriteDataPadded(wd.streamID, wd.endStream, wd.p, nil)
 		sc.writingFrameAsync = true
-		go sc.writeFrameAsync(wr, wd)
+		sc.writeFrameCh <- writeFrameJob{wr: wr, wd: wd}
 	} else {
 		sc.writingFrameAsync = true
-		go sc.writeFrameAsync(wr, nil)
+		sc.writeFrameCh <- writeFrameJob{wr: wr}
 	}
 }
 
@@ -2167,10 +2218,23 @@ func (sc *serverConn) newWriterAndRequest(st *stream, f *MetaHeadersFrame) (*res
 		return nil, nil, sc.countError("bad_path_method", streamError(f.StreamID, ErrCodeProtocol))
 	}
 
-	header := make(http.Header)
+	regFields := f.RegularFields()
+	header := make(http.Header, len(regFields))
+	var strs []string
+	if len(regFields) > 0 {
+		strs = make([]string, len(regFields))
+	}
 	rp.Header = header
-	for _, hf := range f.RegularFields() {
-		header.Add(sc.canonicalHeader(hf.Name), hf.Value)
+	for _, hf := range regFields {
+		key := sc.canonicalHeader(hf.Name)
+		vv := header[key]
+		if vv == nil && len(strs) > 0 {
+			strs[0] = hf.Value
+			header[key] = strs[:1:1]
+			strs = strs[1:]
+		} else {
+			header[key] = append(vv, hf.Value)
+		}
 	}
 	if rp.Authority == "" {
 		rp.Authority = header.Get("Host")
@@ -2194,9 +2258,9 @@ func (sc *serverConn) newWriterAndRequest(st *stream, f *MetaHeadersFrame) (*res
 		} else {
 			req.ContentLength = -1
 		}
-		st.reqBody.pipe = &pipe{
-			b: &dataBuffer{expected: req.ContentLength},
-		}
+		st.bodyBuf.expected = req.ContentLength
+		st.bodyPipe.b = &st.bodyBuf
+		st.reqBody.pipe = &st.bodyPipe
 	}
 	return rw, req, nil
 }
@@ -2214,11 +2278,12 @@ func (sc *serverConn) newWriterAndRequestNoBody(st *stream, rp httpcommon.Server
 		return nil, nil, sc.countError(res.InvalidReason, streamError(st.id, ErrCodeProtocol))
 	}
 
-	st.reqBody = &requestBody{
+	st.reqBodyVal = requestBody{
 		conn:          sc,
 		stream:        st,
 		needsContinue: res.NeedsContinue,
 	}
+	st.reqBody = &st.reqBodyVal
 	req := (&http.Request{
 		Method:     rp.Method,
 		URL:        res.URL,
@@ -2240,10 +2305,12 @@ func (sc *serverConn) newWriterAndRequestNoBody(st *stream, rp httpcommon.Server
 func (sc *serverConn) newResponseWriter(st *stream, req *http.Request) *responseWriter {
 	rws := responseWriterStatePool.Get().(*responseWriterState)
 	bwSave := rws.bw
+	cwSave := rws.cw
 	*rws = responseWriterState{} // zero all the fields
 	rws.conn = sc
 	rws.bw = bwSave
-	rws.bw.Reset(chunkWriter{rws})
+	rws.cw = cwSave
+	rws.bw.Reset(cwSave)
 	rws.stream = st
 	rws.req = req
 	return &responseWriter{rws: rws}
@@ -2490,6 +2557,58 @@ func (b *requestBody) Read(p []byte) (n int, err error) {
 	return
 }
 
+func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
+	if b.needsContinue {
+		b.needsContinue = false
+		b.conn.write100ContinueHeaders(b.stream)
+	}
+	if b.pipe == nil || b.sawEOF {
+		return 0, nil
+	}
+	var total int64
+	var chunks [8]dataChunkSlice
+	for {
+		nChunks, poppedBytes, err, ok := b.pipe.popDataChunks(chunks[:])
+		if !ok {
+			n, cerr := io.Copy(w, struct{ io.Reader }{b})
+			return total + n, cerr
+		}
+		if nChunks > 0 {
+			var writeErr error
+			for i := 0; i < nChunks; i++ {
+				if writeErr == nil && len(chunks[i].data) > 0 {
+					nw, ew := w.Write(chunks[i].data)
+					total += int64(nw)
+					if ew != nil {
+						writeErr = ew
+					} else if nw < len(chunks[i].data) {
+						writeErr = io.ErrShortWrite
+					}
+				}
+				putDataBufferChunk(chunks[i].chunk)
+				chunks[i] = dataChunkSlice{}
+			}
+			if poppedBytes > 0 {
+				if writeErr == nil {
+					b.conn.noteBodyReadFromHandler(b.stream, poppedBytes, err)
+				} else {
+					b.conn.noteBodyReadFromHandler(nil, poppedBytes, writeErr)
+				}
+			}
+			if writeErr != nil {
+				return total, writeErr
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				b.sawEOF = true
+				return total, nil
+			}
+			return total, err
+		}
+	}
+}
+
 // responseWriter is the http.ResponseWriter implementation. It's
 // intentionally small (1 pointer wide) to minimize garbage. The
 // responseWriterState pointer inside is zeroed at the end of a
@@ -2515,6 +2634,8 @@ type responseWriterState struct {
 
 	// TODO: adjust buffer writing sizes based on server config, frame size updates from peer, etc
 	bw *bufio.Writer // writing to a chunkWriter{this *responseWriterState}
+	cw io.Writer     // cached chunkWriter{this *responseWriterState} interface value
+	hdrWrite writeResHeaders // reusable scratch writeResHeaders when snapHeader != nil
 
 	// mutated by http.Handler goroutine:
 	handlerHeader http.Header // nil until called
@@ -2524,6 +2645,7 @@ type responseWriterState struct {
 	wroteHeader   bool        // WriteHeader called (explicitly or implicitly). Not necessarily sent to user yet.
 	sentHeader    bool        // have we sent the header frame?
 	handlerDone   bool        // handler has finished
+	noReuse       bool        // do not return rws to pool (e.g. async header write aborted)
 
 	sentContentLen int64 // non-zero if handler set a Content-Length header
 	wroteBytes     int64
@@ -2611,8 +2733,7 @@ func (rws *responseWriterState) writeChunk(p []byte) (n int, err error) {
 		}
 		var date string
 		if _, ok := rws.snapHeader["Date"]; !ok {
-			// TODO(bradfitz): be faster here, like net/http? measure.
-			date = time.Now().UTC().Format(http.TimeFormat)
+			date = cachedHTTPDateString()
 		}
 
 		for _, v := range rws.snapHeader["Trailer"] {
@@ -2633,16 +2754,33 @@ func (rws *responseWriterState) writeChunk(p []byte) (n int, err error) {
 		}
 
 		endStream := (rws.handlerDone && !rws.hasTrailers() && len(p) == 0) || isHeadResp
-		err = rws.conn.writeHeaders(rws.stream, &writeResHeaders{
-			streamID:      rws.stream.id,
-			httpResCode:   rws.status,
-			h:             rws.snapHeader,
-			endStream:     endStream,
-			contentType:   ctype,
-			contentLength: clen,
-			date:          date,
-		})
+		var wrh *writeResHeaders
+		if rws.snapHeader != nil {
+			rws.hdrWrite = writeResHeaders{
+				streamID:      rws.stream.id,
+				httpResCode:   rws.status,
+				h:             rws.snapHeader,
+				endStream:     endStream,
+				contentType:   ctype,
+				contentLength: clen,
+				date:          date,
+			}
+			wrh = &rws.hdrWrite
+		} else {
+			wrh = &writeResHeaders{
+				streamID:      rws.stream.id,
+				httpResCode:   rws.status,
+				endStream:     endStream,
+				contentType:   ctype,
+				contentLength: clen,
+				date:          date,
+			}
+		}
+		err = rws.conn.writeHeaders(rws.stream, wrh)
 		if err != nil {
+			if rws.snapHeader != nil {
+				rws.noReuse = true
+			}
 			return 0, err
 		}
 		if endStream {
@@ -2897,11 +3035,20 @@ func (rws *responseWriterState) writeHeader(code int) {
 }
 
 func cloneHeader(h http.Header) http.Header {
+	n := 0
+	for _, vv := range h {
+		n += len(vv)
+	}
 	h2 := make(http.Header, len(h))
+	sv := make([]string, n)
 	for k, vv := range h {
-		vv2 := make([]string, len(vv))
-		copy(vv2, vv)
-		h2[k] = vv2
+		if vv == nil {
+			h2[k] = nil
+			continue
+		}
+		nv := copy(sv, vv)
+		h2[k] = sv[:nv:nv]
+		sv = sv[nv:]
 	}
 	return h2
 }
@@ -2952,7 +3099,9 @@ func (w *responseWriter) handlerDone() {
 	rws.handlerDone = true
 	w.Flush()
 	w.rws = nil
-	responseWriterStatePool.Put(rws)
+	if !rws.noReuse {
+		responseWriterStatePool.Put(rws)
+	}
 }
 
 var _ http.Pusher = (*responseWriter)(nil)

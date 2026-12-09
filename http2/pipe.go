@@ -18,6 +18,7 @@ type pipe struct {
 	c        sync.Cond     // c.L lazily initialized to &p.mu
 	b        pipeBuffer    // nil when done reading
 	unread   int           // bytes unread when done
+	waiters  int32         // readers waiting on c
 	err      error         // read error once empty. non-nil means closed.
 	breakErr error         // immediate read error (caller doesn't see rest of b)
 	donec    chan struct{} // closed on error
@@ -70,10 +71,57 @@ func (p *pipe) Read(d []byte) (n int, err error) {
 				p.readFn()     // e.g. copy trailers
 				p.readFn = nil // not sticky like p.err
 			}
+			if db, ok := p.b.(*dataBuffer); ok {
+				db.release()
+			}
 			p.b = nil
 			return 0, p.err
 		}
+		p.waiters++
 		p.c.Wait()
+		p.waiters--
+	}
+}
+
+// popDataChunks waits until data is available and detaches pooled chunks
+// directly from an underlying *dataBuffer. If the pipe buffer is not a
+// *dataBuffer, it returns ok=false.
+func (p *pipe) popDataChunks(dst []dataChunkSlice) (count int, totalBytes int, err error, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.c.L == nil {
+		p.c.L = &p.mu
+	}
+	for {
+		if p.breakErr != nil {
+			return 0, 0, p.breakErr, true
+		}
+		if p.b != nil {
+			db, isDB := p.b.(*dataBuffer)
+			if !isDB {
+				return 0, 0, nil, false
+			}
+			if db.Len() > 0 {
+				count, totalBytes = db.popChunks(dst)
+				if count > 0 {
+					return count, totalBytes, nil, true
+				}
+			}
+		}
+		if p.err != nil {
+			if p.readFn != nil {
+				p.readFn()     // e.g. copy trailers
+				p.readFn = nil // not sticky like p.err
+			}
+			if db, isDB := p.b.(*dataBuffer); isDB {
+				db.release()
+			}
+			p.b = nil
+			return 0, 0, p.err, true
+		}
+		p.waiters++
+		p.c.Wait()
+		p.waiters--
 	}
 }
 
@@ -86,21 +134,23 @@ var (
 // It is an error to write more data than the buffer can hold.
 func (p *pipe) Write(d []byte) (n int, err error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.c.L == nil {
-		p.c.L = &p.mu
-	}
-	defer p.c.Signal()
 	if p.err != nil || p.breakErr != nil {
+		p.mu.Unlock()
 		return 0, errClosedPipeWrite
 	}
 	// pipe.setBuffer is never invoked, leaving the buffer uninitialized.
 	// We shouldn't try to write to an uninitialized pipe,
 	// but returning an error is better than panicking.
 	if p.b == nil {
+		p.mu.Unlock()
 		return 0, errUninitializedPipeWrite
 	}
-	return p.b.Write(d)
+	n, err = p.b.Write(d)
+	if p.waiters > 0 {
+		p.c.Signal()
+	}
+	p.mu.Unlock()
+	return n, err
 }
 
 // CloseWithError causes the next Read (waking up a current blocked
@@ -125,10 +175,6 @@ func (p *pipe) closeWithError(dst *error, err error, fn func()) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.c.L == nil {
-		p.c.L = &p.mu
-	}
-	defer p.c.Signal()
 	if *dst != nil {
 		// Already been done.
 		return
@@ -137,11 +183,17 @@ func (p *pipe) closeWithError(dst *error, err error, fn func()) {
 	if dst == &p.breakErr {
 		if p.b != nil {
 			p.unread += p.b.Len()
+			if db, ok := p.b.(*dataBuffer); ok {
+				db.release()
+			}
 		}
 		p.b = nil
 	}
 	*dst = err
 	p.closeDoneLocked()
+	if p.waiters > 0 {
+		p.c.Broadcast()
+	}
 }
 
 // requires p.mu be held.

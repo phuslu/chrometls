@@ -277,12 +277,35 @@ func newBufferedWriter(conn net.Conn, timeout time.Duration) *bufferedWriter {
 // TODO: pick a less arbitrary value? this is a bit under
 // (3 x typical 1500 byte MTU) at least. Other than that,
 // not much thought went into it.
-const bufWriterPoolBufferSize = 4 << 10
+const (
+	bufWriterPoolBufferSize = 128 << 10
+	bufReaderPoolBufferSize = 128 << 10
+)
 
 var bufWriterPool = sync.Pool{
 	New: func() interface{} {
 		return bufio.NewWriterSize(nil, bufWriterPoolBufferSize)
 	},
+}
+
+var bufReaderPool = sync.Pool{
+	New: func() interface{} {
+		return bufio.NewReaderSize(nil, bufReaderPoolBufferSize)
+	},
+}
+
+func getBufReader(r interface{ Read([]byte) (int, error) }) *bufio.Reader {
+	br := bufReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putBufReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	bufReaderPool.Put(br)
 }
 
 func (w *bufferedWriter) Available() int {

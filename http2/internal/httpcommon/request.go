@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
@@ -133,16 +134,30 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	// Check for any invalid headers+trailers and return an error before we
 	// potentially pollute our hpack state. (We want to be able to
 	// continue to reuse the hpack encoder for future requests)
-	if err := validateHeaders(req.Header); err != "" {
-		return res, fmt.Errorf("invalid HTTP header %s", err)
+	if len(req.Header) > 0 {
+		if err := validateHeaders(req.Header); err != "" {
+			return res, fmt.Errorf("invalid HTTP header %s", err)
+		}
 	}
-	if err := validateHeaders(req.Trailer); err != "" {
-		return res, fmt.Errorf("invalid HTTP trailer %s", err)
+	if len(req.Trailer) > 0 {
+		if err := validateHeaders(req.Trailer); err != "" {
+			return res, fmt.Errorf("invalid HTTP trailer %s", err)
+		}
 	}
 
-	trailers, err := commaSeparatedTrailers(req.Trailer)
-	if err != nil {
-		return res, err
+	var trailers string
+	if len(req.Trailer) > 0 {
+		trailers, err = commaSeparatedTrailers(req.Trailer)
+		if err != nil {
+			return res, err
+		}
+	}
+
+	var orderedBuf [32]orderedHeaderEntry
+	var orderedEntries []orderedHeaderEntry
+	useOrdered := param.ChromeFingerprint || len(param.HeaderOrder) != 0
+	if useOrdered {
+		orderedEntries = buildOrderedHeaders(orderedBuf[:0], &param, trailers)
 	}
 
 	enumerateHeaders := func(f func(name, value string)) {
@@ -197,40 +212,8 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 			f("trailer", trailers)
 		}
 
-		regularHeaders := req.Header
-		if param.ChromeFingerprint {
-			regularHeaders = make(map[string][]string, len(req.Header)+4)
-			for k, vv := range req.Header {
-				regularHeaders[k] = vv
-			}
-			for name, value := range param.DefaultHeaders {
-				if !hasHeaderFold(regularHeaders, name) {
-					setHeaderFold(regularHeaders, name, value)
-				}
-			}
-			deleteHeaderFold(regularHeaders, "content-length")
-			if shouldSendReqContentLength(req.Method, req.ActualContentLength) {
-				regularHeaders["content-length"] = []string{strconv.FormatInt(req.ActualContentLength, 10)}
-			}
-			if param.AddGzipHeader {
-				setHeaderFold(regularHeaders, "accept-encoding", "gzip")
-			}
-			if !hasHeaderFold(regularHeaders, "user-agent") {
-				userAgent := param.DefaultUserAgent
-				if req.Method == "CONNECT" {
-					userAgent = param.ConnectUserAgent
-				}
-				if userAgent != "" {
-					setHeaderFold(regularHeaders, "user-agent", userAgent)
-				}
-			}
-			if trailers != "" {
-				setHeaderFold(regularHeaders, "trailer", trailers)
-			}
-		}
-
 		var didUA bool
-		visitHeader := func(k string, vv []string) {
+		visitHeader := func(k string, vv []string, single string, hasSingle bool) {
 			if asciiEqualFold(k, "host") {
 				// Host is :authority, already sent.
 				return
@@ -256,6 +239,13 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 				// then omit it. Otherwise if not mentioned,
 				// include the default (below).
 				didUA = true
+				if hasSingle {
+					if single == "" {
+						return
+					}
+					f(k, single)
+					return
+				}
 				if len(vv) < 1 {
 					return
 				}
@@ -266,6 +256,13 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 			} else if asciiEqualFold(k, "accept-language") {
 				// Match Chromium's User-Agent settings behavior: an explicit
 				// empty value disables the default Accept-Language.
+				if hasSingle {
+					if single == "" {
+						return
+					}
+					f(k, single)
+					return
+				}
 				if len(vv) < 1 || vv[0] == "" {
 					return
 				}
@@ -274,7 +271,7 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 				// Per 8.1.2.5 To allow for better compression efficiency, the
 				// Cookie header field MAY be split into separate header fields,
 				// each with one or more cookie-pairs.
-				for _, v := range vv {
+				emitCookie := func(v string) {
 					if param.ChromeFingerprint {
 						v = strings.Trim(v, " \t")
 						for {
@@ -289,7 +286,7 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 								v = v[1:]
 							}
 						}
-						continue
+						return
 					}
 					for {
 						p := strings.IndexByte(v, ';')
@@ -308,23 +305,35 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 						f("cookie", v)
 					}
 				}
+				if hasSingle {
+					emitCookie(single)
+				} else {
+					for _, v := range vv {
+						emitCookie(v)
+					}
+				}
 				return
 			} else if k == ":protocol" {
 				// :protocol pseudo-header was already sent above.
 				return
 			}
 
+			if hasSingle {
+				f(k, single)
+				return
+			}
 			for _, v := range vv {
 				f(k, v)
 			}
 		}
-		if param.ChromeFingerprint || len(param.HeaderOrder) != 0 {
-			for _, k := range orderedHeaderKeys(regularHeaders, param.HeaderOrder) {
-				visitHeader(k, regularHeaders[k])
+		if useOrdered {
+			for i := range orderedEntries {
+				e := &orderedEntries[i]
+				visitHeader(e.name, e.values, e.single, e.hasSingle)
 			}
 		} else {
-			for k, vv := range regularHeaders {
-				visitHeader(k, vv)
+			for k, vv := range req.Header {
+				visitHeader(k, vv, "", false)
 			}
 		}
 		if !param.ChromeFingerprint && shouldSendReqContentLength(req.Method, req.ActualContentLength) {
@@ -342,7 +351,7 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	// we don't exceed cc.peerMaxHeaderListSize. This is done as a
 	// separate pass before encoding the headers to prevent
 	// modifying the hpack state.
-	if param.PeerMaxHeaderListSize > 0 {
+	if param.PeerMaxHeaderListSize > 0 && param.PeerMaxHeaderListSize != math.MaxUint64 {
 		hlSize := uint64(0)
 		enumerateHeaders(func(name, value string) {
 			hf := hpack.HeaderField{Name: name, Value: value}
@@ -377,55 +386,151 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	return res, nil
 }
 
-func orderedHeaderKeys(header map[string][]string, order []string) []string {
-	keys := make([]string, 0, len(header))
-	used := make(map[string]bool, len(header))
-	for _, want := range order {
-		for k := range header {
-			if !used[k] && asciiEqualFold(k, want) {
-				keys = append(keys, k)
-				used[k] = true
-				break
-			}
-		}
-	}
-	var rest []string
-	for k := range header {
-		if !used[k] {
-			rest = append(rest, k)
-		}
-	}
-	sort.Slice(rest, func(i, j int) bool {
-		li := strings.ToLower(rest[i])
-		lj := strings.ToLower(rest[j])
-		if li == lj {
-			return rest[i] < rest[j]
-		}
-		return li < lj
-	})
-	return append(keys, rest...)
+type orderedHeaderEntry struct {
+	name      string
+	values    []string
+	single    string
+	hasSingle bool
+	orderIdx  int
 }
 
-func hasHeaderFold(header map[string][]string, name string) bool {
-	for k := range header {
-		if asciiEqualFold(k, name) {
+func hasEntryFold(entries []orderedHeaderEntry, name string) bool {
+	for i := range entries {
+		if asciiEqualFold(entries[i].name, name) {
 			return true
 		}
 	}
 	return false
 }
 
-func deleteHeaderFold(header map[string][]string, name string) {
-	for k := range header {
-		if asciiEqualFold(k, name) {
-			delete(header, k)
+func buildOrderedHeaders(dst []orderedHeaderEntry, param *EncodeHeadersParam, trailers string) []orderedHeaderEntry {
+	req := &param.Request
+	entries := dst[:0]
+	for k, vv := range req.Header {
+		if param.ChromeFingerprint {
+			if asciiEqualFold(k, "content-length") {
+				continue
+			}
+			if param.AddGzipHeader && asciiEqualFold(k, "accept-encoding") {
+				continue
+			}
+			if trailers != "" && asciiEqualFold(k, "trailer") {
+				continue
+			}
+		}
+		entries = append(entries, orderedHeaderEntry{name: k, values: vv, orderIdx: -1})
+	}
+	if param.ChromeFingerprint {
+		for name, value := range param.DefaultHeaders {
+			if !hasEntryFold(entries, name) {
+				entries = append(entries, orderedHeaderEntry{name: name, single: value, hasSingle: true, orderIdx: -1})
+			}
+		}
+		if shouldSendReqContentLength(req.Method, req.ActualContentLength) {
+			entries = append(entries, orderedHeaderEntry{
+				name:      "content-length",
+				single:    strconv.FormatInt(req.ActualContentLength, 10),
+				hasSingle: true,
+				orderIdx:  -1,
+			})
+		}
+		if param.AddGzipHeader {
+			entries = append(entries, orderedHeaderEntry{
+				name:      "accept-encoding",
+				single:    "gzip",
+				hasSingle: true,
+				orderIdx:  -1,
+			})
+		}
+		if !hasEntryFold(entries, "user-agent") {
+			userAgent := param.DefaultUserAgent
+			if req.Method == "CONNECT" {
+				userAgent = param.ConnectUserAgent
+			}
+			if userAgent != "" {
+				entries = append(entries, orderedHeaderEntry{
+					name:      "user-agent",
+					single:    userAgent,
+					hasSingle: true,
+					orderIdx:  -1,
+				})
+			}
+		}
+		if trailers != "" {
+			entries = append(entries, orderedHeaderEntry{
+				name:      "trailer",
+				single:    trailers,
+				hasSingle: true,
+				orderIdx:  -1,
+			})
 		}
 	}
+
+	// Assign order indices according to param.HeaderOrder (first matching entry per want).
+	for wantIdx, want := range param.HeaderOrder {
+		for i := range entries {
+			if entries[i].orderIdx < 0 && asciiEqualFold(entries[i].name, want) {
+				entries[i].orderIdx = wantIdx
+				break
+			}
+		}
+	}
+
+	// Insertion sort is optimal for the small number of HTTP request headers (typically 4-20)
+	// and avoids interface/closure allocation from sort.Slice.
+	for i := 1; i < len(entries); i++ {
+		cur := entries[i]
+		j := i - 1
+		for j >= 0 && orderedHeaderLess(&cur, &entries[j]) {
+			entries[j+1] = entries[j]
+			j--
+		}
+		entries[j+1] = cur
+	}
+	return entries
 }
 
-func setHeaderFold(header map[string][]string, name, value string) {
-	deleteHeaderFold(header, name)
-	header[name] = []string{value}
+func orderedHeaderLess(a, b *orderedHeaderEntry) bool {
+	if a.orderIdx >= 0 && b.orderIdx >= 0 {
+		return a.orderIdx < b.orderIdx
+	}
+	if a.orderIdx >= 0 {
+		return true
+	}
+	if b.orderIdx >= 0 {
+		return false
+	}
+	if cmp := compareASCIILower(a.name, b.name); cmp != 0 {
+		return cmp < 0
+	}
+	return a.name < b.name
+}
+
+func compareASCIILower(a, b string) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		ca := a[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		cb := b[i]
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
 }
 
 // IsRequestGzip reports whether we should add an Accept-Encoding: gzip header

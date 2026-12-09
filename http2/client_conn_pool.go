@@ -30,7 +30,7 @@ var (
 type clientConnPool struct {
 	t *Transport
 
-	mu sync.Mutex // TODO: maybe switch to RWMutex
+	mu sync.RWMutex
 	// TODO: add support for sharing conns based on cert names
 	// (e.g. share conn for googleapis.com and appspot.com)
 	conns        map[string][]*ClientConn // key is host:port
@@ -61,23 +61,32 @@ func (p *clientConnPool) getClientConn(req *http.Request, addr string, dialOnMis
 		return cc, nil
 	}
 	for {
-		p.mu.Lock()
+		p.mu.RLock()
 		for _, cc := range p.conns[addr] {
 			if cc.ReserveNewRequest() {
 				// When a connection is presented to us by the net/http package,
 				// the GetConn hook has already been called.
 				// Don't call it a second time here.
-				if !cc.getConnCalled {
+				if !cc.getConnCalled.Swap(false) {
 					traceGetConn(req, addr)
 				}
-				cc.getConnCalled = false
-				p.mu.Unlock()
+				p.mu.RUnlock()
 				return cc, nil
 			}
 		}
+		p.mu.RUnlock()
 		if !dialOnMiss {
-			p.mu.Unlock()
 			return nil, ErrNoCachedConn
+		}
+		p.mu.Lock()
+		for _, cc := range p.conns[addr] {
+			if cc.ReserveNewRequest() {
+				if !cc.getConnCalled.Swap(false) {
+					traceGetConn(req, addr)
+				}
+				p.mu.Unlock()
+				return cc, nil
+			}
 		}
 		traceGetConn(req, addr)
 		call := p.getStartDialLocked(req.Context(), addr)
@@ -190,7 +199,7 @@ func (c *addConnCall) run(t *Transport, key string, nc net.Conn) {
 	if err != nil {
 		c.err = err
 	} else {
-		cc.getConnCalled = true // already called by the net/http package
+		cc.getConnCalled.Store(true) // already called by the net/http package
 		p.addConnLocked(key, cc)
 	}
 	delete(p.addConnCalls, key)

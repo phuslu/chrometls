@@ -21,7 +21,18 @@ func bsslRuntimeCgocall(fn uintptr, arg unsafe.Pointer) int32
 
 var bsslCall5XABI0 uintptr
 
+type bsslCallSlot = bsslCall5Args
+
 var bsslCall5ArgsPool = sync.Pool{New: func() any { return new(bsslCall5Args) }}
+
+func bsslCallCWithSlot(args *bsslCallSlot, fn uintptr, _ int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {
+	args.pA, args.pB = p2, p4
+	args.fn, args.a1, args.a2, args.a3, args.a4, args.a5 = fn, a1, uintptr(p2), a3, uintptr(p4), a5
+	bsslRuntimeCgocall(bsslCall5XABI0, unsafe.Pointer(args))
+	r1, r2 = args.r1, args.r2
+	args.pA, args.pB = nil, nil
+	return r1, r2
+}
 
 func bsslCallC(fn uintptr, _ int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {
 	args := bsslCall5ArgsPool.Get().(*bsslCall5Args)

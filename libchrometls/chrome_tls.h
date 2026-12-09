@@ -237,6 +237,17 @@ CHROME_TLS_EXPORT uint64_t chrome_tls_conn_open_app_data(
     int32_t wire_len,
     uint8_t* plain_out,
     int32_t plain_cap);
+// Shared-lock-safe application-data read fast path. Safe to run concurrently
+// with chrome_tls_conn_seal_app_data on the same connection when reads are
+// serialized with each other and writes are serialized with each other.
+// Returns CHROME_TLS_UNAVAILABLE (with consumed bytes in bits 32-51) whenever
+// an exclusive lock and chrome_tls_conn_open_app_data fallback are required.
+CHROME_TLS_EXPORT uint64_t chrome_tls_conn_open_app_data_fast(
+    uintptr_t conn_handle,
+    uint8_t* wire_in,
+    int32_t wire_len,
+    uint8_t* plain_out,
+    int32_t plain_cap);
 CHROME_TLS_EXPORT int32_t chrome_tls_conn_write(uintptr_t conn_handle,
                                                 const uint8_t* plain_in,
                                                 int32_t len);

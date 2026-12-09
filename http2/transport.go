@@ -208,7 +208,7 @@ type ClientConn struct {
 	tlsState      *tls.ConnectionState // nil only for specialized impls
 	atomicReused  uint32               // whether conn is being reused; atomic
 	singleUse     bool                 // whether being used for a single http.Request
-	getConnCalled bool                 // used by clientConnPool
+	getConnCalled atomic.Bool          // used by clientConnPool
 
 	// readLoop goroutine fields:
 	readerDone chan struct{} // closed on error
@@ -288,12 +288,13 @@ type ClientConn struct {
 	// wmu is held while writing.
 	// Acquire BEFORE mu when holding both, to avoid blocking mu on network writes.
 	// Only acquire both at the same time when changing peer settings.
-	wmu  sync.Mutex
-	bw   *bufio.Writer
-	fr   *Framer
-	werr error        // first write error that has occurred
-	hbuf bytes.Buffer // HPACK encoder writes into this
-	henc *hpack.Encoder
+	wmu         sync.Mutex
+	bw          *bufio.Writer
+	fr          *Framer
+	werr        error // first write error that has occurred
+	hasWriteErr atomic.Bool
+	hbuf        bytes.Buffer // HPACK encoder writes into this
+	henc        *hpack.Encoder
 
 	// Window updates are emitted by a dedicated writer so response reads do
 	// not have to encrypt and write every flow-control update synchronously.
@@ -324,7 +325,8 @@ type clientStream struct {
 
 	trace         *httptrace.ClientTrace // or nil
 	ID            uint32
-	bufPipe       pipe // buffered pipe with the flow-controlled response payload
+	dataBuf       dataBuffer // backing buffer for bufPipe
+	bufPipe       pipe       // buffered pipe with the flow-controlled response payload
 	requestedGzip bool
 	isHead        bool
 
@@ -350,9 +352,12 @@ type clientStream struct {
 	reqBodyContentLength int64         // -1 means unknown
 	reqBodyClosed        chan struct{} // guarded by cc.mu; non-nil on Close, closed when done
 
-	// owned by writeRequest:
+	// owned by writeRequest / sync bodyless fast path:
 	sentEndStream bool // sent an END_STREAM flag to the peer
 	sentHeaders   bool
+	syncBodyless  bool        // bodyless request handled without spawning doRequest goroutine
+	syncCleaned   atomic.Bool // whether syncBodyless stream has been removed from cc.streams
+	eofSeen       bool        // owned by transportResponseBody.Read / WriteTo
 
 	// owned by clientConnReadLoop:
 	firstByte       bool  // got the first response byte
@@ -424,6 +429,7 @@ type stickyErrWriter struct {
 	conn    net.Conn
 	timeout time.Duration
 	err     *error
+	hasErr  *atomic.Bool
 }
 
 func (sew stickyErrWriter) Write(p []byte) (n int, err error) {
@@ -431,7 +437,12 @@ func (sew stickyErrWriter) Write(p []byte) (n int, err error) {
 		return 0, *sew.err
 	}
 	n, err = writeWithByteTimeout(sew.conn, sew.timeout, p)
-	*sew.err = err
+	if err != nil {
+		*sew.err = err
+		if sew.hasErr != nil {
+			sew.hasErr.Store(true)
+		}
+	}
 	return n, err
 }
 
@@ -542,13 +553,15 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 
 	// TODO: adjust this writer size to account for frame size +
 	// MTU + crypto/tls record padding.
-	cc.bw = bufio.NewWriter(stickyErrWriter{
+	cc.bw = bufio.NewWriterSize(stickyErrWriter{
 		conn:    c,
 		timeout: conf.WriteByteTimeout,
 		err:     &cc.werr,
-	})
-	cc.br = bufio.NewReader(c)
+		hasErr:  &cc.hasWriteErr,
+	}, bufWriterPoolBufferSize)
+	cc.br = getBufReader(c)
 	cc.fr = NewFramer(cc.bw, cc.br)
+	cc.fr.SetReuseFrames()
 	cc.fr.SetMaxReadFrameSize(conf.MaxReadFrameSize)
 	if t.CountError != nil {
 		cc.fr.countError = t.CountError
@@ -636,7 +649,7 @@ func (cc *ClientConn) windowUpdateWriter() {
 	}
 	defer timer.Stop()
 
-	streamAdds := make(map[uint32]int64)
+	var streamAdds map[uint32]int64
 	for {
 		var first windowUpdate
 		select {
@@ -645,9 +658,34 @@ func (cc *ClientConn) windowUpdateWriter() {
 			return
 		}
 
-		clear(streamAdds)
 		var connAdd int64
-		addWindowUpdate(streamAdds, &connAdd, first)
+		var singleStreamID uint32
+		var singleStreamAdd int64
+		useMap := false
+
+		addUpdate := func(u windowUpdate) {
+			connAdd += int64(u.connAdd)
+			if u.streamAdd == 0 {
+				return
+			}
+			if !useMap {
+				if singleStreamID == 0 || singleStreamID == u.streamID {
+					singleStreamID = u.streamID
+					singleStreamAdd += int64(u.streamAdd)
+					return
+				}
+				if streamAdds == nil {
+					streamAdds = make(map[uint32]int64, 4)
+				} else {
+					clear(streamAdds)
+				}
+				streamAdds[singleStreamID] = singleStreamAdd
+				useMap = true
+			}
+			streamAdds[u.streamID] += int64(u.streamAdd)
+		}
+
+		addUpdate(first)
 		pendingSize := windowUpdateSize(first)
 		timer.Reset(windowUpdateCoalesceDelay)
 
@@ -655,7 +693,7 @@ func (cc *ClientConn) windowUpdateWriter() {
 		for {
 			select {
 			case update := <-cc.windowUpdateCh:
-				addWindowUpdate(streamAdds, &connAdd, update)
+				addUpdate(update)
 				pendingSize += windowUpdateSize(update)
 				if pendingSize >= windowUpdateCoalesceMaxSize {
 					break collect
@@ -673,18 +711,36 @@ func (cc *ClientConn) windowUpdateWriter() {
 			}
 		}
 
-		if err := cc.writeWindowUpdates(connAdd, streamAdds); err != nil {
+		var err error
+		if useMap {
+			err = cc.writeWindowUpdates(connAdd, streamAdds)
+		} else {
+			err = cc.writeSingleWindowUpdate(connAdd, singleStreamID, singleStreamAdd)
+		}
+		if err != nil {
 			cc.closeForError(fmt.Errorf("http2: writing window update: %w", err))
 			return
 		}
 	}
 }
 
-func addWindowUpdate(streamAdds map[uint32]int64, connAdd *int64, update windowUpdate) {
-	*connAdd += int64(update.connAdd)
-	if update.streamAdd != 0 {
-		streamAdds[update.streamID] += int64(update.streamAdd)
+func (cc *ClientConn) writeSingleWindowUpdate(connAdd int64, streamID uint32, streamAdd int64) error {
+	cc.wmu.Lock()
+	defer cc.wmu.Unlock()
+	if cc.werr != nil {
+		return cc.werr
 	}
+	if connAdd > 0 {
+		if err := writeWindowUpdateIncrement(cc.fr, 0, connAdd); err != nil {
+			return err
+		}
+	}
+	if streamAdd > 0 && streamID != 0 {
+		if err := writeWindowUpdateIncrement(cc.fr, streamID, streamAdd); err != nil {
+			return err
+		}
+	}
+	return cc.bw.Flush()
 }
 
 func windowUpdateSize(update windowUpdate) int {
@@ -764,6 +820,7 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 		cc.goAway.ErrCode = old.ErrCode
 	}
 	last := f.LastStreamID
+	var closeConn bool
 	for streamID, cs := range cc.streams {
 		if streamID <= last {
 			// The server's GOAWAY indicates that it received this stream.
@@ -771,16 +828,27 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 			// without doing so. Either way, leave the stream alone for now.
 			continue
 		}
+		var abortErr error
 		if streamID == 1 && cc.goAway.ErrCode != ErrCodeNo {
 			// Don't retry the first stream on a connection if we get a non-NO error.
 			// If the server is sending an error on a new connection,
 			// retrying the request on a new one probably isn't going to work.
-			cs.abortStreamLocked(fmt.Errorf("http2: Transport received GOAWAY from server ErrCode:%v", cc.goAway.ErrCode))
+			abortErr = fmt.Errorf("http2: Transport received GOAWAY from server ErrCode:%v", cc.goAway.ErrCode)
 		} else {
 			// Aborting the stream with errClentConnGotGoAway indicates that
 			// the request should be retried on a new connection.
-			cs.abortStreamLocked(errClientConnGotGoAway)
+			abortErr = errClientConnGotGoAway
 		}
+		cs.abortStreamLocked(abortErr)
+		if cs.syncBodyless {
+			cs.bufPipe.CloseWithError(abortErr)
+			if !cs.syncCleaned.Swap(true) && cc.forgetStreamIDLocked(streamID) {
+				closeConn = true
+			}
+		}
+	}
+	if closeConn {
+		defer cc.closeConn()
 	}
 }
 
@@ -1082,6 +1150,9 @@ func (cc *ClientConn) closeForError(err error) {
 	cc.closed = true
 	for _, cs := range cc.streams {
 		cs.abortStreamLocked(err)
+		if cs.syncBodyless {
+			cs.bufPipe.CloseWithError(err)
+		}
 	}
 	cc.cond.Broadcast()
 	cc.mu.Unlock()
@@ -1147,21 +1218,53 @@ func (cc *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 
 func (cc *ClientConn) internalRoundTrip(req *http.Request, streamf func(*clientStream)) (*http.Response, error) {
 	ctx := req.Context()
+	reqBodyLen := actualContentLength(req)
+	syncBodyless := reqBodyLen == 0 &&
+		streamf == nil &&
+		ctx.Done() == nil &&
+		req.Cancel == nil &&
+		cc.responseHeaderTimeout() == 0 &&
+		!(req.Method == "CONNECT" && req.Header.Get(":protocol") != "")
+
 	cs := &clientStream{
 		cc:                   cc,
 		ctx:                  ctx,
 		reqCancel:            req.Cancel,
 		isHead:               req.Method == "HEAD",
 		reqBody:              req.Body,
-		reqBodyContentLength: actualContentLength(req),
+		reqBodyContentLength: reqBodyLen,
 		trace:                httptrace.ContextClientTrace(ctx),
-		peerClosed:           make(chan struct{}),
 		abort:                make(chan struct{}),
 		respHeaderRecv:       make(chan struct{}),
-		donec:                make(chan struct{}),
+		syncBodyless:         syncBodyless,
+	}
+	cs.requestedGzip = httpcommon.IsRequestGzip(req.Method, req.Header, cc.t.disableCompression())
+
+	if syncBodyless {
+		if err := cs.writeSyncBodylessRequest(req); err != nil {
+			return nil, err
+		}
+		select {
+		case <-cs.respHeaderRecv:
+			res := cs.res
+			res.Request = req
+			res.TLS = cc.tlsState
+			return res, nil
+		case <-cs.abort:
+			select {
+			case <-cs.respHeaderRecv:
+				res := cs.res
+				res.Request = req
+				res.TLS = cc.tlsState
+				return res, nil
+			default:
+				return nil, cs.abortErr
+			}
+		}
 	}
 
-	cs.requestedGzip = httpcommon.IsRequestGzip(req.Method, req.Header, cc.t.disableCompression())
+	cs.peerClosed = make(chan struct{})
+	cs.donec = make(chan struct{})
 
 	go cs.doRequest(req, streamf)
 
@@ -1259,6 +1362,54 @@ func (cc *ClientConn) internalRoundTrip(req *http.Request, streamf func(*clientS
 func (cs *clientStream) doRequest(req *http.Request, streamf func(*clientStream)) {
 	err := cs.writeRequest(req, streamf)
 	cs.cleanupWriteRequest(err)
+}
+
+func (cs *clientStream) writeSyncBodylessRequest(req *http.Request) error {
+	cc := cs.cc
+	if cc.reqHeaderMu == nil {
+		panic("RoundTrip on uninitialized ClientConn") // for tests
+	}
+	cc.reqHeaderMu <- struct{}{}
+
+	cc.mu.Lock()
+	if cc.idleTimer != nil {
+		cc.idleTimer.Stop()
+	}
+	cc.decrStreamReservationsLocked()
+	if err := cc.awaitOpenSlotForStreamLocked(cs); err != nil {
+		cc.mu.Unlock()
+		<-cc.reqHeaderMu
+		return err
+	}
+	cc.addStreamLocked(cs) // assigns stream ID
+	if isConnectionCloseRequest(req) {
+		cc.doNotReuse = true
+	}
+	cc.mu.Unlock()
+
+	err := cs.encodeAndWriteHeaders(req)
+	<-cc.reqHeaderMu
+	if err != nil {
+		cs.abortStream(err)
+		if ce, ok := err.(ConnectionError); ok {
+			cc.goAwayAndClose(ErrCode(ce))
+		} else if cs.sentHeaders {
+			cc.writeStreamReset(cs.ID, ErrCodeCancel, false, err)
+		}
+		cs.bufPipe.CloseWithError(err)
+		if !cs.syncCleaned.Swap(true) {
+			cc.forgetStreamID(cs.ID)
+		}
+		if cc.hasWriteErr.Load() {
+			cc.Close()
+		}
+		cc.maybeCallStateHook()
+		traceWroteRequest(cs.trace, err)
+		return err
+	}
+	cs.sentEndStream = true
+	traceWroteRequest(cs.trace, nil)
+	return nil
 }
 
 var errExtendedConnectNotSupported = errors.New("net/http: extended connect not supported by peer")
@@ -1604,10 +1755,7 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 		cc.forgetStreamID(cs.ID)
 	}
 
-	cc.wmu.Lock()
-	werr := cc.werr
-	cc.wmu.Unlock()
-	if werr != nil {
+	if cc.hasWriteErr.Load() {
 		cc.Close()
 	}
 
@@ -1854,7 +2002,13 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 	padding := cs.dataPaddingPolicy(req, maxFrameSize)
 
 	// Scratch buffer for reading into & writing from.
-	scratchLen := cs.frameScratchBufferLen(maxFrameSize)
+	// Allow batching up to 64 KiB of DATA frames into cc.bw before flushing when
+	// experimental per-frame padding is disabled.
+	scratchTarget := maxFrameSize
+	if padding == nil && scratchTarget < bufWriterPoolBufferSize {
+		scratchTarget = bufWriterPoolBufferSize
+	}
+	scratchLen := cs.frameScratchBufferLen(scratchTarget)
 	var buf []byte
 	index := bufPoolIndex(scratchLen)
 	if bp, ok := bufPools[index].Get().(*[]byte); ok && len(*bp) >= scratchLen {
@@ -1904,13 +2058,14 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 		}
 
 		remain := buf[:n]
+		unflushed := false
 		for len(remain) > 0 && err == nil {
 			var allowed int32
 			maxBytes := len(remain)
 			if padding != nil && cs.experimentalPaddingFrames < padding.firstFrames {
 				maxBytes = min(maxBytes, padding.chunkSize())
 			}
-			allowed, err = cs.awaitFlowControl(maxBytes, maxFrameSize)
+			allowed, err = cs.awaitFlowControlWithFlush(maxBytes, maxFrameSize, unflushed)
 			if err != nil {
 				return err
 			}
@@ -1923,7 +2078,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 				if maxPad > 0 {
 					desiredPad := mrand.IntN(maxPad + 1)
 					if desiredPad > 0 {
-						padFlow, err := cs.awaitFlowControl(1+desiredPad, maxFrameSize)
+						padFlow, err := cs.awaitFlowControlWithFlush(1+desiredPad, maxFrameSize, unflushed)
 						if err != nil {
 							cc.mu.Lock()
 							cs.flow.refund(allowed)
@@ -1941,18 +2096,18 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 			if len(data) > 0 {
 				cc.maybeWritePrefacePingLocked()
 			}
+			paddedFrame := padding != nil && cs.experimentalPaddingFrames < padding.firstFrames
 			err = cc.fr.WriteDataPadded(cs.ID, sentEnd, data, pad)
-			if err == nil && padding != nil && cs.experimentalPaddingFrames < padding.firstFrames {
+			if err == nil && paddedFrame {
 				cs.experimentalPaddingFrames++
 			}
 			if err == nil {
-				// TODO(bradfitz): this flush is for latency, not bandwidth.
-				// Most requests won't need this. Make this opt-in or
-				// opt-out?  Use some heuristic on the body type? Nagel-like
-				// timers?  Based on 'n'? Only last chunk of this for loop,
-				// unless flow control tokens are low? For now, always.
-				// If we change this, see comment below.
-				err = cc.bw.Flush()
+				if paddedFrame || len(remain) == 0 || cc.bw.Available() < frameHeaderLen+maxFrameSize {
+					err = cc.bw.Flush()
+					unflushed = false
+				} else {
+					unflushed = true
+				}
 			}
 			cc.wmu.Unlock()
 		}
@@ -2045,34 +2200,42 @@ func (cs *clientStream) dataPaddingPolicy(req *http.Request, maxFrameSize int) *
 // It returns either the non-zero number of tokens taken or an error
 // if the stream is dead.
 func (cs *clientStream) awaitFlowControl(maxBytes, frameSize int) (taken int32, err error) {
+	return cs.awaitFlowControlWithFlush(maxBytes, frameSize, false)
+}
+
+func (cs *clientStream) awaitFlowControlWithFlush(maxBytes, frameSize int, flushBeforeWait bool) (taken int32, err error) {
 	cc := cs.cc
 	ctx := cs.ctx
 	cc.mu.Lock()
-	defer cc.mu.Unlock()
 	for {
 		if cc.closed {
+			cc.mu.Unlock()
 			return 0, errClientConnClosed
 		}
 		if cs.reqBodyClosed != nil {
+			cc.mu.Unlock()
 			return 0, errStopReqBodyWrite
 		}
 		select {
 		case <-cs.abort:
+			cc.mu.Unlock()
 			return 0, cs.abortErr
 		case <-ctx.Done():
+			cc.mu.Unlock()
 			return 0, ctx.Err()
 		case <-cs.reqCancel:
+			cc.mu.Unlock()
 			return 0, errRequestCanceled
 		default:
 		}
 		avail, ok := cs.flow.available()
 		if !ok {
+			cc.mu.Unlock()
 			return 0, ConnectionError(ErrCodeFlowControl)
 		}
 		if avail > 0 {
 			take := avail
 			if int(take) > maxBytes {
-
 				take = int32(maxBytes) // can't truncate int; take is int32
 			}
 			if take > int32(cc.maxFrameSize) {
@@ -2082,7 +2245,20 @@ func (cs *clientStream) awaitFlowControl(maxBytes, frameSize int) (taken int32, 
 				take = int32(frameSize)
 			}
 			cs.flow.take(take)
+			cc.mu.Unlock()
 			return take, nil
+		}
+		if flushBeforeWait {
+			flushBeforeWait = false
+			cc.mu.Unlock()
+			cc.wmu.Lock()
+			ferr := cc.bw.Flush()
+			cc.wmu.Unlock()
+			if ferr != nil {
+				return 0, ferr
+			}
+			cc.mu.Lock()
+			continue
 		}
 		cc.cond.Wait()
 	}
@@ -2163,9 +2339,19 @@ func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 
 func (cc *ClientConn) forgetStreamID(id uint32) {
 	cc.mu.Lock()
+	closeConn := cc.forgetStreamIDLocked(id)
+	cc.mu.Unlock()
+	if closeConn {
+		cc.closeConn()
+	}
+}
+
+func (cc *ClientConn) forgetStreamIDLocked(id uint32) (closeConn bool) {
 	slen := len(cc.streams)
 	delete(cc.streams, id)
-	cc.priorityDeps.onStreamDestruction(id)
+	if !cc.t.DisableChromeFingerprint {
+		cc.priorityDeps.onStreamDestruction(id)
+	}
 	if len(cc.streams) != slen-1 {
 		panic("forgetting unknown stream id")
 	}
@@ -2184,10 +2370,9 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 			cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, cc.nextStreamID-2)
 		}
 		cc.closed = true
-		defer cc.closeConn()
+		return true
 	}
-
-	cc.mu.Unlock()
+	return false
 }
 
 // clientConnReadLoop is the state owned by the clientConn's frame-reading readLoop.
@@ -2218,6 +2403,10 @@ func isEOFOrNetReadError(err error) bool {
 
 func (rl *clientConnReadLoop) cleanup() {
 	cc := rl.cc
+	defer func() {
+		putBufReader(cc.br)
+		cc.br = nil
+	}()
 	defer cc.closeConn()
 	defer close(cc.readerDone)
 
@@ -2263,6 +2452,14 @@ func (rl *clientConnReadLoop) cleanup() {
 	}
 
 	for _, cs := range cc.streams {
+		if cs.syncBodyless {
+			if !cs.readClosed {
+				cs.abortStreamLocked(err)
+				cs.bufPipe.CloseWithError(err)
+			}
+			cs.syncCleaned.Store(true)
+			continue
+		}
 		select {
 		case <-cs.peerClosed:
 			// The server closed the stream before closing the conn,
@@ -2319,7 +2516,9 @@ func (rl *clientConnReadLoop) run() error {
 	}
 	for {
 		f, err := cc.fr.ReadFrame()
-		cc.lastRead.Store(time.Now().UnixNano())
+		if !cc.t.DisableChromeFingerprint {
+			cc.lastRead.Store(time.Now().UnixNano())
+		}
 		if t != nil {
 			t.Reset(readIdleTimeout)
 		}
@@ -2429,10 +2628,10 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 	}
 	cs.resTrailer = &res.Trailer
 	cs.res = res
-	close(cs.respHeaderRecv)
 	if f.StreamEnded() {
 		rl.endStream(cs)
 	}
+	close(cs.respHeaderRecv)
 	return nil
 }
 
@@ -2442,6 +2641,42 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 //
 // As a special case, handleResponse may return (nil, nil) to skip the
 // frame (currently only used for 1xx responses).
+func parseStatusCode(status string) (int, string, error) {
+	switch status {
+	case "200":
+		return 200, "200 OK", nil
+	case "204":
+		return 204, "204 No Content", nil
+	case "206":
+		return 206, "206 Partial Content", nil
+	case "301":
+		return 301, "301 Moved Permanently", nil
+	case "302":
+		return 302, "302 Found", nil
+	case "304":
+		return 304, "304 Not Modified", nil
+	case "400":
+		return 400, "400 Bad Request", nil
+	case "401":
+		return 401, "401 Unauthorized", nil
+	case "403":
+		return 403, "403 Forbidden", nil
+	case "404":
+		return 404, "404 Not Found", nil
+	case "500":
+		return 500, "500 Internal Server Error", nil
+	case "502":
+		return 502, "502 Bad Gateway", nil
+	case "503":
+		return 503, "503 Service Unavailable", nil
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		return 0, "", err
+	}
+	return code, status + " " + http.StatusText(code), nil
+}
+
 func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFrame) (*http.Response, error) {
 	if f.Truncated {
 		return nil, errResponseHeaderListSize
@@ -2451,7 +2686,7 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 	if status == "" {
 		return nil, errors.New("malformed response from server: missing status pseudo header")
 	}
-	statusCode, err := strconv.Atoi(status)
+	statusCode, statusText, err := parseStatusCode(status)
 	if err != nil {
 		return nil, errors.New("malformed response from server: malformed non-numeric status pseudo header")
 	}
@@ -2464,11 +2699,15 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		ProtoMajor: 2,
 		Header:     header,
 		StatusCode: statusCode,
-		Status:     status + " " + http.StatusText(statusCode),
+		Status:     statusText,
 	}
 	for _, hf := range regularFields {
 		key := httpcommon.CanonicalHeader(hf.Name)
-		if key == "Trailer" {
+		switch key {
+		case "Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding", "Upgrade":
+			// Connection-specific header fields must not appear in an HTTP/2 message.
+			continue
+		case "Trailer":
 			t := res.Trailer
 			if t == nil {
 				t = make(http.Header)
@@ -2477,7 +2716,7 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 			foreachHeaderElement(hf.Value, func(v string) {
 				t[httpcommon.CanonicalHeader(v)] = nil
 			})
-		} else {
+		default:
 			vv := header[key]
 			if vv == nil && len(strs) > 0 {
 				// More than likely this will be a single-element key.
@@ -2547,11 +2786,6 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 	// since this was done in a security fix (go.dev/issue/81115). However,
 	// rejecting them seems entirely reasonable and relatively safe.
 
-	// Connection-specific header fields must not appear in an HTTP/2 message,
-	// and any message containing them is malformed. RFC 9113, Section 8.2.2.
-	for _, k := range connHeaders {
-		delete(res.Header, k)
-	}
 	res.ContentLength = -1
 	if clens, ok := res.Header["Content-Length"]; ok {
 		// Repeated Content-Length values may be collapsed into one only if
@@ -2590,7 +2824,8 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		return res, nil
 	}
 
-	cs.bufPipe.setBuffer(&dataBuffer{expected: res.ContentLength})
+	cs.dataBuf.expected = res.ContentLength
+	cs.bufPipe.setBuffer(&cs.dataBuf)
 	cs.bytesRemain = res.ContentLength
 	res.Body = transportResponseBody{cs}
 
@@ -2663,6 +2898,9 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 			return n, err
 		}
 	}
+	if err == io.EOF {
+		cs.eofSeen = true
+	}
 	if n == 0 {
 		// No flow control tokens to send back.
 		return
@@ -2682,11 +2920,128 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 	return
 }
 
+func (b transportResponseBody) WriteTo(w io.Writer) (written int64, err error) {
+	cs := b.cs
+	cc := cs.cc
+
+	if cs.readErr != nil {
+		return 0, cs.readErr
+	}
+
+	var batch [8]dataChunkSlice
+	for {
+		count, _, perr, ok := cs.bufPipe.popDataChunks(batch[:])
+		if !ok {
+			// Fallback if a non-dataBuffer pipeBuffer is attached.
+			n, cerr := io.Copy(w, struct{ io.Reader }{b})
+			return written + n, cerr
+		}
+		if perr != nil {
+			if perr == io.EOF {
+				cs.eofSeen = true
+				if cs.bytesRemain > 0 {
+					perr = io.ErrUnexpectedEOF
+					cs.readErr = perr
+					return written, perr
+				}
+				return written, nil
+			}
+			return written, perr
+		}
+
+		var batchWritten int
+		var writeErr error
+		for i := range count {
+			chunk := batch[i].chunk
+			data := batch[i].data
+			var tooLong bool
+			if cs.bytesRemain != -1 {
+				if int64(len(data)) > cs.bytesRemain {
+					data = data[:cs.bytesRemain]
+					tooLong = true
+				}
+				cs.bytesRemain -= int64(len(data))
+			}
+			if len(data) > 0 {
+				nw, werr := w.Write(data)
+				written += int64(nw)
+				batchWritten += nw
+				if werr != nil {
+					writeErr = werr
+				} else if nw != len(data) {
+					writeErr = io.ErrShortWrite
+				}
+			}
+			putDataBufferChunk(chunk)
+			if writeErr != nil {
+				for j := i + 1; j < count; j++ {
+					putDataBufferChunk(batch[j].chunk)
+				}
+				break
+			}
+			if tooLong {
+				for j := i + 1; j < count; j++ {
+					putDataBufferChunk(batch[j].chunk)
+				}
+				writeErr = errors.New("net/http: server replied with more than declared Content-Length; truncated")
+				cs.abortStream(writeErr)
+				cs.readErr = writeErr
+				break
+			}
+		}
+
+		if batchWritten > 0 {
+			cc.mu.Lock()
+			connAdd := cc.inflow.add(batchWritten)
+			var streamAdd int32
+			if writeErr == nil {
+				streamAdd = cs.inflow.add(batchWritten)
+			}
+			cc.mu.Unlock()
+			if connAdd != 0 || streamAdd != 0 {
+				cc.enqueueWindowUpdate(cs.ID, connAdd, streamAdd)
+			}
+		}
+		if writeErr != nil {
+			return written, writeErr
+		}
+	}
+}
+
 var errClosedResponseBody = errors.New("http2: response body closed")
 
 func (b transportResponseBody) Close() error {
 	cs := b.cs
 	cc := cs.cc
+
+	if cs.syncBodyless {
+		if cs.eofSeen && cs.syncCleaned.Load() {
+			return nil
+		}
+		cs.bufPipe.BreakWithError(errClosedResponseBody)
+		cs.abortStream(errClosedResponseBody)
+		unread := cs.bufPipe.Len()
+		if unread > 0 {
+			cc.mu.Lock()
+			connAdd := cc.inflow.add(unread)
+			cc.mu.Unlock()
+			cc.enqueueWindowUpdate(0, connAdd, 0)
+		}
+		if !cs.syncCleaned.Swap(true) {
+			cc.mu.Lock()
+			needReset := cs.sentHeaders && !cs.readClosed
+			closeConn := cc.forgetStreamIDLocked(cs.ID)
+			cc.mu.Unlock()
+			if needReset {
+				cc.writeStreamReset(cs.ID, ErrCodeCancel, false, errClosedResponseBody)
+			}
+			if closeConn || cc.hasWriteErr.Load() {
+				cc.closeConn()
+			}
+			cc.maybeCallStateHook()
+		}
+		return nil
+	}
 
 	cs.bufPipe.BreakWithError(errClosedResponseBody)
 	cs.abortStream(errClosedResponseBody)
@@ -2716,13 +3071,13 @@ func (b transportResponseBody) Close() error {
 
 func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 	cc := rl.cc
-	cs := rl.streamByID(f.StreamID, headerOrDataFrame)
 	data := f.Data()
+	cc.mu.Lock()
+	cs := rl.streamByIDLocked(f.StreamID, headerOrDataFrame)
 	if cs == nil {
-		cc.mu.Lock()
 		neverSent := cc.nextStreamID
-		cc.mu.Unlock()
 		if f.StreamID >= neverSent {
+			cc.mu.Unlock()
 			// We never asked for this.
 			cc.logf("http2: Transport received unsolicited DATA frame; closing connection")
 			return ConnectionError(ErrCodeProtocol)
@@ -2733,21 +3088,22 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		// by the peer? Tough without accumulating too much state.
 
 		// But at least return their flow control:
+		var connAdd int32
 		if f.Length > 0 {
-			cc.mu.Lock()
-			ok := cc.inflow.take(f.Length)
-			connAdd := cc.inflow.add(int(f.Length))
-			cc.mu.Unlock()
-			if !ok {
+			if !cc.inflow.take(f.Length) {
+				cc.mu.Unlock()
 				return ConnectionError(ErrCodeFlowControl)
 			}
-			if connAdd > 0 {
-				cc.enqueueWindowUpdate(0, connAdd, 0)
-			}
+			connAdd = cc.inflow.add(int(f.Length))
+		}
+		cc.mu.Unlock()
+		if connAdd > 0 {
+			cc.enqueueWindowUpdate(0, connAdd, 0)
 		}
 		return nil
 	}
 	if cs.readClosed {
+		cc.mu.Unlock()
 		cc.logf("protocol error: received DATA after END_STREAM")
 		rl.endStreamError(cs, StreamError{
 			StreamID: f.StreamID,
@@ -2756,6 +3112,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		return nil
 	}
 	if !cs.pastHeaders {
+		cc.mu.Unlock()
 		cc.logf("protocol error: received DATA before a HEADERS frame")
 		rl.endStreamError(cs, StreamError{
 			StreamID: f.StreamID,
@@ -2765,6 +3122,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 	}
 	if f.Length > 0 {
 		if cs.isHead && len(data) > 0 {
+			cc.mu.Unlock()
 			cc.logf("protocol error: received DATA on a HEAD request")
 			rl.endStreamError(cs, StreamError{
 				StreamID: f.StreamID,
@@ -2773,17 +3131,15 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			return nil
 		}
 		// Check connection-level flow control.
-		cc.mu.Lock()
 		if !takeInflows(&cc.inflow, &cs.inflow, f.Length) {
 			cc.mu.Unlock()
 			return ConnectionError(ErrCodeFlowControl)
 		}
+		cc.mu.Unlock()
+
 		// Return any padded flow control now, since we won't
 		// refund it later on body reads.
-		var refund int
-		if pad := int(f.Length) - len(data); pad > 0 {
-			refund += pad
-		}
+		refund := int(f.Length) - len(data)
 
 		didReset := false
 		var err error
@@ -2796,21 +3152,25 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			}
 		}
 
-		sendConn := cc.inflow.add(refund)
-		var sendStream int32
-		if !didReset {
-			sendStream = cs.inflow.add(refund)
-		}
-		cc.mu.Unlock()
-
-		if sendConn > 0 || sendStream > 0 {
-			cc.enqueueWindowUpdate(cs.ID, sendConn, sendStream)
+		if refund > 0 {
+			cc.mu.Lock()
+			sendConn := cc.inflow.add(refund)
+			var sendStream int32
+			if !didReset {
+				sendStream = cs.inflow.add(refund)
+			}
+			cc.mu.Unlock()
+			if sendConn > 0 || sendStream > 0 {
+				cc.enqueueWindowUpdate(cs.ID, sendConn, sendStream)
+			}
 		}
 
 		if err != nil {
 			rl.endStreamError(cs, err)
 			return nil
 		}
+	} else {
+		cc.mu.Unlock()
 	}
 
 	if f.StreamEnded() {
@@ -2822,27 +3182,62 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 func (rl *clientConnReadLoop) endStream(cs *clientStream) {
 	// TODO: check that any declared content-length matches, like
 	// server.go's (*stream).endStream method.
-	if !cs.readClosed {
-		cs.readClosed = true
-		// Close cs.bufPipe and cs.peerClosed with cc.mu held to avoid a
-		// race condition: The caller can read io.EOF from Response.Body
-		// and close the body before we close cs.peerClosed, causing
-		// cleanupWriteRequest to send a RST_STREAM.
-		rl.cc.mu.Lock()
-		defer rl.cc.mu.Unlock()
-		cs.bufPipe.closeWithErrorAndCode(io.EOF, cs.copyTrailers)
+	rl.cc.mu.Lock()
+	if cs.readClosed {
+		rl.cc.mu.Unlock()
+		return
+	}
+	cs.readClosed = true
+	// Close cs.bufPipe and cs.peerClosed with cc.mu held to avoid a
+	// race condition: The caller can read io.EOF from Response.Body
+	// and close the body before we close cs.peerClosed, causing
+	// cleanupWriteRequest to send a RST_STREAM.
+	cs.bufPipe.closeWithErrorAndCode(io.EOF, cs.copyTrailers)
+	if cs.peerClosed != nil {
 		close(cs.peerClosed)
+	}
+	var closeConn bool
+	var forgotSync bool
+	if cs.syncBodyless && !cs.syncCleaned.Swap(true) {
+		closeConn = rl.cc.forgetStreamIDLocked(cs.ID)
+		forgotSync = true
+	}
+	rl.cc.mu.Unlock()
+	if closeConn || (forgotSync && rl.cc.hasWriteErr.Load()) {
+		rl.cc.closeConn()
+	}
+	if forgotSync {
+		rl.cc.maybeCallStateHook()
 	}
 }
 
 func (rl *clientConnReadLoop) endStreamError(cs *clientStream, err error) {
 	cs.readAborted = true
 	cs.abortStream(err)
+	if cs.syncBodyless {
+		cs.bufPipe.CloseWithError(err)
+		if !cs.syncCleaned.Swap(true) {
+			if se, ok := err.(StreamError); ok && se.Cause != errFromPeer && cs.sentHeaders {
+				rl.cc.writeStreamReset(cs.ID, se.Code, false, err)
+			}
+			rl.cc.forgetStreamID(cs.ID)
+			rl.cc.maybeCallStateHook()
+		}
+	}
 }
 
 func (rl *clientConnReadLoop) endStreamErrorLocked(cs *clientStream, err error) {
 	cs.readAborted = true
 	cs.abortStreamLocked(err)
+	if cs.syncBodyless {
+		cs.bufPipe.CloseWithError(err)
+		if !cs.syncCleaned.Swap(true) {
+			rl.cc.forgetStreamIDLocked(cs.ID)
+			if se, ok := err.(StreamError); ok && se.Cause != errFromPeer && cs.sentHeaders {
+				go rl.cc.writeStreamReset(cs.ID, se.Code, false, err)
+			}
+		}
+	}
 }
 
 // Constants passed to streamByID for documentation purposes.
@@ -3033,6 +3428,10 @@ func (rl *clientConnReadLoop) processResetStream(f *RSTStreamFrame) error {
 	cs.abortStream(serr)
 
 	cs.bufPipe.CloseWithError(serr)
+	if cs.syncBodyless && !cs.syncCleaned.Swap(true) {
+		rl.cc.forgetStreamID(cs.ID)
+		rl.cc.maybeCallStateHook()
+	}
 	return nil
 }
 

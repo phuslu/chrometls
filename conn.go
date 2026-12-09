@@ -25,13 +25,17 @@ const (
 	// across extra syscalls, cgocalls, or memmoves.
 	networkReadBufSize     = 132 * 1024
 	wireBufSize            = 132 * 1024
+	medWireBufSize         = 16*1024 + 128
+	smallWireBufSize       = 4*1024 + 128
+	inlineWireBufSize      = 512
+	inlineWirePlainCutoff  = 384
 	directWriteChunkSize   = 128 * 1024
 	fallbackWriteChunkSize = 48 * 1024
 	handshakeInBufSize   = 8 * 1024
 	handshakeWireBufSize = 16 * 1024
-	// H2's framer commonly issues small reads. Decrypt into a larger buffer so
-	// one native call can serve several frame fragments.
-	plaintextBufSize     = 64 * 1024
+	// H1/H2 readers commonly issue 8 KiB-16 KiB reads. Decrypt up to 8 full TLS
+	// records (matching networkReadBufSize) so one native call serves the batch.
+	plaintextBufSize     = 128 * 1024
 	smallReadCacheCutoff = 16 * 1024
 )
 
@@ -41,6 +45,12 @@ var (
 	errShutdown        = errors.New("chrometls: protocol is shut down")
 	wireBufPool        = sync.Pool{
 		New: func() any { return new([wireBufSize]byte) },
+	}
+	medWireBufPool = sync.Pool{
+		New: func() any { return new([medWireBufSize]byte) },
+	}
+	smallWireBufPool = sync.Pool{
+		New: func() any { return new([smallWireBufSize]byte) },
 	}
 	rawInBufPool = sync.Pool{
 		New: func() any { return new([networkReadBufSize]byte) },
@@ -106,9 +116,13 @@ type Conn struct {
 	serverState *serverState
 	serverCfg   *ServerConfig
 
-	// sslMu serializes short, non-blocking in-memory BoringSSL BIO calls.
-	// It is NEVER held while performing network I/O on rawConn.
-	sslMu      sync.Mutex
+	// sslMu synchronizes in-memory BoringSSL calls. It is NEVER held while
+	// performing network I/O on rawConn. When the native library supports the
+	// parallel application-data fast path, Read (serialized by readMu) and
+	// Write (serialized by writeMu) both take RLock to decrypt and encrypt
+	// concurrently; handshake, control records, slow fallbacks, and Close take
+	// the exclusive Lock.
+	sslMu      sync.RWMutex
 	connHandle uintptr
 	cleanup    runtime.Cleanup
 	closed     bool
@@ -117,6 +131,15 @@ type Conn struct {
 	// while allowing full-duplex simultaneous Read and Write.
 	readMu  sync.Mutex
 	writeMu sync.Mutex
+
+	// Embedded FFI call argument slots avoid sync.Pool Get/Put on every
+	// Read/Write native transition.
+	readCallSlot  bsslCallSlot // guarded by readMu
+	writeCallSlot bsslCallSlot // guarded by writeMu
+
+	// Inline ciphertext buffer for tiny writes (HTTP/1 requests, HTTP/2
+	// HEADERS/WINDOW_UPDATE/PING frames) to avoid touching wireBufPool.
+	inlineWireBuf [inlineWireBufSize]byte // guarded by writeMu
 
 	// Buffered ciphertext read from rawConn that has not yet been consumed.
 	rawInBuf     []byte
@@ -1199,19 +1222,29 @@ func (c *Conn) sessionIsSingleUse() bool {
 
 // Read reads decrypted application data from the TLS connection.
 func (c *Conn) Read(p []byte) (int, error) {
-	if err := c.Handshake(); err != nil {
-		return 0, err
+	if !c.handshakeDone.Load() {
+		if err := c.Handshake(); err != nil {
+			return 0, err
+		}
+	} else if c.handshakeErr != nil {
+		return 0, c.handshakeErr
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
 
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
-
 	if c.plainOff < len(c.plainBuf) {
-		return c.copyBufferedPlaintext(p), nil
+		n := c.copyBufferedPlaintext(p)
+		c.readMu.Unlock()
+		return n, nil
 	}
+	n, err := c.readLocked(p)
+	c.readMu.Unlock()
+	return n, err
+}
+
+func (c *Conn) readLocked(p []byte) (int, error) {
 	if c.lib.bsslSupportsConnReadIO() && !c.hasBufferedInput() && !c.sslPlain {
 		if c.rawEOF {
 			return 0, io.ErrUnexpectedEOF
@@ -1230,15 +1263,12 @@ func (c *Conn) Read(p []byte) (int, error) {
 	}
 
 	for {
-		c.sslMu.Lock()
-		if c.closed || c.connHandle == 0 {
-			c.sslMu.Unlock()
-			return 0, net.ErrClosed
-		}
 		var n int32
 		var consumed int32
 		var sessions [][]byte
 		var needDrain bool
+		var lastErr string
+
 		readBuf := p
 		wireIn := c.rawInBuf[c.rawInOff:]
 		useCache := len(p) < smallReadCacheCutoff &&
@@ -1248,34 +1278,73 @@ func (c *Conn) Read(p []byte) (int, error) {
 			c.plainBuf = c.plainBuf[:cap(c.plainBuf)]
 			readBuf = c.plainBuf
 		}
-		if c.lib.bsslSupportsConnReadIO() {
-			var sessionReady, sslPlain bool
-			n, consumed, needDrain, sessionReady, sslPlain = c.lib.bsslConnOpenApp(c.connHandle, wireIn, readBuf)
-			c.sslPlain = sslPlain
+
+		fastHandled := false
+		if !c.sslPlain && len(wireIn) > 0 && c.lib.bsslSupportsParallelAppIO() {
+			c.sslMu.RLock()
+			if c.closed || c.connHandle == 0 {
+				c.sslMu.RUnlock()
+				if useCache {
+					c.releasePlainBufLocked()
+				}
+				return 0, net.ErrClosed
+			}
+			var sslPlain bool
+			n, consumed, sslPlain = c.lib.bsslConnOpenAppFastSlot(&c.readCallSlot, c.connHandle, wireIn, readBuf)
+			c.sslMu.RUnlock()
 			c.rawInOff += int(consumed)
 			if c.rawInOff >= len(c.rawInBuf) {
 				c.releaseRawInBufLocked()
 			}
-			if sessionReady {
-				sessions = c.harvestSessionsLocked()
+			if n != bsslUnavailable {
+				c.sslPlain = sslPlain
+				fastHandled = true
+			} else {
+				wireIn = c.rawInBuf[c.rawInOff:]
 			}
-		} else {
-			prevOff := c.rawInOff
-			c.feedBufferedLocked()
-			if c.rawInBuf == nil || c.rawInOff != prevOff {
-				consumed = 1
-			}
-			n = c.lib.bsslConnRead(c.connHandle, readBuf)
-			sessions = c.harvestSessionsLocked()
-			needDrain = c.lib.bsslConnBioPending(c.connHandle) > 0
 		}
-		var lastErr string
-		if n == bsslErrFatal {
-			lastErr = c.lib.bsslConnLastError(c.connHandle)
-		}
-		c.sslMu.Unlock()
 
-		c.storeSessions(sessions, c.sessionIsSingleUse())
+		if !fastHandled {
+			c.sslMu.Lock()
+			if c.closed || c.connHandle == 0 {
+				c.sslMu.Unlock()
+				if useCache {
+					c.releasePlainBufLocked()
+				}
+				return 0, net.ErrClosed
+			}
+			if c.lib.bsslSupportsConnReadIO() {
+				var sessionReady, sslPlain bool
+				var slowConsumed int32
+				n, slowConsumed, needDrain, sessionReady, sslPlain = c.lib.bsslConnOpenAppSlot(&c.readCallSlot, c.connHandle, wireIn, readBuf)
+				c.sslPlain = sslPlain
+				consumed += slowConsumed
+				c.rawInOff += int(slowConsumed)
+				if c.rawInOff >= len(c.rawInBuf) {
+					c.releaseRawInBufLocked()
+				}
+				if sessionReady {
+					sessions = c.harvestSessionsLocked()
+				}
+			} else {
+				prevOff := c.rawInOff
+				c.feedBufferedLocked()
+				if c.rawInBuf == nil || c.rawInOff != prevOff {
+					consumed = 1
+				}
+				n = c.lib.bsslConnRead(c.connHandle, readBuf)
+				sessions = c.harvestSessionsLocked()
+				needDrain = c.lib.bsslConnBioPending(c.connHandle) > 0
+			}
+			if n == bsslErrFatal {
+				lastErr = c.lib.bsslConnLastError(c.connHandle)
+			}
+			c.sslMu.Unlock()
+		}
+
+		if len(sessions) > 0 {
+			c.storeSessions(sessions, c.sessionIsSingleUse())
+		}
 
 		// Flush any control records (e.g. TLS alerts or WANT_WRITE responses)
 		// without blocking Read on an active full-duplex Write.
@@ -1334,24 +1403,99 @@ func (c *Conn) Read(p []byte) (int, error) {
 
 // Write encrypts and writes application data to the underlying net.Conn.
 func (c *Conn) Write(p []byte) (int, error) {
-	if err := c.Handshake(); err != nil {
-		return 0, err
+	if !c.handshakeDone.Load() {
+		if err := c.Handshake(); err != nil {
+			return 0, err
+		}
+	} else if c.handshakeErr != nil {
+		return 0, c.handshakeErr
 	}
 
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	if c.werr != nil {
-		return 0, c.werr
+		err := c.werr
+		c.writeMu.Unlock()
+		return 0, err
 	}
 	if c.closeNotifySent {
+		c.writeMu.Unlock()
 		return 0, errShutdown
 	}
 	if len(p) == 0 {
+		c.writeMu.Unlock()
 		return 0, nil
 	}
+	// Fast path for small single-record writes using the inline ciphertext buffer.
+	if len(p) <= inlineWirePlainCutoff && c.lib.bsslSupportsParallelAppIO() {
+		c.sslMu.RLock()
+		if c.closed || c.connHandle == 0 {
+			c.sslMu.RUnlock()
+			c.writeMu.Unlock()
+			return 0, net.ErrClosed
+		}
+		n, outBytes, ok := c.lib.bsslConnSealAppSlot(&c.writeCallSlot, c.connHandle, p, c.inlineWireBuf[:])
+		c.sslMu.RUnlock()
+		if ok && n == int32(len(p)) && len(outBytes) < len(c.inlineWireBuf) {
+			if len(outBytes) > 0 {
+				if err := writeFull(c.rawConn, outBytes); err != nil {
+					c.werr = permanentWriteError(err)
+					err = c.werr
+					c.writeMu.Unlock()
+					return 0, err
+				}
+			}
+			c.writeMu.Unlock()
+			return int(n), nil
+		}
+		if ok && n > 0 {
+			if len(outBytes) > 0 {
+				if err := writeFull(c.rawConn, outBytes); err != nil {
+					c.werr = permanentWriteError(err)
+					err = c.werr
+					c.writeMu.Unlock()
+					return 0, err
+				}
+			}
+			if len(outBytes) == len(c.inlineWireBuf) {
+				if err := c.drainPendingWire(c.inlineWireBuf[:]); err != nil {
+					c.werr = permanentWriteError(err)
+					err = c.werr
+					c.writeMu.Unlock()
+					return 0, err
+				}
+			}
+			written, err := c.writeLocked(p[n:])
+			c.writeMu.Unlock()
+			return int(n) + written, err
+		}
+	}
+	n, err := c.writeLocked(p)
+	c.writeMu.Unlock()
+	return n, err
+}
 
-	wireBufPtr := wireBufPool.Get().(*[wireBufSize]byte)
-	defer wireBufPool.Put(wireBufPtr)
+func (c *Conn) writeLocked(p []byte) (int, error) {
+
+	var wireBuf []byte
+	var wireBufPtr *[wireBufSize]byte
+	var medWireBufPtr *[medWireBufSize]byte
+	var smallWireBufPtr *[smallWireBufSize]byte
+	switch {
+	case len(p) <= inlineWirePlainCutoff:
+		wireBuf = c.inlineWireBuf[:]
+	case len(p) <= 4*1024:
+		smallWireBufPtr = smallWireBufPool.Get().(*[smallWireBufSize]byte)
+		defer smallWireBufPool.Put(smallWireBufPtr)
+		wireBuf = smallWireBufPtr[:]
+	case len(p) <= 16*1024:
+		medWireBufPtr = medWireBufPool.Get().(*[medWireBufSize]byte)
+		defer medWireBufPool.Put(medWireBufPtr)
+		wireBuf = medWireBufPtr[:]
+	default:
+		wireBufPtr = wireBufPool.Get().(*[wireBufSize]byte)
+		defer wireBufPool.Put(wireBufPtr)
+		wireBuf = wireBufPtr[:]
+	}
 
 	maxChunk := fallbackWriteChunkSize
 	if c.lib.connSealAppAddr != 0 {
@@ -1365,26 +1509,44 @@ func (c *Conn) Write(p []byte) (int, error) {
 			chunk = chunk[:maxChunk]
 		}
 
-		c.sslMu.Lock()
-		if c.closed || c.connHandle == 0 {
-			c.sslMu.Unlock()
-			return totalWritten, net.ErrClosed
-		}
 		var n int32
 		var outBytes []byte
-		if directN, directOut, ok := c.lib.bsslConnSealApp(c.connHandle, chunk, wireBufPtr[:]); ok {
-			n, outBytes = directN, directOut
-		} else if c.lib.bsslSupportsConnWriteBio() {
-			n, outBytes = c.lib.bsslConnWriteBio(c.connHandle, chunk, wireBufPtr[:])
-		} else {
-			n = c.lib.bsslConnWrite(c.connHandle, chunk)
-			outBytes = c.drainBioLocked(wireBufPtr[:])
-		}
 		var lastErr string
-		if n == bsslErrFatal {
-			lastErr = c.lib.bsslConnLastError(c.connHandle)
+		sealed := false
+		if c.lib.bsslSupportsParallelAppIO() {
+			c.sslMu.RLock()
+			if c.closed || c.connHandle == 0 {
+				c.sslMu.RUnlock()
+				return totalWritten, net.ErrClosed
+			}
+			if directN, directOut, ok := c.lib.bsslConnSealAppSlot(&c.writeCallSlot, c.connHandle, chunk, wireBuf); ok {
+				n, outBytes = directN, directOut
+				sealed = true
+			}
+			c.sslMu.RUnlock()
 		}
-		c.sslMu.Unlock()
+		if !sealed {
+			c.sslMu.Lock()
+			if c.closed || c.connHandle == 0 {
+				c.sslMu.Unlock()
+				return totalWritten, net.ErrClosed
+			}
+			if directN, directOut, ok := c.lib.bsslConnSealAppSlot(&c.writeCallSlot, c.connHandle, chunk, wireBuf); ok {
+				n, outBytes = directN, directOut
+			} else if c.lib.bsslSupportsConnWriteBio() {
+				n, outBytes = c.lib.bsslConnWriteBioSlot(&c.writeCallSlot, c.connHandle, chunk, wireBuf)
+			} else {
+				n = c.lib.bsslConnWrite(c.connHandle, chunk)
+				outBytes = c.drainBioLocked(wireBuf)
+			}
+			if n == bsslErrFatal {
+				lastErr = c.lib.bsslConnLastError(c.connHandle)
+			}
+			c.sslMu.Unlock()
+		}
+		if sealed && n == bsslErrFatal {
+			lastErr = "failed to seal application data"
+		}
 
 		if len(outBytes) > 0 {
 			if err := writeFull(c.rawConn, outBytes); err != nil {
@@ -1392,8 +1554,8 @@ func (c *Conn) Write(p []byte) (int, error) {
 				return totalWritten, c.werr
 			}
 		}
-		if len(outBytes) == len(wireBufPtr) {
-			if err := c.drainPendingWire(wireBufPtr[:]); err != nil {
+		if len(outBytes) == len(wireBuf) {
+			if err := c.drainPendingWire(wireBuf); err != nil {
 				c.werr = permanentWriteError(err)
 				return totalWritten, c.werr
 			}

@@ -7,6 +7,12 @@ import (
 	"unsafe"
 )
 
+type bsslCallSlot struct{}
+
+func bsslCallCWithSlot(_ *bsslCallSlot, fn uintptr, n int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {
+	return bsslCallC(fn, n, a1, p2, a3, p4, a5)
+}
+
 // Pointer arguments are converted to uintptr directly inside syscall.SyscallN
 // so the compiler's //go:uintptrkeepalive handling pins them across the call.
 func bsslCallC(fn uintptr, n int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {

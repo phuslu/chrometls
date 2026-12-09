@@ -5,6 +5,7 @@
 package http2
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -277,6 +278,7 @@ type Frame interface {
 // A Framer reads and writes Frames.
 type Framer struct {
 	r         io.Reader
+	br        *bufio.Reader
 	lastFrame Frame
 	errDetail error
 
@@ -345,6 +347,18 @@ type Framer struct {
 	debugWriteLoggerf func(string, ...interface{})
 
 	frameCache *frameCache // nil if frames aren't reused (default)
+
+	metaEmitFunc  func(hpack.HeaderField)
+	metaEmitBound *hpack.Decoder
+	metaEmit      metaEmitState
+}
+
+type metaEmitState struct {
+	mh                 *MetaHeadersFrame
+	headersRemainSize  uint32
+	trailersRemainSize uint32
+	sawRegular         bool
+	invalid            error
 }
 
 func (fr *Framer) maxHeaderListSize() uint32 {
@@ -431,7 +445,10 @@ func (fr *Framer) SetReuseFrames() {
 }
 
 type frameCache struct {
-	dataFrame DataFrame
+	dataFrame         DataFrame
+	headersFrame      HeadersFrame
+	metaHeadersFrame  MetaHeadersFrame
+	windowUpdateFrame WindowUpdateFrame
 }
 
 func (fc *frameCache) getDataFrame() *DataFrame {
@@ -441,11 +458,34 @@ func (fc *frameCache) getDataFrame() *DataFrame {
 	return &fc.dataFrame
 }
 
+func (fc *frameCache) getHeadersFrame() *HeadersFrame {
+	if fc == nil {
+		return &HeadersFrame{}
+	}
+	return &fc.headersFrame
+}
+
+func (fc *frameCache) getMetaHeadersFrame() *MetaHeadersFrame {
+	if fc == nil {
+		return &MetaHeadersFrame{}
+	}
+	return &fc.metaHeadersFrame
+}
+
+func (fc *frameCache) getWindowUpdateFrame() *WindowUpdateFrame {
+	if fc == nil {
+		return &WindowUpdateFrame{}
+	}
+	return &fc.windowUpdateFrame
+}
+
 // NewFramer returns a Framer that writes frames to w and reads them from r.
 func NewFramer(w io.Writer, r io.Reader) *Framer {
+	br, _ := r.(*bufio.Reader)
 	fr := &Framer{
 		w:                 w,
 		r:                 r,
+		br:                br,
 		countError:        func(string) {},
 		logReads:          logFrameReads,
 		logWrites:         logFrameWrites,
@@ -510,7 +550,24 @@ func terminalReadFrameError(err error) bool {
 // responsible for the error.
 func (fr *Framer) ReadFrameHeader() (FrameHeader, error) {
 	fr.errDetail = nil
-	fh, err := readFrameHeader(fr.headerBuf[:], fr.r)
+	var fh FrameHeader
+	var err error
+	if fr.br != nil && fr.br.Buffered() >= frameHeaderLen {
+		var buf []byte
+		buf, err = fr.br.Peek(frameHeaderLen)
+		if err == nil {
+			_, _ = fr.br.Discard(frameHeaderLen)
+			fh = FrameHeader{
+				Length:   (uint32(buf[0])<<16 | uint32(buf[1])<<8 | uint32(buf[2])),
+				Type:     FrameType(buf[3]),
+				Flags:    Flags(buf[4]),
+				StreamID: binary.BigEndian.Uint32(buf[5:]) & (1<<31 - 1),
+				valid:    true,
+			}
+		}
+	} else {
+		fh, err = readFrameHeader(fr.headerBuf[:], fr.r)
+	}
 	if err != nil {
 		return fh, err
 	}
@@ -534,12 +591,30 @@ func (fr *Framer) ReadFrameForHeader(fh FrameHeader) (Frame, error) {
 	if fr.lastFrame != nil {
 		fr.lastFrame.invalidate()
 	}
-	payload := fr.getReadBuf(fh.Length)
-	if _, err := io.ReadFull(fr.r, payload); err != nil {
-		if fh == invalidHTTP1LookingFrameHeader() {
-			return nil, fmt.Errorf("http2: failed reading the frame payload: %w, note that the frame header looked like an HTTP/1.1 header", err)
+	var payload []byte
+	if fh.Length > 0 {
+		if fr.br != nil && int(fh.Length) <= fr.br.Size() {
+			var err error
+			payload, err = fr.br.Peek(int(fh.Length))
+			if err != nil {
+				if err == io.EOF && len(payload) > 0 {
+					err = io.ErrUnexpectedEOF
+				}
+				if fh == invalidHTTP1LookingFrameHeader() {
+					return nil, fmt.Errorf("http2: failed reading the frame payload: %w, note that the frame header looked like an HTTP/1.1 header", err)
+				}
+				return nil, err
+			}
+			_, _ = fr.br.Discard(int(fh.Length))
+		} else {
+			payload = fr.getReadBuf(fh.Length)
+			if _, err := io.ReadFull(fr.r, payload); err != nil {
+				if fh == invalidHTTP1LookingFrameHeader() {
+					return nil, fmt.Errorf("http2: failed reading the frame payload: %w, note that the frame header looked like an HTTP/1.1 header", err)
+				}
+				return nil, err
+			}
 		}
-		return nil, err
 	}
 	f, err := typeFrameParser(fh.Type)(fr.frameCache, fh, fr.countError, payload)
 	if err != nil {
@@ -999,7 +1074,7 @@ type WindowUpdateFrame struct {
 	Increment uint32 // never read with high bit set
 }
 
-func parseWindowUpdateFrame(_ *frameCache, fh FrameHeader, countError func(string), p []byte) (Frame, error) {
+func parseWindowUpdateFrame(fc *frameCache, fh FrameHeader, countError func(string), p []byte) (Frame, error) {
 	if len(p) != 4 {
 		countError("frame_windowupdate_bad_len")
 		return nil, ConnectionError(ErrCodeFrameSize)
@@ -1019,10 +1094,12 @@ func parseWindowUpdateFrame(_ *frameCache, fh FrameHeader, countError func(strin
 		countError("frame_windowupdate_zero_inc_stream")
 		return nil, streamError(fh.StreamID, ErrCodeProtocol)
 	}
-	return &WindowUpdateFrame{
+	wf := fc.getWindowUpdateFrame()
+	*wf = WindowUpdateFrame{
 		FrameHeader: fh,
 		Increment:   inc,
-	}, nil
+	}
+	return wf, nil
 }
 
 // WriteWindowUpdate writes a WINDOW_UPDATE frame.
@@ -1067,8 +1144,9 @@ func (f *HeadersFrame) HasPriority() bool {
 	return f.FrameHeader.Flags.Has(FlagHeadersPriority)
 }
 
-func parseHeadersFrame(_ *frameCache, fh FrameHeader, countError func(string), p []byte) (_ Frame, err error) {
-	hf := &HeadersFrame{
+func parseHeadersFrame(fc *frameCache, fh FrameHeader, countError func(string), p []byte) (_ Frame, err error) {
+	hf := fc.getHeadersFrame()
+	*hf = HeadersFrame{
 		FrameHeader: fh,
 	}
 	if fh.StreamID == 0 {
@@ -1701,6 +1779,63 @@ func (fr *Framer) maxHeaderStringLen() int {
 	return v
 }
 
+func (fr *Framer) emitMetaHeader(hf hpack.HeaderField) {
+	st := &fr.metaEmit
+	mh := st.mh
+	if mh == nil {
+		return
+	}
+	if VerboseLogs && fr.logReads {
+		fr.debugReadLoggerf("http2: decoded hpack field %+v", hf)
+	}
+	if !httpguts.ValidHeaderFieldValue(hf.Value) {
+		// Don't include the value in the error, because it may be sensitive.
+		st.invalid = headerFieldValueError(hf.Name)
+	}
+	isPseudo := strings.HasPrefix(hf.Name, ":")
+	if isPseudo {
+		if st.sawRegular {
+			st.invalid = errPseudoAfterRegular
+		}
+	} else {
+		st.sawRegular = true
+		if !validWireHeaderFieldName(hf.Name) {
+			st.invalid = headerFieldNameError(hf.Name)
+		}
+	}
+
+	if st.invalid != nil {
+		fr.ReadMetaHeaders.SetEmitEnabled(false)
+		return
+	}
+
+	var remainSize *uint32
+	var size uint32
+	if hf.Name == "trailer" {
+		remainSize = &st.trailersRemainSize
+		fieldCount := strings.Count(hf.Value, ",") + 1
+		// Rather than actually constructing hpack.HeaderField for each
+		// trailer field and cumulatively adding its Size, just do the math
+		// manually to avoid unnecessary work. This does make it so
+		// whitespaces after comma are counted against the budget, but that
+		// should be innocuous.
+		size = uint32(len(hf.Value)-fieldCount+1) + uint32(fieldCount)*hpack.HeaderField{}.Size()
+	} else {
+		remainSize = &st.headersRemainSize
+		size = hf.Size()
+	}
+	if size > *remainSize {
+		fr.ReadMetaHeaders.SetEmitEnabled(false)
+		mh.Truncated = true
+		st.headersRemainSize = 0
+		st.trailersRemainSize = 0
+		return
+	}
+	*remainSize -= size
+
+	mh.Fields = append(mh.Fields, hf)
+}
+
 // readMetaFrame returns 0 or more CONTINUATION frames from fr and
 // merge them into the provided hf and returns a MetaHeadersFrame
 // with the decoded hpack values.
@@ -1708,70 +1843,37 @@ func (fr *Framer) readMetaFrame(hf *HeadersFrame) (Frame, error) {
 	if fr.AllowIllegalReads {
 		return nil, errors.New("illegal use of AllowIllegalReads with ReadMetaHeaders")
 	}
-	mh := &MetaHeadersFrame{
-		HeadersFrame: hf,
+	mh := fr.frameCache.getMetaHeadersFrame()
+	if cap(mh.Fields) > 64 {
+		mh.Fields = nil
+	} else if len(mh.Fields) > 0 {
+		clear(mh.Fields)
+		mh.Fields = mh.Fields[:0]
 	}
-	var headersRemainSize = fr.maxHeaderListSize()
-	var trailersRemainSize = fr.maxHeaderListSize()
-	var sawRegular bool
+	mh.HeadersFrame = hf
+	mh.Truncated = false
 
-	var invalid error // pseudo header field errors
+	maxListSize := fr.maxHeaderListSize()
+	fr.metaEmit = metaEmitState{
+		mh:                 mh,
+		headersRemainSize:  maxListSize,
+		trailersRemainSize: maxListSize,
+	}
+
 	hdec := fr.ReadMetaHeaders
 	hdec.SetEmitEnabled(true)
 	hdec.SetMaxStringLength(fr.maxHeaderStringLen())
-	hdec.SetEmitFunc(func(hf hpack.HeaderField) {
-		if VerboseLogs && fr.logReads {
-			fr.debugReadLoggerf("http2: decoded hpack field %+v", hf)
+	if fr.metaEmitBound != hdec {
+		if fr.metaEmitFunc == nil {
+			fr.metaEmitFunc = fr.emitMetaHeader
 		}
-		if !httpguts.ValidHeaderFieldValue(hf.Value) {
-			// Don't include the value in the error, because it may be sensitive.
-			invalid = headerFieldValueError(hf.Name)
-		}
-		isPseudo := strings.HasPrefix(hf.Name, ":")
-		if isPseudo {
-			if sawRegular {
-				invalid = errPseudoAfterRegular
-			}
-		} else {
-			sawRegular = true
-			if !validWireHeaderFieldName(hf.Name) {
-				invalid = headerFieldNameError(hf.Name)
-			}
-		}
-
-		if invalid != nil {
-			hdec.SetEmitEnabled(false)
-			return
-		}
-
-		var remainSize *uint32
-		var size uint32
-		if hf.Name == "trailer" {
-			remainSize = &trailersRemainSize
-			fieldCount := strings.Count(hf.Value, ",") + 1
-			// Rather than actually constructing hpack.HeaderField for each
-			// trailer field and cumulatively adding its Size, just do the math
-			// manually to avoid unnecessary work. This does make it so
-			// whitespaces after comma are counted against the budget, but that
-			// should be innocuous.
-			size = uint32(len(hf.Value)-fieldCount+1) + uint32(fieldCount)*hpack.HeaderField{}.Size()
-		} else {
-			remainSize = &headersRemainSize
-			size = hf.Size()
-		}
-		if size > *remainSize {
-			hdec.SetEmitEnabled(false)
-			mh.Truncated = true
-			headersRemainSize = 0
-			trailersRemainSize = 0
-			return
-		}
-		*remainSize -= size
-
-		mh.Fields = append(mh.Fields, hf)
-	})
-	// Lose reference to MetaHeadersFrame:
-	defer hdec.SetEmitFunc(func(hf hpack.HeaderField) {})
+		hdec.SetEmitFunc(fr.metaEmitFunc)
+		fr.metaEmitBound = hdec
+	}
+	defer func() {
+		fr.metaEmit.mh = nil
+		fr.metaEmit.invalid = nil
+	}()
 
 	var hc headersOrContinuation = hf
 	for {
@@ -1785,7 +1887,7 @@ func (fr *Framer) readMetaFrame(hf *HeadersFrame) (Frame, error) {
 		// exceeded the max header list size (if so, both budgets are 0), or a
 		// frame whose encoded size is more than twice the remaining header
 		// list bytes we're willing to accept.
-		if int64(len(frag)) > 2*int64(headersRemainSize+trailersRemainSize) {
+		if int64(len(frag)) > 2*int64(fr.metaEmit.headersRemainSize+fr.metaEmit.trailersRemainSize) {
 			if VerboseLogs {
 				log.Printf("http2: header list too large")
 			}
@@ -1797,9 +1899,9 @@ func (fr *Framer) readMetaFrame(hf *HeadersFrame) (Frame, error) {
 		// Also close the connection after any CONTINUATION frame following an
 		// invalid header, since we stop tracking the size of the headers after
 		// an invalid one.
-		if invalid != nil {
+		if fr.metaEmit.invalid != nil {
 			if VerboseLogs {
-				log.Printf("http2: invalid header: %v", invalid)
+				log.Printf("http2: invalid header: %v", fr.metaEmit.invalid)
 			}
 			// It would be nice to send a RST_STREAM before sending the GOAWAY,
 			// but the structure of the server's frame writer makes this difficult.
@@ -1826,12 +1928,12 @@ func (fr *Framer) readMetaFrame(hf *HeadersFrame) (Frame, error) {
 	if err := hdec.Close(); err != nil {
 		return mh, ConnectionError(ErrCodeCompression)
 	}
-	if invalid != nil {
-		fr.errDetail = invalid
+	if fr.metaEmit.invalid != nil {
+		fr.errDetail = fr.metaEmit.invalid
 		if VerboseLogs {
-			log.Printf("http2: invalid header: %v", invalid)
+			log.Printf("http2: invalid header: %v", fr.metaEmit.invalid)
 		}
-		return nil, StreamError{mh.StreamID, ErrCodeProtocol, invalid}
+		return nil, StreamError{mh.StreamID, ErrCodeProtocol, fr.metaEmit.invalid}
 	}
 	if err := mh.checkPseudos(); err != nil {
 		fr.errDetail = err

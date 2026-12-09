@@ -78,37 +78,6 @@ library path), `CHROMETLS_CACHE_DIR` (fallback extract directory on platforms
 that cannot load the embedded image directly), `dialer.Init()` (eager load
 check).
 
-### Server / Listener
-
-```go
-ln, err := chrometls.NewListener(tcpLn, &chrometls.ServerConfig{
-	NextProtos: []string{"h2", "http/1.1"},
-	GetConfigForClient: func(hello *chrometls.ClientHelloInfo) (*chrometls.ServerConfig, error) {
-		// hello.Context() returns http.Server.ConnContext's context;
-		// &hello.ClientHelloInfo works with acme/autocert and JA4 helpers.
-		return &chrometls.ServerConfig{
-			Certificates:   []tls.Certificate{cert},
-			NextProtos:     []string{"h2", "http/1.1"},
-			PreferChaCha20: true,
-		}, nil
-	},
-})
-if err != nil {
-	log.Fatal(err)
-}
-defer ln.Close()
-
-// *chrometls.Conn implements ConnectionState() tls.ConnectionState and
-// HandshakeContext(context.Context) error, so net/http.Server handles
-// both HTTP/1.1 and HTTP/2 directly.
-log.Fatal(httpServer.Serve(ln))
-```
-
-For custom `net.Listener` wrappers (such as `TCPListener` with `MirrorHeaderConn`),
-use `chrometls.Server(rawConn, cfg)` or a reusable `chrometls.Acceptor` to share
-a single BoringSSL server `SSL_CTX`, stateless session ticket keys, and compiled
-credential cache across connections.
-
 ### HTTP/2
 
 ```go
@@ -140,52 +109,29 @@ resp, err := client.Get("https://www.google.com/")
 See [http2/README.md](http2/README.md) for HTTP/2 profile options (`RequestOptions`,
 `ChromeNavigationHeaders`, `DisableChromeFingerprint`, `WindowUpdateThreshold`).
 
-### HTTP Statistics CLI
+## Benchmarks
 
-`cmd/httpstat` measures an HTTPS URL over Chrome-like TCP, TLS, and HTTP/2. It
-prints the standard `httpstat` terminal report with a colored timing chart:
+Measured on Linux `arm64` (4-core Neoverse-N1, Go `1.27.4`, `CGO_ENABLED=0`,
+embedded BoringSSL library) with `go test -run=^$ -bench=... -benchmem -benchtime=1s .`:
 
-```sh
-go run ./cmd/httpstat https://www.google.com/
-go run ./cmd/httpstat -H "Accept-Language: zh-CN" -timeout 5s example.com
-go run ./cmd/httpstat -v https://phus.lu/get
-```
+### `crypto/tls` vs `chrometls`
 
-The command intentionally supports HTTPS with ALPN `h2` only. It accepts `-X`,
-`-H`, `-d`, `-timeout`, `-v`, and `-k`/`-insecure`. `-v` prints the complete
-response body to stdout. All report output, including headers and the timing
-chart, is written to stderr. ANSI colors are enabled only when stderr is a
-terminal and can be disabled with `NO_COLOR`.
-
-### HTTPie-style CLI
-
-`cmd/httpie` is a terminal client with an HTTPie-style request syntax. Every
-request uses Chrome-compatible TCP/IP, TLS, HTTP/2 framing, header ordering,
-client hints, and User-Agent values through `chrometls`.
-
-```sh
-go -C cmd/httpie run . https://example.com/
-go -C cmd/httpie run . POST https://example.com/api name=alice count:=3 X-Token:secret
-```
-
-Supported request items include `Header:value`, `name=value`, `name:=json`,
-`name==query`, `name@file`, and `@file`. JSON is the default body format; use
-`-f`/`--form` for `application/x-www-form-urlencoded`. Response headers and
-JSON bodies are printed to stdout. Use `--print`, `-h`, `-b`, `-v`, or `-q` to
-select output parts.
-
-Cookies are loaded from and atomically saved back to `./cookies.txt` by default
-in Netscape cookie-file format. `--cookies FILE` selects another file, and
-`--no-cookies` disables loading and persistence. Cookies received from
-responses or redirects are merged into the same file without removing unrelated
-entries.
-
-The command supports HTTPS with ALPN `h2` only. `-k`/`--insecure` disables
-certificate verification.
-
-`cmd/httpie` is a separate Go module so CLI dependencies stay out of the core
-`chrometls` module. Its `go.mod` uses
-`replace github.com/phuslu/chrometls => ../..` to build against the checkout.
+| Benchmark | `crypto/tls` | `chrometls` | Delta |
+|---|---:|---:|---:|
+| TLS Encrypt Only (4 KiB) | 2092 MB/s (`1958 ns/op`) | **2467 MB/s** (`1660 ns/op`) | **+17.9%** |
+| TLS Encrypt Only (512 KiB) | 2230 MB/s (`235.2 µs/op`) | **2936 MB/s** (`178.6 µs/op`) | **+31.7%** |
+| TLS Read Only (16 B) | 301 MB/s (`53.1 ns/op`) | **449 MB/s** (`35.7 ns/op`) | **+48.9%** |
+| TLS Read Only (1 KiB) | 1300 MB/s (`788 ns/op`) | **1305 MB/s** (`785 ns/op`) | **+0.4%** |
+| TLS Write Only (512 KiB) | 1241 MB/s (`422.4 µs/op`) | **1575 MB/s** (`332.9 µs/op`) | **+26.9%** |
+| TLS Full Duplex (1 MiB) | 1375 MB/s (`762.8 µs/op`) | 1253 MB/s (`837.1 µs/op`) | -8.9% |
+| HTTP/1.1 GET 1 KiB (1 worker) | 69.0 µs/op (69 allocs) | 74.6 µs/op (69 allocs) | -7.5% |
+| HTTP/1.1 GET 1 KiB (4 workers) | 20.8 µs/op (69 allocs) | 22.5 µs/op (69 allocs) | -7.8% |
+| HTTP/1.1 GET 1 MiB (1 worker) | 1043 MB/s (70 allocs) | **1052 MB/s** (69 allocs) | **+0.8%** |
+| HTTP/1.1 GET 1 MiB (4 workers) | 2663 MB/s (70 allocs) | **2688 MB/s** (69 allocs) | **+0.9%** |
+| HTTP/2 GET 1 KiB (1 worker, stdlib server) | 112.0 µs/op (54 allocs) | 117.8 µs/op (54 allocs) | -5.0% |
+| HTTP/2 GET 1 KiB (4 workers, stdlib server) | 40.2 µs/op (53 allocs) | 42.7 µs/op (53 allocs) | -5.7% |
+| HTTP/2 GET 1 MiB (1 worker, stdlib server) | 586 MB/s (255 allocs) | 540 MB/s (254 allocs) | -7.8% |
+| HTTP/2 GET 1 MiB (4 workers, stdlib server) | 733 MB/s (252 allocs) | 694 MB/s (252 allocs) | -5.4% |
 
 ---
 

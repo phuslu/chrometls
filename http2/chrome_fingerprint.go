@@ -21,6 +21,13 @@ var (
 	chromeMajorVersion     = parseChromeMajorVersion(ChromeFingerprintVersion)
 	chromeUserAgentVersion = strconv.Itoa(chromeMajorVersion) + ".0.0.0"
 	chromeDefaultSecCHUA   = chromeSecCHUA(chromeMajorVersion)
+	chromeDefaultUA        = buildDefaultChromeUserAgent()
+	chromePlatformHeader   = `"` + chromeNavigationPlatform() + `"`
+
+	chromeDefaultHeaderValuesMap       = buildChromeHeaderValues(false, chromeDefaultAcceptLanguage)
+	chromeDefaultHeaderValuesNoLangMap = buildChromeHeaderValues(false, "")
+	chromeNavHeaderValuesMap           = buildChromeHeaderValues(true, chromeDefaultAcceptLanguage)
+	chromeNavHeaderValuesNoLangMap     = buildChromeHeaderValues(true, "")
 )
 
 const chromeDefaultAcceptLanguage = "en-US,en;q=0.9"
@@ -56,7 +63,7 @@ func chromeSecCHUA(major int) string {
 		shuffled[1][0] + `";v="` + shuffled[1][1] + `"`
 }
 
-func defaultChromeUserAgent() string {
+func buildDefaultChromeUserAgent() string {
 	var platform string
 	switch runtime.GOOS {
 	case "darwin":
@@ -72,8 +79,12 @@ func defaultChromeUserAgent() string {
 		"(KHTML, like Gecko) Chrome/" + chromeUserAgentVersion + " Safari/537.36"
 }
 
+func defaultChromeUserAgent() string {
+	return chromeDefaultUA
+}
+
 func defaultChromeConnectUserAgent() string {
-	return defaultChromeUserAgent()
+	return chromeDefaultUA
 }
 
 func chromeNavigationPlatform() string {
@@ -87,12 +98,11 @@ func chromeNavigationPlatform() string {
 	}
 }
 
-func chromeHeaderValues(navigation bool, acceptLanguage string) map[string]string {
-	values := map[string]string{
-		"sec-ch-ua":        chromeDefaultSecCHUA,
-		"sec-ch-ua-mobile": "?0",
-	}
-	values["sec-ch-ua-platform"] = `"` + chromeNavigationPlatform() + `"`
+func buildChromeHeaderValues(navigation bool, acceptLanguage string) map[string]string {
+	values := make(map[string]string, 11)
+	values["sec-ch-ua"] = chromeDefaultSecCHUA
+	values["sec-ch-ua-mobile"] = "?0"
+	values["sec-ch-ua-platform"] = chromePlatformHeader
 	if acceptLanguage != "" {
 		values["accept-language"] = acceptLanguage
 	}
@@ -106,6 +116,23 @@ func chromeHeaderValues(navigation bool, acceptLanguage string) map[string]strin
 		values["priority"] = "u=0, i"
 	}
 	return values
+}
+
+func chromeHeaderValues(navigation bool, acceptLanguage string) map[string]string {
+	switch acceptLanguage {
+	case chromeDefaultAcceptLanguage:
+		if navigation {
+			return chromeNavHeaderValuesMap
+		}
+		return chromeDefaultHeaderValuesMap
+	case "":
+		if navigation {
+			return chromeNavHeaderValuesNoLangMap
+		}
+		return chromeDefaultHeaderValuesNoLangMap
+	default:
+		return buildChromeHeaderValues(navigation, acceptLanguage)
+	}
 }
 
 func chromeNavigationHeaderValues() map[string]string {

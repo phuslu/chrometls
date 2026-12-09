@@ -1,8 +1,10 @@
 package chrometls
 
 import (
+	"bytes"
 	"crypto/tls"
 	"io"
+	"sync"
 	"testing"
 )
 
@@ -130,6 +132,119 @@ func TestServerDirectIOSealAppFastPath(t *testing.T) {
 		}
 		if string(buf) != "warmupdirect-ok" {
 			t.Fatalf("ver=%x got %q, want warmupdirect-ok", ver, buf)
+		}
+	}
+}
+
+func TestParallelDirectIOFullDuplex(t *testing.T) {
+	pki := newTestPKI(t, "parallel-duplex.example")
+	for _, ver := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
+		ln, err := Listen("tcp", "127.0.0.1:0", &ServerConfig{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   ver,
+			MaxVersion:   ver,
+		})
+		if err != nil {
+			t.Fatalf("Listen ver=%x: %v", ver, err)
+		}
+
+		const totalBytes = 2 << 20
+		clientPayload := make([]byte, totalBytes)
+		serverPayload := make([]byte, totalBytes)
+		for i := range clientPayload {
+			clientPayload[i] = byte(i*31 + 7)
+			serverPayload[i] = byte(i*17 + 3)
+		}
+
+		serverErrCh := make(chan error, 1)
+		go func() {
+			sc, err := ln.Accept()
+			if err != nil {
+				serverErrCh <- err
+				return
+			}
+			defer sc.Close()
+			var wg sync.WaitGroup
+			var readErr, writeErr error
+			got := make([]byte, totalBytes)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, readErr = io.ReadFull(sc, got)
+			}()
+			go func() {
+				defer wg.Done()
+				for off := 0; off < len(serverPayload); off += 32 * 1024 {
+					end := min(off+32*1024, len(serverPayload))
+					if _, err := sc.Write(serverPayload[off:end]); err != nil {
+						writeErr = err
+						return
+					}
+				}
+			}()
+			wg.Wait()
+			if readErr != nil {
+				serverErrCh <- readErr
+				return
+			}
+			if writeErr != nil {
+				serverErrCh <- writeErr
+				return
+			}
+			if !bytes.Equal(got, clientPayload) {
+				serverErrCh <- io.ErrUnexpectedEOF
+				return
+			}
+			serverErrCh <- nil
+		}()
+
+		dialer := Dialer{Config: &Config{
+			ServerName:         "parallel-duplex.example",
+			RootCAs:            pki.caPool,
+			NextProtos:         []string{"http/1.1"},
+			ClientSessionCache: NewLRUClientSessionCache(4),
+		}}
+		cc, err := dialer.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			dialer.Close()
+			ln.Close()
+			t.Fatalf("Dial ver=%x: %v", ver, err)
+		}
+
+		var wg sync.WaitGroup
+		var cReadErr, cWriteErr error
+		gotServer := make([]byte, totalBytes)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, cReadErr = io.ReadFull(cc, gotServer)
+		}()
+		go func() {
+			defer wg.Done()
+			for off := 0; off < len(clientPayload); off += 24 * 1024 {
+				end := min(off+24*1024, len(clientPayload))
+				if _, err := cc.Write(clientPayload[off:end]); err != nil {
+					cWriteErr = err
+					return
+				}
+			}
+		}()
+		wg.Wait()
+		cc.Close()
+		dialer.Close()
+		ln.Close()
+
+		if cReadErr != nil {
+			t.Fatalf("client read ver=%x: %v", ver, cReadErr)
+		}
+		if cWriteErr != nil {
+			t.Fatalf("client write ver=%x: %v", ver, cWriteErr)
+		}
+		if err := <-serverErrCh; err != nil {
+			t.Fatalf("server ver=%x: %v", ver, err)
+		}
+		if !bytes.Equal(gotServer, serverPayload) {
+			t.Fatalf("ver=%x server payload mismatch", ver)
 		}
 	}
 }

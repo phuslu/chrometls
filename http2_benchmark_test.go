@@ -244,3 +244,178 @@ func BenchmarkHTTP2Responses(b *testing.B) {
 		}
 	}
 }
+
+func startChromeTLSHTTP2Server(b *testing.B, handler http.Handler) (string, func()) {
+	b.Helper()
+	// Reuse httptest's self-signed TLS certificate so the benchmark needs no
+	// extra key-generation boilerplate.
+	tmp := httptest.NewUnstartedServer(http.NotFoundHandler())
+	tmp.StartTLS()
+	cert := tmp.TLS.Certificates[0]
+	tmp.Close()
+
+	ln, err := chrometls.Listen("tcp", "127.0.0.1:0", &chrometls.ServerConfig{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	h2s := &http2.Server{}
+	var (
+		mu    sync.Mutex
+		conns = make(map[net.Conn]struct{})
+		wg    sync.WaitGroup
+	)
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns[c] = struct{}{}
+			mu.Unlock()
+			wg.Go(func() {
+				defer func() {
+					mu.Lock()
+					delete(conns, c)
+					mu.Unlock()
+					_ = c.Close()
+				}()
+				if hc, ok := c.(interface{ Handshake() error }); ok {
+					if err := hc.Handshake(); err != nil {
+						return
+					}
+				}
+				h2s.ServeConn(c, &http2.ServeConnOpts{Handler: handler})
+			})
+		}
+	})
+	return "https://" + ln.Addr().String(), func() {
+		_ = ln.Close()
+		mu.Lock()
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	}
+}
+
+func BenchmarkHTTP2FullStack(b *testing.B) {
+	for _, responseSize := range []int{1 << 10, 1 << 20} {
+		for _, workers := range []int{1, 4} {
+			name := map[int]string{1 << 10: "1K", 1 << 20: "1M"}[responseSize]
+			workersName := map[int]string{1: "1", 4: "4"}[workers]
+			b.Run("chrome_fp/"+name+"/"+workersName, func(b *testing.B) {
+				payload := make([]byte, responseSize)
+				baseURL, cleanup := startChromeTLSHTTP2Server(b, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Length", strconv.Itoa(responseSize))
+					_, _ = w.Write(payload)
+				}))
+				defer cleanup()
+
+				dialer := chrometls.Dialer{Config: &chrometls.Config{
+					NextProtos:         []string{"h2"},
+					InsecureSkipVerify: true,
+				}}
+				defer dialer.Close()
+				transport := &http2.Transport{
+					DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+						return dialer.DialContext(ctx, network, addr)
+					},
+				}
+				client := &http.Client{Transport: transport}
+				defer client.CloseIdleConnections()
+				url := baseURL + "/"
+
+				b.SetBytes(int64(responseSize))
+				b.ReportAllocs()
+				b.ResetTimer()
+				var next atomic.Int64
+				var wg sync.WaitGroup
+				for range workers {
+					wg.Go(func() {
+						for next.Add(1) <= int64(b.N) {
+							resp, err := client.Get(url)
+							if err != nil {
+								b.Error(err)
+								return
+							}
+							if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+								resp.Body.Close()
+								b.Error(err)
+								return
+							}
+							if err := resp.Body.Close(); err != nil {
+								b.Error(err)
+								return
+							}
+						}
+					})
+				}
+				wg.Wait()
+				b.StopTimer()
+			})
+		}
+	}
+}
+
+func BenchmarkHTTP2Uploads(b *testing.B) {
+	const uploadSize = 1 << 20
+	payload := make([]byte, uploadSize)
+	for _, workers := range []int{1, 4} {
+		workersName := map[int]string{1: "1", 4: "4"}[workers]
+		b.Run("chrometls/1M/"+workersName, func(b *testing.B) {
+			baseURL, cleanup := startChromeTLSHTTP2Server(b, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer cleanup()
+
+			dialer := chrometls.Dialer{Config: &chrometls.Config{
+				NextProtos:         []string{"h2"},
+				InsecureSkipVerify: true,
+			}}
+			defer dialer.Close()
+			transport := &http2.Transport{
+				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, addr)
+				},
+			}
+			client := &http.Client{Transport: transport}
+			defer client.CloseIdleConnections()
+			url := baseURL + "/"
+
+			b.SetBytes(int64(uploadSize))
+			b.ReportAllocs()
+			b.ResetTimer()
+			var next atomic.Int64
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					var rd bytes.Reader
+					for next.Add(1) <= int64(b.N) {
+						rd.Reset(payload)
+						req, err := http.NewRequest(http.MethodPost, url, &rd)
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						req.ContentLength = uploadSize
+						resp, err := client.Do(req)
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+				})
+			}
+			wg.Wait()
+			b.StopTimer()
+		})
+	}
+}

@@ -26,6 +26,8 @@ var dataChunkPools = [...]sync.Pool{
 	{New: func() interface{} { return new([4 << 10]byte) }},
 	{New: func() interface{} { return new([8 << 10]byte) }},
 	{New: func() interface{} { return new([16 << 10]byte) }},
+	{New: func() interface{} { return new([32 << 10]byte) }},
+	{New: func() interface{} { return new([64 << 10]byte) }},
 }
 
 func getDataBufferChunk(size int64) []byte {
@@ -38,8 +40,12 @@ func getDataBufferChunk(size int64) []byte {
 		return dataChunkPools[2].Get().(*[4 << 10]byte)[:]
 	case size <= 8<<10:
 		return dataChunkPools[3].Get().(*[8 << 10]byte)[:]
-	default:
+	case size <= 16<<10:
 		return dataChunkPools[4].Get().(*[16 << 10]byte)[:]
+	case size <= 32<<10:
+		return dataChunkPools[5].Get().(*[32 << 10]byte)[:]
+	default:
+		return dataChunkPools[6].Get().(*[64 << 10]byte)[:]
 	}
 }
 
@@ -55,9 +61,18 @@ func putDataBufferChunk(p []byte) {
 		dataChunkPools[3].Put((*[8 << 10]byte)(p))
 	case 16 << 10:
 		dataChunkPools[4].Put((*[16 << 10]byte)(p))
+	case 32 << 10:
+		dataChunkPools[5].Put((*[32 << 10]byte)(p))
+	case 64 << 10:
+		dataChunkPools[6].Put((*[64 << 10]byte)(p))
 	default:
 		panic(fmt.Sprintf("unexpected buffer len=%v", len(p)))
 	}
+}
+
+type dataChunkSlice struct {
+	chunk []byte // full pooled slice to pass to putDataBufferChunk
+	data  []byte // subslice containing unread payload bytes
 }
 
 // dataBuffer is an io.ReadWriter backed by a list of data chunks.
@@ -67,7 +82,8 @@ func putDataBufferChunk(p []byte) {
 // request body size on any single stream.
 type dataBuffer struct {
 	chunks   [][]byte
-	r        int   // next byte to read is chunks[0][r]
+	head     int   // index of first live chunk in chunks
+	r        int   // next byte to read is chunks[head][r]
 	w        int   // next byte to write is chunks[len(chunks)-1][w]
 	size     int   // total buffered bytes
 	expected int64 // we expect at least this many bytes in future Write calls (ignored if <= 0)
@@ -90,23 +106,84 @@ func (b *dataBuffer) Read(p []byte) (int, error) {
 		b.r += n
 		b.size -= n
 		// If the first chunk has been consumed, advance to the next chunk.
-		if b.r == len(b.chunks[0]) {
-			putDataBufferChunk(b.chunks[0])
-			end := len(b.chunks) - 1
-			copy(b.chunks[:end], b.chunks[1:])
-			b.chunks[end] = nil
-			b.chunks = b.chunks[:end]
+		if b.r == len(b.chunks[b.head]) {
+			b.popFirstChunk()
+		} else if b.size == 0 {
+			// Single partially filled chunk is now completely empty; reset offsets
+			// so subsequent writes can reuse it from the beginning.
 			b.r = 0
+			b.w = 0
 		}
 	}
 	return ntotal, nil
 }
 
-func (b *dataBuffer) bytesFromFirstChunk() []byte {
-	if len(b.chunks) == 1 {
-		return b.chunks[0][b.r:b.w]
+func (b *dataBuffer) popFirstChunk() {
+	putDataBufferChunk(b.chunks[b.head])
+	b.chunks[b.head] = nil
+	b.head++
+	b.r = 0
+	if b.head == len(b.chunks) {
+		b.chunks = b.chunks[:0]
+		b.head = 0
+		b.w = 0
 	}
-	return b.chunks[0][b.r:]
+}
+
+// popChunks detaches up to len(dst) chunks from the front of the buffer,
+// returning their pooled backing slices and unread payload subslices.
+// The caller owns the returned chunks and must call putDataBufferChunk on each
+// once finished reading data. If maxBytes >= 0, at most maxBytes bytes are
+// detached; if a chunk exceeds the remaining maxBytes, only a prefix is copied
+// out into a slice or stopped before exceeding maxBytes.
+func (b *dataBuffer) popChunks(dst []dataChunkSlice) (count int, totalBytes int) {
+	for count < len(dst) && b.size > 0 {
+		chunk := b.chunks[b.head]
+		var data []byte
+		if len(b.chunks)-b.head == 1 {
+			data = chunk[b.r:b.w]
+		} else {
+			data = chunk[b.r:]
+		}
+		b.chunks[b.head] = nil
+		b.head++
+		b.r = 0
+		b.size -= len(data)
+		if b.head == len(b.chunks) {
+			b.chunks = b.chunks[:0]
+			b.head = 0
+			b.w = 0
+		}
+		if len(data) == 0 {
+			putDataBufferChunk(chunk)
+			continue
+		}
+		dst[count] = dataChunkSlice{chunk: chunk, data: data}
+		count++
+		totalBytes += len(data)
+	}
+	return count, totalBytes
+}
+
+func (b *dataBuffer) release() {
+	for i := b.head; i < len(b.chunks); i++ {
+		if b.chunks[i] != nil {
+			putDataBufferChunk(b.chunks[i])
+			b.chunks[i] = nil
+		}
+	}
+	b.chunks = b.chunks[:0]
+	b.head = 0
+	b.r = 0
+	b.w = 0
+	b.size = 0
+}
+
+func (b *dataBuffer) bytesFromFirstChunk() []byte {
+	if len(b.chunks)-b.head == 1 {
+		return b.chunks[b.head][b.r:b.w]
+	}
+	return b.chunks[b.head][b.r:]
 }
 
 // Len returns the number of bytes of the unread portion of the buffer.
@@ -133,11 +210,17 @@ func (b *dataBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *dataBuffer) lastChunkOrAlloc(want int64) []byte {
-	if len(b.chunks) != 0 {
+	if len(b.chunks) > b.head {
 		last := b.chunks[len(b.chunks)-1]
 		if b.w < len(last) {
 			return last
 		}
+	}
+	if b.head > 0 && len(b.chunks) == cap(b.chunks) {
+		n := copy(b.chunks, b.chunks[b.head:])
+		clear(b.chunks[n:])
+		b.chunks = b.chunks[:n]
+		b.head = 0
 	}
 	chunk := getDataBufferChunk(want)
 	b.chunks = append(b.chunks, chunk)

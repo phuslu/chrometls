@@ -14,7 +14,17 @@ type bsslSyscallArgs struct {
 	pA, pB unsafe.Pointer
 }
 
+type bsslCallSlot = bsslSyscallArgs
+
 var bsslSyscallArgsPool = sync.Pool{New: func() any { return new(bsslSyscallArgs) }}
+
+func bsslCallCWithSlot(buf *bsslCallSlot, fn uintptr, n int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {
+	buf.pA, buf.pB = p2, p4
+	buf.args[0], buf.args[1], buf.args[2], buf.args[3], buf.args[4] = a1, uintptr(p2), a3, uintptr(p4), a5
+	r1, r2, _ = purego.SyscallN(fn, buf.args[:n]...)
+	buf.pA, buf.pB = nil, nil
+	return r1, r2
+}
 
 func bsslCallC(fn uintptr, n int, a1 uintptr, p2 unsafe.Pointer, a3 uintptr, p4 unsafe.Pointer, a5 uintptr) (r1, r2 uintptr) {
 	buf := bsslSyscallArgsPool.Get().(*bsslSyscallArgs)

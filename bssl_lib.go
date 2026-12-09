@@ -109,6 +109,7 @@ type bsslLib struct {
 	connWriteAddr       uintptr
 	connReadIOAddr      uintptr
 	connOpenAppAddr     uintptr
+	connOpenAppFastAddr uintptr
 	connWriteBioAddr    uintptr
 	connDirectIOAddr    uintptr
 	connSealAppAddr     uintptr
@@ -414,6 +415,9 @@ func (l *bsslLib) bsslRegisterSymbols() error {
 		}
 		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_open_app_data"); err == nil {
 			l.connOpenAppAddr = sym
+		}
+		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_open_app_data_fast"); err == nil {
+			l.connOpenAppFastAddr = sym
 		}
 		if sym, err := l.opened.loadSymbol(l.handle, "chrome_tls_conn_write_bio"); err == nil {
 			l.connWriteBioAddr = sym
@@ -877,7 +881,57 @@ func (l *bsslLib) bsslSupportsConnReadIO() bool {
 	return l.connReadIOAddr != 0 || l.connOpenAppAddr != 0
 }
 
+func (l *bsslLib) bsslSupportsParallelAppIO() bool {
+	return l.connOpenAppFastAddr != 0 && l.connSealAppAddr != 0
+}
+
+func (l *bsslLib) bsslConnOpenAppFastSlot(slot *bsslCallSlot, conn uintptr, wireIn, plainOut []byte) (int32, int32, bool) {
+	fn := l.connOpenAppFastAddr
+	if len(plainOut) == 0 || len(wireIn) == 0 || fn == 0 {
+		return bsslUnavailable, 0, false
+	}
+	if len(wireIn) > int(connReadIOConsumedMask) {
+		wireIn = wireIn[:connReadIOConsumedMask]
+	}
+	var r1, r2 uintptr
+	if slot != nil {
+		r1, r2 = bsslCallCWithSlot(
+			slot,
+			fn,
+			5,
+			conn,
+			bsslSlicePtr(wireIn),
+			uintptr(len(wireIn)),
+			bsslSlicePtr(plainOut),
+			uintptr(len(plainOut)),
+		)
+	} else {
+		r1, r2 = bsslCallC(
+			fn,
+			5,
+			conn,
+			bsslSlicePtr(wireIn),
+			uintptr(len(wireIn)),
+			bsslSlicePtr(plainOut),
+			uintptr(len(plainOut)),
+		)
+	}
+	runtime.KeepAlive(wireIn)
+	runtime.KeepAlive(plainOut)
+
+	packed := bsslPackedSyscallResult(r1, r2)
+	consumed := int32((packed >> connReadIOConsumedShift) & connReadIOConsumedMask)
+	if int(consumed) > len(wireIn) {
+		return bsslErrFatal, 0, false
+	}
+	return int32(uint32(packed)), consumed, packed&connReadIOPendingFlag != 0
+}
+
 func (l *bsslLib) bsslConnOpenApp(conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool, bool) {
+	return l.bsslConnOpenAppSlot(nil, conn, wireIn, plainOut)
+}
+
+func (l *bsslLib) bsslConnOpenAppSlot(slot *bsslCallSlot, conn uintptr, wireIn, plainOut []byte) (int32, int32, bool, bool, bool) {
 	fn := l.connOpenAppAddr
 	if fn == 0 {
 		fn = l.connReadIOAddr
@@ -888,15 +942,29 @@ func (l *bsslLib) bsslConnOpenApp(conn uintptr, wireIn, plainOut []byte) (int32,
 	if len(wireIn) > int(connReadIOConsumedMask) {
 		wireIn = wireIn[:connReadIOConsumedMask]
 	}
-	r1, r2 := bsslCallC(
-		fn,
-		5,
-		conn,
-		bsslSlicePtr(wireIn),
-		uintptr(len(wireIn)),
-		bsslSlicePtr(plainOut),
-		uintptr(len(plainOut)),
-	)
+	var r1, r2 uintptr
+	if slot != nil {
+		r1, r2 = bsslCallCWithSlot(
+			slot,
+			fn,
+			5,
+			conn,
+			bsslSlicePtr(wireIn),
+			uintptr(len(wireIn)),
+			bsslSlicePtr(plainOut),
+			uintptr(len(plainOut)),
+		)
+	} else {
+		r1, r2 = bsslCallC(
+			fn,
+			5,
+			conn,
+			bsslSlicePtr(wireIn),
+			uintptr(len(wireIn)),
+			bsslSlicePtr(plainOut),
+			uintptr(len(plainOut)),
+		)
+	}
 	runtime.KeepAlive(wireIn)
 	runtime.KeepAlive(plainOut)
 
@@ -921,18 +989,36 @@ func (l *bsslLib) bsslConnWrite(conn uintptr, plainIn []byte) int32 {
 }
 
 func (l *bsslLib) bsslConnWriteBio(conn uintptr, plainIn, wireOut []byte) (int32, []byte) {
+	return l.bsslConnWriteBioSlot(nil, conn, plainIn, wireOut)
+}
+
+func (l *bsslLib) bsslConnWriteBioSlot(slot *bsslCallSlot, conn uintptr, plainIn, wireOut []byte) (int32, []byte) {
 	if len(plainIn) == 0 || len(wireOut) == 0 {
 		return 0, nil
 	}
-	r1, r2 := bsslCallC(
-		l.connWriteBioAddr,
-		5,
-		conn,
-		bsslSlicePtr(plainIn),
-		uintptr(len(plainIn)),
-		bsslSlicePtr(wireOut),
-		uintptr(len(wireOut)),
-	)
+	var r1, r2 uintptr
+	if slot != nil {
+		r1, r2 = bsslCallCWithSlot(
+			slot,
+			l.connWriteBioAddr,
+			5,
+			conn,
+			bsslSlicePtr(plainIn),
+			uintptr(len(plainIn)),
+			bsslSlicePtr(wireOut),
+			uintptr(len(wireOut)),
+		)
+	} else {
+		r1, r2 = bsslCallC(
+			l.connWriteBioAddr,
+			5,
+			conn,
+			bsslSlicePtr(plainIn),
+			uintptr(len(plainIn)),
+			bsslSlicePtr(wireOut),
+			uintptr(len(wireOut)),
+		)
+	}
 	runtime.KeepAlive(plainIn)
 	runtime.KeepAlive(wireOut)
 
@@ -958,18 +1044,36 @@ func (l *bsslLib) bsslEnableDirectIO(conn uintptr) int32 {
 }
 
 func (l *bsslLib) bsslConnSealApp(conn uintptr, plainIn, wireOut []byte) (int32, []byte, bool) {
+	return l.bsslConnSealAppSlot(nil, conn, plainIn, wireOut)
+}
+
+func (l *bsslLib) bsslConnSealAppSlot(slot *bsslCallSlot, conn uintptr, plainIn, wireOut []byte) (int32, []byte, bool) {
 	if len(plainIn) == 0 || len(wireOut) == 0 || l.connSealAppAddr == 0 {
 		return 0, nil, false
 	}
-	r1, r2 := bsslCallC(
-		l.connSealAppAddr,
-		5,
-		conn,
-		bsslSlicePtr(plainIn),
-		uintptr(len(plainIn)),
-		bsslSlicePtr(wireOut),
-		uintptr(len(wireOut)),
-	)
+	var r1, r2 uintptr
+	if slot != nil {
+		r1, r2 = bsslCallCWithSlot(
+			slot,
+			l.connSealAppAddr,
+			5,
+			conn,
+			bsslSlicePtr(plainIn),
+			uintptr(len(plainIn)),
+			bsslSlicePtr(wireOut),
+			uintptr(len(wireOut)),
+		)
+	} else {
+		r1, r2 = bsslCallC(
+			l.connSealAppAddr,
+			5,
+			conn,
+			bsslSlicePtr(plainIn),
+			uintptr(len(plainIn)),
+			bsslSlicePtr(wireOut),
+			uintptr(len(wireOut)),
+		)
+	}
 	runtime.KeepAlive(plainIn)
 	runtime.KeepAlive(wireOut)
 
