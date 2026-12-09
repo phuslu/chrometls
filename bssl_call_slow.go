@@ -1,4 +1,4 @@
-//go:build !windows && !(((linux || darwin) && (amd64 || arm64)) || (linux && arm && arm.7))
+//go:build !windows && !(((linux || darwin) && (amd64 || arm64)) || (linux && arm && arm.7)) && ((linux && !android && (386 || (arm && !arm.7) || loong64 || ppc64le || riscv64 || s390x)) || (netbsd && (amd64 || arm64)) || (cgo && ((android && (386 || arm)) || (freebsd && (amd64 || arm64)))))
 
 package chrometls
 
