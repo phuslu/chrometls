@@ -339,7 +339,7 @@ func newServerConn(rawConn net.Conn, state *serverState, cfg *ServerConfig) (*Co
 	return c, nil
 }
 
-func sessionForHandshake(cache SessionCache, key string) ([]byte, bool) {
+func sessionForHandshake(cache ClientSessionCache, key string) ([]byte, bool) {
 	if cache, ok := cache.(SingleUseSessionCache); ok {
 		return cache.Pop(key)
 	}

@@ -9,17 +9,17 @@ import (
 	"sync"
 )
 
-// SessionCache stores serialized BoringSSL TLS sessions keyed by host/session key
+// ClientSessionCache stores serialized BoringSSL TLS sessions keyed by host/session key
 // to enable authentic Chrome TLS 1.3 PSK session resumption.
-type SessionCache interface {
+type ClientSessionCache interface {
 	Get(sessionKey string) (session []byte, ok bool)
 	Put(sessionKey string, session []byte)
 }
 
-// SingleUseSessionCache extends SessionCache with Chromium's two-slot,
+// SingleUseSessionCache extends ClientSessionCache with Chromium's two-slot,
 // pop-on-use semantics for TLS 1.3 sessions.
 type SingleUseSessionCache interface {
-	SessionCache
+	ClientSessionCache
 	Push(sessionKey string, session []byte, singleUse bool)
 	Pop(sessionKey string) (session []byte, ok bool)
 }
@@ -83,7 +83,7 @@ type Config struct {
 	DisableTCPFingerprint bool
 
 	// ClientSessionCache enables TLS session resumption across connections.
-	ClientSessionCache SessionCache
+	ClientSessionCache ClientSessionCache
 
 	// LibraryPath explicitly specifies the path to the chrometls shared library.
 	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, the platform-specific
@@ -133,10 +133,10 @@ type lruEntry struct {
 	single [2]bool
 }
 
-// NewLRUClientSessionCache returns an in-memory LRU SessionCache with Chromium
+// NewLRUClientSessionCache returns an in-memory LRU ClientSessionCache with Chromium
 // two-slot session entries. Capacity is measured in cache keys.
 // If capacity <= 0, a sensible default (64) is used.
-func NewLRUClientSessionCache(capacity int) SessionCache {
+func NewLRUClientSessionCache(capacity int) ClientSessionCache {
 	if capacity <= 0 {
 		capacity = 64
 	}

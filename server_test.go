@@ -2253,7 +2253,7 @@ func BenchmarkServerHandshakeModes(b *testing.B) {
 		return ln.Addr().String(), func() { _ = ln.Close() }
 	}
 
-	dialChrome := func(b *testing.B, addr string, cache chrometls.SessionCache, parallel bool) {
+	dialChrome := func(b *testing.B, addr string, cache chrometls.ClientSessionCache, parallel bool) {
 		d := &chrometls.Dialer{
 			Config: &chrometls.Config{
 				ServerName:         "bench.local",
