@@ -7,6 +7,4 @@ import _ "embed"
 //go:embed chrometls-linux-arm64.so
 var bsslEmbeddedLibrary []byte
 
-func bsslEmbeddedLibraryData() ([]byte, string, error) {
-	return bsslEmbeddedLibrary, "chrometls-linux-arm64.so", nil
-}
+const bsslEmbeddedLibraryFilename = "chrometls-linux-arm64.so"

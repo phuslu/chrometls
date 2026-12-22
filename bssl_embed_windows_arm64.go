@@ -7,6 +7,4 @@ import _ "embed"
 //go:embed chrometls-windows-arm64.dll
 var bsslEmbeddedLibrary []byte
 
-func bsslEmbeddedLibraryData() ([]byte, string, error) {
-	return bsslEmbeddedLibrary, "chrometls-windows-arm64.dll", nil
-}
+const bsslEmbeddedLibraryFilename = "chrometls-windows-arm64.dll"

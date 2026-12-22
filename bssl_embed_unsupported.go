@@ -2,15 +2,6 @@
 
 package chrometls
 
-import (
-	"errors"
-	"fmt"
-	"runtime"
-)
+var bsslEmbeddedLibrary []byte
 
-func bsslEmbeddedLibraryData() ([]byte, string, error) {
-	return nil, "", fmt.Errorf(
-		"no embedded chrometls library for %s/%s: %w",
-		runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported,
-	)
-}
+const bsslEmbeddedLibraryFilename = ""

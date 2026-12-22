@@ -12,32 +12,35 @@ import (
 )
 
 func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
-	candidates := bsslPlatformEmbeddedLibraryCandidates()
+	var candidates []bsslLibraryCandidate
+	if bsslMemoryModuleSupported {
+		var key string
+		switch runtime.GOOS {
+		case "linux", "android":
+			key = "embedded:memfd"
+		case "darwin", "windows":
+			key = "embedded:memory"
+		}
+		if key != "" {
+			candidates = append(candidates, bsslLibraryCandidate{
+				key: key,
+				prepare: func() (bsslPreparedLibrary, error) {
+					return bsslPrepareEmbeddedModule("memory:embedded", bsslLoadMemoryModule)
+				},
+			})
+		}
+	}
 	return append(candidates, bsslEmbeddedLibraryFileCandidates()...)
 }
 
-func bsslPlatformEmbeddedLibraryCandidates() []bsslLibraryCandidate {
-	if !bsslMemoryModuleSupported {
-		return nil
+func bsslEmbeddedLibraryData() ([]byte, string, error) {
+	if bsslEmbeddedLibraryFilename == "" {
+		return nil, "", fmt.Errorf(
+			"no embedded chrometls library for %s/%s: %w",
+			runtime.GOOS, runtime.GOARCH, errors.ErrUnsupported,
+		)
 	}
-
-	var key string
-	switch runtime.GOOS {
-	case "linux", "android":
-		key = "embedded:memfd"
-	case "darwin", "windows":
-		key = "embedded:memory"
-	default:
-		return nil
-	}
-	return []bsslLibraryCandidate{
-		{
-			key: key,
-			prepare: func() (bsslPreparedLibrary, error) {
-				return bsslPrepareEmbeddedModule("memory:embedded", bsslLoadMemoryModule)
-			},
-		},
-	}
+	return bsslEmbeddedLibrary, bsslEmbeddedLibraryFilename, nil
 }
 
 type bsslLoadedMemoryModule interface {

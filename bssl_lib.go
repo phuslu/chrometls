@@ -303,11 +303,11 @@ func bsslBuildCandidates(explicit string) []bsslLibraryCandidate {
 		out = append(out, bsslFixedLibraryCandidate(env))
 	}
 	out = append(out, bsslEmbeddedLibraryCandidates()...)
-	names := bsslPlatformLibraryNames(runtime.GOOS, runtime.GOARCH)
+	artifact := bsslPlatformLibraryArtifact(runtime.GOOS, runtime.GOARCH)
 	if exe, err := os.Executable(); err == nil {
 		out = append(out, bsslExecutableLibraryCandidates(exe, runtime.GOOS, runtime.GOARCH)...)
 	}
-	if wd, err := os.Getwd(); err == nil {
+	if wd, err := os.Getwd(); err == nil && artifact != "" {
 		plat := runtime.GOOS + "_" + runtime.GOARCH
 		for _, sub := range []string{
 			filepath.Join("libchrometls", "zig-out", "lib", plat),
@@ -318,32 +318,24 @@ func bsslBuildCandidates(explicit string) []bsslLibraryCandidate {
 			filepath.Join("zig-out", "lib"),
 			".",
 		} {
-			for _, n := range names {
-				out = append(out, bsslFixedLibraryCandidate(filepath.Join(wd, sub, n)))
-			}
+			out = append(out, bsslFixedLibraryCandidate(filepath.Join(wd, sub, artifact)))
 		}
 	}
-	for _, n := range names {
-		out = append(out, bsslFixedLibraryCandidate(n))
+	if artifact != "" {
+		out = append(out, bsslFixedLibraryCandidate(artifact))
 	}
 	return out
 }
 
 func bsslExecutableLibraryCandidates(exe, goos, goarch string) []bsslLibraryCandidate {
-	names := bsslPlatformLibraryNames(goos, goarch)
+	artifact := bsslPlatformLibraryArtifact(goos, goarch)
+	if artifact == "" {
+		return nil
+	}
 	dir := filepath.Dir(exe)
-	out := make([]bsslLibraryCandidate, 0, len(names))
-	for _, name := range names {
-		out = append(out, bsslFixedLibraryCandidate(filepath.Join(dir, name)))
+	return []bsslLibraryCandidate{
+		bsslFixedLibraryCandidate(filepath.Join(dir, artifact)),
 	}
-	return out
-}
-
-func bsslPlatformLibraryNames(goos, goarch string) []string {
-	if artifact := bsslPlatformLibraryArtifact(goos, goarch); artifact != "" {
-		return []string{artifact}
-	}
-	return nil
 }
 
 func bsslPlatformLibraryArtifact(goos, goarch string) string {

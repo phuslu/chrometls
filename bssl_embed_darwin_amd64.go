@@ -7,6 +7,4 @@ import _ "embed"
 //go:embed chrometls-darwin-amd64.dylib
 var bsslEmbeddedLibrary []byte
 
-func bsslEmbeddedLibraryData() ([]byte, string, error) {
-	return bsslEmbeddedLibrary, "chrometls-darwin-amd64.dylib", nil
-}
+const bsslEmbeddedLibraryFilename = "chrometls-darwin-amd64.dylib"
