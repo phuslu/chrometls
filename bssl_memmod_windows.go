@@ -45,6 +45,19 @@ const (
 	bsslSectionExecute
 )
 
+var bsslMemoryMachine, bsslMemoryRuntimeFunctionSize = bsslWindowsMemoryLayout()
+
+func bsslWindowsMemoryLayout() (uint16, uint32) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return pe.IMAGE_FILE_MACHINE_AMD64, 12
+	case "arm64":
+		return pe.IMAGE_FILE_MACHINE_ARM64, 8
+	default:
+		panic("chrometls: unsupported Windows architecture " + runtime.GOARCH)
+	}
+}
+
 var (
 	bsslKernel32                   = syscall.NewLazyDLL("kernel32.dll")
 	bsslNtdll                      = syscall.NewLazyDLL("ntdll.dll")
