@@ -2,6 +2,6 @@
 
 package chrometls
 
-func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
-	return bsslEmbeddedLibraryFileCandidates()
+func bsslPlatformEmbeddedLibraryCandidates() []bsslLibraryCandidate {
+	return nil
 }

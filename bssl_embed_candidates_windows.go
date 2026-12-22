@@ -2,41 +2,19 @@
 
 package chrometls
 
-import "errors"
-
-func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
-	candidates := []bsslLibraryCandidate{
+func bsslPlatformEmbeddedLibraryCandidates() []bsslLibraryCandidate {
+	return []bsslLibraryCandidate{
 		{
-			key:     "embedded:memory",
-			prepare: bsslPrepareEmbeddedMemory,
+			key: "embedded:memory",
+			prepare: func() (bsslPreparedLibrary, error) {
+				return bsslPrepareEmbeddedModule(
+					"memory:embedded",
+					bsslLoadMemoryModule,
+					func(module *bsslMemoryModule) uintptr {
+						return module.base
+					},
+				)
+			},
 		},
 	}
-	return append(candidates, bsslEmbeddedLibraryFileCandidates()...)
-}
-
-func bsslPrepareEmbeddedMemory() (bsslPreparedLibrary, error) {
-	library, _, err := bsslEmbeddedLibraryData()
-	if err != nil {
-		return bsslPreparedLibrary{}, err
-	}
-	if len(library) == 0 {
-		return bsslPreparedLibrary{}, errors.New("embedded library is empty")
-	}
-	return bsslPreparedLibrary{
-		path: "memory:embedded",
-		open: func() (bsslOpenedLibrary, error) {
-			module, err := bsslLoadMemoryModule(library)
-			if err != nil {
-				return bsslOpenedLibrary{}, err
-			}
-			return bsslOpenedLibrary{
-				handle: module.base,
-				loadSymbol: func(_ uintptr, name string) (uintptr, error) {
-					return module.bsslGetProcAddress(name)
-				},
-				keepAlive: module,
-				close:     module.bsslFree,
-			}, nil
-		},
-	}, nil
 }

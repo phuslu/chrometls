@@ -3,11 +3,53 @@ package chrometls
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
+
+func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
+	candidates := bsslPlatformEmbeddedLibraryCandidates()
+	return append(candidates, bsslEmbeddedLibraryFileCandidates()...)
+}
+
+type bsslLoadedMemoryModule interface {
+	bsslGetProcAddress(string) (uintptr, error)
+	bsslFree()
+}
+
+func bsslPrepareEmbeddedModule[M bsslLoadedMemoryModule](
+	path string,
+	load func([]byte) (M, error),
+	handle func(M) uintptr,
+) (bsslPreparedLibrary, error) {
+	library, _, err := bsslEmbeddedLibraryData()
+	if err != nil {
+		return bsslPreparedLibrary{}, err
+	}
+	if len(library) == 0 {
+		return bsslPreparedLibrary{}, errors.New("embedded library is empty")
+	}
+	return bsslPreparedLibrary{
+		path: path,
+		open: func() (bsslOpenedLibrary, error) {
+			module, err := load(library)
+			if err != nil {
+				return bsslOpenedLibrary{}, err
+			}
+			return bsslOpenedLibrary{
+				handle: handle(module),
+				loadSymbol: func(_ uintptr, name string) (uintptr, error) {
+					return module.bsslGetProcAddress(name)
+				},
+				keepAlive: module,
+				close:     module.bsslFree,
+			}, nil
+		},
+	}, nil
+}
 
 func bsslEmbeddedLibraryFileCandidates() []bsslLibraryCandidate {
 	return []bsslLibraryCandidate{

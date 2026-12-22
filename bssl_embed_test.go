@@ -103,6 +103,20 @@ func TestEmbeddedLibraryFileCandidateOrder(t *testing.T) {
 	}
 }
 
+func TestEmbeddedLibraryCandidatesIncludeFileFallbacks(t *testing.T) {
+	candidates := bsslEmbeddedLibraryCandidates()
+	fallbacks := bsslEmbeddedLibraryFileCandidates()
+	if len(candidates) < len(fallbacks) {
+		t.Fatalf("embedded candidates = %d, want at least %d", len(candidates), len(fallbacks))
+	}
+	candidates = candidates[len(candidates)-len(fallbacks):]
+	for i, fallback := range fallbacks {
+		if candidates[i].key != fallback.key {
+			t.Fatalf("embedded fallback %d = %q, want %q", i, candidates[i].key, fallback.key)
+		}
+	}
+}
+
 func TestBuildCandidatesDoesNotPrepareEmbeddedLibrary(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("CHROMETLS_CACHE_DIR", cacheDir)
