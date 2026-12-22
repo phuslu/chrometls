@@ -37,6 +37,8 @@ const (
 	bsslMaxMemoryImage       = 1 << 30
 )
 
+const bsslMemoryModuleSupported = true
+
 const (
 	bsslSectionRead uint8 = 1 << iota
 	bsslSectionWrite
@@ -685,6 +687,13 @@ func (m *bsslMemoryModule) bsslGetProcAddress(name string) (uintptr, error) {
 		return m.base + uintptr(functionRVA), nil
 	}
 	return 0, fmt.Errorf("export %q not found", name)
+}
+
+func (m *bsslMemoryModule) bsslHandle() uintptr {
+	if m == nil {
+		return 0
+	}
+	return m.base
 }
 
 // bsslFree detaches and releases the mapped image and its imported DLL references.

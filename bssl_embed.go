@@ -18,12 +18,12 @@ func bsslEmbeddedLibraryCandidates() []bsslLibraryCandidate {
 type bsslLoadedMemoryModule interface {
 	bsslGetProcAddress(string) (uintptr, error)
 	bsslFree()
+	bsslHandle() uintptr
 }
 
 func bsslPrepareEmbeddedModule[M bsslLoadedMemoryModule](
 	path string,
 	load func([]byte) (M, error),
-	handle func(M) uintptr,
 ) (bsslPreparedLibrary, error) {
 	library, _, err := bsslEmbeddedLibraryData()
 	if err != nil {
@@ -40,7 +40,7 @@ func bsslPrepareEmbeddedModule[M bsslLoadedMemoryModule](
 				return bsslOpenedLibrary{}, err
 			}
 			return bsslOpenedLibrary{
-				handle: handle(module),
+				handle: module.bsslHandle(),
 				loadSymbol: func(_ uintptr, name string) (uintptr, error) {
 					return module.bsslGetProcAddress(name)
 				},

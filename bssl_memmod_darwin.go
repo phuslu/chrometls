@@ -53,6 +53,8 @@ const (
 	bsslDarwinMaxImageSize               = 1 << 30
 )
 
+const bsslMemoryModuleSupported = true
+
 var (
 	bsslDarwinDependencyHandles sync.Map
 	bsslDarwinLoaderTransaction sync.Mutex
@@ -110,6 +112,13 @@ func (m *bsslMachOModule) bsslGetProcAddress(name string) (uintptr, error) {
 		return 0, fmt.Errorf("symbol %q not found in Mach-O image", name)
 	}
 	return address, nil
+}
+
+func (m *bsslMachOModule) bsslHandle() uintptr {
+	if m == nil {
+		return 0
+	}
+	return m.loadAddress
 }
 
 func (m *bsslMachOModule) bsslFree() {}

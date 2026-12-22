@@ -12,6 +12,8 @@ import (
 	"unsafe"
 )
 
+const bsslMemoryModuleSupported = true
+
 const (
 	mfdCLOEXEC            = 0x0001
 	mfdAllowSealing       = 0x0002
@@ -96,6 +98,13 @@ func (m *bsslMemfdModule) bsslGetProcAddress(name string) (uintptr, error) {
 		return 0, errors.New("invalid memfd module or empty symbol name")
 	}
 	return bsslLoadSymbol(m.handle, name)
+}
+
+func (m *bsslMemfdModule) bsslHandle() uintptr {
+	if m == nil {
+		return 0
+	}
+	return m.handle
 }
 
 func (m *bsslMemfdModule) bsslFree() {
