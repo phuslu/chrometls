@@ -51,21 +51,33 @@ func TestEmbeddedMemfdIsSealed(t *testing.T) {
 	if _, err := os.Stat("/proc/self/fd"); err != nil {
 		t.Skipf("memfd loading requires /proc/self/fd: %v", err)
 	}
-	prepared, err := bsslPrepareEmbeddedMemfd()
+	library, _, err := bsslEmbeddedLibraryData()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prepared.bsslClose()
 
-	file, err := os.Open(prepared.path)
+	original := bsslSealMemfd
+	defer func() {
+		bsslSealMemfd = original
+	}()
+
+	var seals int
+	var sealErr error
+	bsslSealMemfd = func(fd int) error {
+		err := original(fd)
+		if err == nil {
+			seals, sealErr = bsslGetMemfdSeals(fd)
+		}
+		return err
+	}
+
+	module, err := bsslLoadMemoryModule(library)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
-
-	seals, err := bsslGetMemfdSeals(int(file.Fd()))
-	if err != nil {
-		t.Fatal(err)
+	defer module.bsslFree()
+	if sealErr != nil {
+		t.Fatal(sealErr)
 	}
 	want := fSealSeal | fSealShrink | fSealGrow | fSealWrite
 	if seals != want {
@@ -94,11 +106,15 @@ func TestEmbeddedMemfdRetriesWithoutExecFlag(t *testing.T) {
 		return bsslSyscallMemfdCreate(name, flags)
 	}
 
-	prepared, err := bsslPrepareEmbeddedMemfd()
+	library, _, err := bsslEmbeddedLibraryData()
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared.bsslClose()
+	module, err := bsslLoadMemoryModule(library)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module.bsslFree()
 	if calls != 2 {
 		t.Fatalf("memfd_create calls = %d, want 2", calls)
 	}
