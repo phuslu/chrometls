@@ -206,7 +206,8 @@ func bsslLoad(path string) (*bsslLib, error) {
 	return nil, fmt.Errorf(
 		"chrometls: failed to load chrometls library: %w; "+
 			"for embedded loading, verify the platform supports the embedded "+
-			"image (Linux memfd execution or Windows in-memory PE loading); "+
+			"image (Linux memfd execution, macOS in-memory Mach-O loading, "+
+			"or Windows in-memory PE loading); "+
 			"otherwise verify the library path, dependencies, and executable "+
 			"directory or CHROMETLS_CACHE_DIR permissions",
 		errors.Join(errs...),

@@ -199,6 +199,7 @@ embedded BoringSSL library) with `go test -run=^$ -bench=... -benchmem -benchtim
 | `chrome_defaults.go`, `chrome_trust_anchors.go` | **Generated** by `sync_chromium.py` from upstream Chrome Root Store (`root_store.textproto` + `additional.certs`). Do not hand-edit. |
 | `http2/chrome_fingerprint.go` | HTTP/2 fingerprint defaults. `ChromeFingerprintVersion` is the single version pin in `http2`; `User-Agent` and GREASEd `Sec-CH-UA` are derived from it automatically. |
 | `chrometls-<os>-<arch>.<ext>` | Embedded native libraries in the repository root, refreshed by `zig build embed`. |
+| `bssl_memorymodule_darwin.go` | Darwin Mach-O loader used by the embedded dylib path: maps segments in memory, registers the image with dyld, binds imports, and runs initializers without file extraction. |
 | `bssl_memorymodule_windows.go` | Pure-Go Windows PE loader used by the embedded DLL path: relocations, imports, TLS, exception tables, and loading without file extraction. |
 | `chromium_version_sync_test.go` | `TestChromiumVersionSync`: enforces cross-file and binary version alignment during `go test`. |
 | `dialer_test.go` | `TestClientHelloChromeFingerprint`: TLS ClientHello wire-shape regression tripwire. |

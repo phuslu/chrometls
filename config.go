@@ -87,9 +87,10 @@ type Config struct {
 
 	// LibraryPath explicitly specifies the path to the chrometls shared library.
 	// If empty, auto-discovery checks CHROMETLS_LIB_PATH, the platform-specific
-	// embedded library (Linux memfd or Windows in-memory PE loading; other
-	// platforms validate a file in the executable directory before falling
-	// back to the user cache), local build directories, and OS paths.
+	// embedded library (Linux memfd, macOS in-memory Mach-O loading, or Windows
+	// in-memory PE loading; other platforms validate a file in the executable
+	// directory before falling back to the user cache), local build directories,
+	// and OS paths.
 	LibraryPath string
 }
 
