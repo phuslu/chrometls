@@ -21,22 +21,28 @@ const (
 	alertUnknownCA          uint8 = 48
 
 	// Batch up to eight maximum-size TLS records (8 * (16384 + 22) = 131,248 B)
-	// so 64 KiB and 128 KiB reads/writes complete without splitting records
-	// across extra syscalls, cgocalls, or memmoves.
-	networkReadBufSize     = 132 * 1024
-	wireBufSize            = 132 * 1024
+	// on the read side so large reads complete without extra syscalls or cgocalls.
+	networkReadBufSize = 132 * 1024
+	// Keep the write ciphertext buffer within L1D cache (2 full TLS records plus
+	// maximum TLS 1.2 CBC/AEAD overhead) so large writes pipeline cleanly in
+	// full-duplex mode without stalling the peer waiting for 128 KiB to seal.
+	wireBufSize            = 34 * 1024
 	medWireBufSize         = 16*1024 + 128
 	smallWireBufSize       = 4*1024 + 128
 	inlineWireBufSize      = 512
 	inlineWirePlainCutoff  = 384
-	directWriteChunkSize   = 128 * 1024
-	fallbackWriteChunkSize = 48 * 1024
-	handshakeInBufSize   = 8 * 1024
-	handshakeWireBufSize = 16 * 1024
+	directWriteChunkSize   = 32 * 1024
+	fallbackWriteChunkSize = 32 * 1024
+	handshakeInBufSize     = 8 * 1024
+	handshakeWireBufSize   = 16 * 1024
 	// H1/H2 readers commonly issue 8 KiB-16 KiB reads. Decrypt up to 8 full TLS
 	// records (matching networkReadBufSize) so one native call serves the batch.
 	plaintextBufSize     = 128 * 1024
 	smallReadCacheCutoff = 16 * 1024
+
+	tlsRecordHeaderLen     = 5
+	tlsMaxRecordCipherLen  = 16384 + 256 + 64 // SSL3_RT_MAX_ENCRYPTED_LENGTH
+	rawInCompactTailCutoff = 32 * 1024
 )
 
 var (
@@ -122,47 +128,45 @@ type Conn struct {
 	// Write (serialized by writeMu) both take RLock to decrypt and encrypt
 	// concurrently; handshake, control records, slow fallbacks, and Close take
 	// the exclusive Lock.
+	_          [64]byte
 	sslMu      sync.RWMutex
 	connHandle uintptr
 	cleanup    runtime.Cleanup
 	closed     bool
 
-	// readMu and writeMu serialize concurrent Read/Write operations on rawConn
-	// while allowing full-duplex simultaneous Read and Write.
-	readMu  sync.Mutex
-	writeMu sync.Mutex
-
-	// Embedded FFI call argument slots avoid sync.Pool Get/Put on every
-	// Read/Write native transition.
-	readCallSlot  bsslCallSlot // guarded by readMu
-	writeCallSlot bsslCallSlot // guarded by writeMu
-
-	// Inline ciphertext buffer for tiny writes (HTTP/1 requests, HTTP/2
-	// HEADERS/WINDOW_UPDATE/PING frames) to avoid touching wireBufPool.
-	inlineWireBuf [inlineWireBufSize]byte // guarded by writeMu
-
+	// Read-path state (guarded by readMu), padded onto its own cache lines to
+	// avoid false sharing with sslMu and write-path fields during full-duplex I/O.
+	_            [64]byte
+	readMu       sync.Mutex
+	readCallSlot bsslCallSlot // embedded FFI args slot (avoids pool Get/Put)
 	// Buffered ciphertext read from rawConn that has not yet been consumed.
 	rawInBuf     []byte
 	rawInPoolPtr *[networkReadBufSize]byte
 	rawInOff     int
 	rawEOF       bool
-
 	// Buffered plaintext decrypted ahead of small Read calls.
 	plainBuf     []byte
 	plainPoolPtr *[plaintextBufSize]byte
 	plainOff     int
 	sslPlain     bool
 
-	handshakeMu   sync.Mutex
-	handshakeDone atomic.Bool
-	handshakeErr  error
-
+	// Write-path state (guarded by writeMu), padded onto its own cache lines.
+	_             [64]byte
+	writeMu       sync.Mutex
+	writeCallSlot bsslCallSlot // embedded FFI args slot (avoids pool Get/Put)
 	// werr, closeNotifySent, and closeNotifyErr are protected by writeMu.
 	// Once a ciphertext record cannot be written completely, the TLS stream
 	// cannot be safely reused.
 	werr            error
 	closeNotifySent bool
 	closeNotifyErr  error
+	// Inline ciphertext buffer for tiny writes (HTTP/1 requests, HTTP/2
+	// HEADERS/WINDOW_UPDATE/PING frames) to avoid touching wireBufPool.
+	inlineWireBuf [inlineWireBufSize]byte
+
+	handshakeMu   sync.Mutex
+	handshakeDone atomic.Bool
+	handshakeErr  error
 
 	stateMu sync.RWMutex
 	state   ConnectionState
@@ -1182,7 +1186,13 @@ func (c *Conn) captureStateAfterHandshake() {
 }
 
 func (c *Conn) harvestSessionsLocked() [][]byte {
-	if c.isServer || c.cfg == nil || c.cfg.ClientSessionCache == nil || c.sessionKey == "" || c.connHandle == 0 {
+	if c.isServer || c.connHandle == 0 {
+		return nil
+	}
+	if c.cfg == nil || c.cfg.ClientSessionCache == nil || c.sessionKey == "" {
+		// Always drain BoringSSL's pending_sessions queue even without a cache;
+		// leaving tickets queued permanently disables the parallel RLock read fast path.
+		c.lib.bsslConnDiscardSessions(c.connHandle)
 		return nil
 	}
 	var sessions [][]byte
@@ -1244,21 +1254,49 @@ func (c *Conn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *Conn) readLocked(p []byte) (int, error) {
-	if c.lib.bsslSupportsConnReadIO() && !c.hasBufferedInput() && !c.sslPlain {
+func hasCompleteTLSRecord(b []byte) bool {
+	if len(b) < tlsRecordHeaderLen {
+		return false
+	}
+	typ := b[0]
+	if typ < 20 || typ > 23 {
+		return true
+	}
+	recLen := int(b[3])<<8 | int(b[4])
+	if recLen > tlsMaxRecordCipherLen {
+		return true
+	}
+	return len(b) >= tlsRecordHeaderLen+recLen
+}
+
+func (c *Conn) readUntilCompleteRecordLocked() error {
+	for !hasCompleteTLSRecord(c.rawInBuf[c.rawInOff:]) {
 		if c.rawEOF {
-			return 0, io.ErrUnexpectedEOF
+			return io.ErrUnexpectedEOF
 		}
 		n, err := c.readRawInput()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				c.rawEOF = true
-				if n == 0 {
-					return 0, io.ErrUnexpectedEOF
+				if n > 0 && hasCompleteTLSRecord(c.rawInBuf[c.rawInOff:]) {
+					return nil
 				}
-			} else {
-				return 0, err
+				return io.ErrUnexpectedEOF
 			}
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (c *Conn) readLocked(p []byte) (int, error) {
+	useReadIO := c.lib.bsslSupportsConnReadIO()
+	if useReadIO && !c.sslPlain {
+		if err := c.readUntilCompleteRecordLocked(); err != nil {
+			return 0, err
 		}
 	}
 
@@ -1374,7 +1412,17 @@ func (c *Conn) readLocked(p []byte) (int, error) {
 
 		switch n {
 		case bsslWantRead:
-			if consumed > 0 && c.hasBufferedInput() {
+			if useReadIO && !c.sslPlain {
+				if !hasCompleteTLSRecord(c.rawInBuf[c.rawInOff:]) {
+					if err := c.readUntilCompleteRecordLocked(); err != nil {
+						return 0, err
+					}
+					continue
+				}
+				if consumed > 0 {
+					continue
+				}
+			} else if consumed > 0 && c.hasBufferedInput() {
 				continue
 			}
 			if c.rawEOF {
@@ -1833,9 +1881,27 @@ func (c *Conn) copyBufferedPlaintext(p []byte) int {
 // avoiding a second copy through a staging buffer. The caller must hold readMu.
 func (c *Conn) readRawInput() (int, error) {
 	if c.rawInOff > 0 {
-		copy(c.rawInBuf, c.rawInBuf[c.rawInOff:])
-		c.rawInBuf = c.rawInBuf[:len(c.rawInBuf)-c.rawInOff]
-		c.rawInOff = 0
+		rem := len(c.rawInBuf) - c.rawInOff
+		if rem == 0 {
+			c.rawInBuf = c.rawInBuf[:0]
+			c.rawInOff = 0
+		} else {
+			tail := cap(c.rawInBuf) - len(c.rawInBuf)
+			need := rawInCompactTailCutoff
+			if rem >= tlsRecordHeaderLen {
+				recLen := int(c.rawInBuf[c.rawInOff+3])<<8 | int(c.rawInBuf[c.rawInOff+4])
+				if recLen <= tlsMaxRecordCipherLen {
+					if missing := tlsRecordHeaderLen + recLen - rem; missing > need {
+						need = missing
+					}
+				}
+			}
+			if tail < need {
+				copy(c.rawInBuf, c.rawInBuf[c.rawInOff:])
+				c.rawInBuf = c.rawInBuf[:rem]
+				c.rawInOff = 0
+			}
+		}
 	}
 	if cap(c.rawInBuf) == 0 {
 		ptr := rawInBufPool.Get().(*[networkReadBufSize]byte)

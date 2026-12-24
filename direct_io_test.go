@@ -248,3 +248,92 @@ func TestParallelDirectIOFullDuplex(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAppDataFastWithoutSessionCache(t *testing.T) {
+	pki := newTestPKI(t, "nosess-fast.example")
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	sendSecond := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		sc, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer sc.Close()
+		// First write arrives alongside TLS 1.3 NewSessionTicket.
+		if _, err := sc.Write([]byte("warmup")); err != nil {
+			errCh <- err
+			return
+		}
+		<-sendSecond
+		// Second write must be decrypted via open_app_data_fast after tickets are drained.
+		if _, err := sc.Write([]byte("fast-path-ok")); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	// Intentionally omit ClientSessionCache.
+	dialer := Dialer{Config: &Config{
+		ServerName: "nosess-fast.example",
+		RootCAs:    pki.caPool,
+		NextProtos: []string{"http/1.1"},
+	}}
+	defer dialer.Close()
+	rawConn, err := dialer.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		close(sendSecond)
+		t.Fatal(err)
+	}
+	cc := rawConn.(*Conn)
+	defer cc.Close()
+
+	warmup := make([]byte, len("warmup"))
+	if _, err := io.ReadFull(cc, warmup); err != nil {
+		close(sendSecond)
+		t.Fatal(err)
+	}
+	if string(warmup) != "warmup" {
+		close(sendSecond)
+		t.Fatalf("warmup = %q, want warmup", warmup)
+	}
+	close(sendSecond)
+
+	// Ensure the next TLS record is buffered in rawInBuf, then verify
+	// bsslConnOpenAppFastSlot handles it without returning bsslUnavailable.
+	cc.readMu.Lock()
+	if err := cc.readUntilCompleteRecordLocked(); err != nil {
+		cc.readMu.Unlock()
+		t.Fatal(err)
+	}
+	var out [64]byte
+	cc.sslMu.RLock()
+	n, consumed, _ := cc.lib.bsslConnOpenAppFastSlot(&cc.readCallSlot, cc.connHandle, cc.rawInBuf[cc.rawInOff:], out[:])
+	cc.sslMu.RUnlock()
+	cc.rawInOff += int(consumed)
+	if cc.rawInOff >= len(cc.rawInBuf) {
+		cc.releaseRawInBufLocked()
+	}
+	cc.readMu.Unlock()
+
+	if n == bsslUnavailable {
+		t.Fatal("open_app_data_fast returned CHROME_TLS_UNAVAILABLE without ClientSessionCache; pending_sessions was not drained")
+	}
+	if n <= 0 || string(out[:n]) != "fast-path-ok" {
+		t.Fatalf("open_app_data_fast got (%d, %q), want (%d, %q)", n, string(out[:max(0, int(n))]), len("fast-path-ok"), "fast-path-ok")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+}

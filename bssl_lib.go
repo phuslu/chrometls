@@ -1139,6 +1139,25 @@ func (l *bsslLib) bsslConnTakeSession(conn uintptr) []byte {
 	return buf[:got]
 }
 
+func (l *bsslLib) bsslConnDiscardSessions(conn uintptr) {
+	scratchPtr := clientHelloBufPool.Get().(*[4096]byte)
+	defer clientHelloBufPool.Put(scratchPtr)
+
+	for {
+		r, _ := bsslCallC(l.connTakeSessionAddr, 3, conn, unsafe.Pointer(&scratchPtr[0]), uintptr(len(scratchPtr)), nil, 0)
+		runtime.KeepAlive(scratchPtr)
+		need := int32(uint32(r))
+		if need <= 0 {
+			return
+		}
+		if int(need) > len(scratchPtr) {
+			buf := make([]byte, need)
+			_, _ = bsslCallC(l.connTakeSessionAddr, 3, conn, bsslSlicePtr(buf), uintptr(len(buf)), nil, 0)
+			runtime.KeepAlive(buf)
+		}
+	}
+}
+
 func (l *bsslLib) bsslConnLastError(conn uintptr) string {
 	var buf [512]byte
 	r, _ := bsslCallC(l.connLastErrorAddr, 3, conn, unsafe.Pointer(&buf[0]), uintptr(len(buf)), nil, 0)
