@@ -45,13 +45,14 @@ import (
 )
 
 func main() {
+	// Dialer installs chrometls.TCPDialerControl automatically unless
+	// Config.DisableTCPFingerprint is true. Leave ServerName empty on a shared
+	// Dialer so DialContext derives SNI and session-cache keys per target host.
 	dialer := chrometls.Dialer{
 		NetDialer: &net.Dialer{
 			Timeout: 10 * time.Second,
-			Control: chrometls.TCPDialerControl, // TCP Fingerprint in local platform
 		},
 		Config: &chrometls.Config{
-			ServerName:         "example.com",
 			NextProtos:         []string{"http/1.1"},
 			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
 		},
@@ -65,6 +66,46 @@ func main() {
 	defer conn.Close()
 }
 ```
+
+### Session Resumption (`ClientSessionCache`)
+
+For authentic Chrome TLS 1.3 PSK / TLS 1.2 session resumption, share a single
+`chrometls.NewLRUClientSessionCache` across connections instead of creating one
+per dial:
+
+```go
+sessionCache := chrometls.NewLRUClientSessionCache(64)
+
+dialer := chrometls.Dialer{
+	Config: &chrometls.Config{
+		NextProtos:         []string{"h2", "http/1.1"},
+		ClientSessionCache: sessionCache,
+	},
+}
+defer dialer.Close()
+```
+
+Key behaviors to keep in mind:
+
+- **Reuse one `Dialer` or share one `ClientSessionCache`**: `chrometls.ClientSessionCache`
+  stores serialized BoringSSL sessions (`[]byte`) and is not interchangeable with
+  `crypto/tls.ClientSessionCache`. Cache keys automatically include target
+  `ServerName`, port, `NextProtos`, ECH, trust-anchor, and fingerprint flags, so
+  a single cache is safe to share across hosts and protocols (leave
+  `Config.ServerName` empty on a multi-host `Dialer`).
+- **Chrome single-use TLS 1.3 tickets**: `NewLRUClientSessionCache` implements
+  `SingleUseSessionCache` with Chromium's two-slot pop-on-use policy for TLS 1.3
+  tickets (preventing cross-connection ticket reuse while keeping TLS 1.2
+  sessions reusable).
+- **TLS 1.3 tickets arrive post-handshake**: servers deliver `NewSessionTicket`
+  after the handshake completes, and `chrometls` harvests tickets during `Read`.
+  A connection only populates the cache after reading from the peer (for example,
+  reading an HTTP response)—dialing and immediately closing without reading will
+  not cache a TLS 1.3 session.
+- **Explicit `ServerName` with `dialer.Client`**: when wrapping an existing
+  `net.Conn`, set `Config.ServerName` so a session cache key can be derived.
+- **When omitted (`nil`)**: session capture is disabled natively with no ticket
+  serialization overhead.
 
 ### Wrapping an Existing `net.Conn`
 
@@ -84,6 +125,7 @@ func main() {
 	ctx := context.Background()
 	rawConn, err := (&net.Dialer{
 		Timeout: 10 * time.Second,
+		Control: chrometls.TCPDialerControl, // optional: apply local Chrome TCP fingerprint
 	}).DialContext(ctx, "tcp", "example.com:443")
 	if err != nil {
 		log.Fatal(err)
@@ -91,7 +133,10 @@ func main() {
 	defer rawConn.Close()
 
 	dialer := chrometls.Dialer{
-		Config: &chrometls.Config{ServerName: "example.com"},
+		Config: &chrometls.Config{
+			ServerName:         "example.com",
+			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
+		},
 	}
 	defer dialer.Close()
 
@@ -131,7 +176,10 @@ import (
 
 func main() {
 	dialer := chrometls.Dialer{
-		Config: &chrometls.Config{NextProtos: []string{"h2"}},
+		Config: &chrometls.Config{
+			NextProtos:         []string{"h2"},
+			ClientSessionCache: chrometls.NewLRUClientSessionCache(64),
+		},
 	}
 	defer dialer.Close()
 
@@ -162,26 +210,35 @@ See [http2/README.md](http2/README.md) for HTTP/2 profile options (`RequestOptio
 ## Benchmarks
 
 Measured on Linux `arm64` (4-core Neoverse-N1, Go `1.27.4`, `CGO_ENABLED=0`,
-embedded BoringSSL library) with `go test -run=^$ -bench=... -benchmem -benchtime=1s .`:
+embedded BoringSSL library) as medians of repeated runs with
+`go test -run=^$ -bench=... -benchmem -benchtime=1s .`:
 
 ### `crypto/tls` vs `chrometls`
 
 | Benchmark | `crypto/tls` | `chrometls` | Delta |
 |---|---:|---:|---:|
-| TLS Encrypt Only (4 KiB) | 2092 MB/s (`1958 ns/op`) | **2467 MB/s** (`1660 ns/op`) | **+17.9%** |
-| TLS Encrypt Only (512 KiB) | 2230 MB/s (`235.2 µs/op`) | **2936 MB/s** (`178.6 µs/op`) | **+31.7%** |
-| TLS Read Only (16 B) | 301 MB/s (`53.1 ns/op`) | **449 MB/s** (`35.7 ns/op`) | **+48.9%** |
-| TLS Read Only (1 KiB) | 1300 MB/s (`788 ns/op`) | **1305 MB/s** (`785 ns/op`) | **+0.4%** |
-| TLS Write Only (512 KiB) | 1241 MB/s (`422.4 µs/op`) | **1575 MB/s** (`332.9 µs/op`) | **+26.9%** |
-| TLS Full Duplex (1 MiB) | 1375 MB/s (`762.8 µs/op`) | 1253 MB/s (`837.1 µs/op`) | -8.9% |
-| HTTP/1.1 GET 1 KiB (1 worker) | 69.0 µs/op (69 allocs) | 74.6 µs/op (69 allocs) | -7.5% |
-| HTTP/1.1 GET 1 KiB (4 workers) | 20.8 µs/op (69 allocs) | 22.5 µs/op (69 allocs) | -7.8% |
-| HTTP/1.1 GET 1 MiB (1 worker) | 1043 MB/s (70 allocs) | **1052 MB/s** (69 allocs) | **+0.8%** |
-| HTTP/1.1 GET 1 MiB (4 workers) | 2663 MB/s (70 allocs) | **2688 MB/s** (69 allocs) | **+0.9%** |
-| HTTP/2 GET 1 KiB (1 worker, stdlib server) | 112.0 µs/op (54 allocs) | 117.8 µs/op (54 allocs) | -5.0% |
-| HTTP/2 GET 1 KiB (4 workers, stdlib server) | 40.2 µs/op (53 allocs) | 42.7 µs/op (53 allocs) | -5.7% |
-| HTTP/2 GET 1 MiB (1 worker, stdlib server) | 586 MB/s (255 allocs) | 540 MB/s (254 allocs) | -7.8% |
-| HTTP/2 GET 1 MiB (4 workers, stdlib server) | 733 MB/s (252 allocs) | 694 MB/s (252 allocs) | -5.4% |
+| TLS Encrypt Only (4 KiB) | 2117 MB/s (`1935 ns/op`) | **2573 MB/s** (`1592 ns/op`) | **+21.6%** |
+| TLS Encrypt Only (512 KiB) | 2267 MB/s (`231.3 µs/op`) | **2958 MB/s** (`177.2 µs/op`) | **+30.5%** |
+| TLS Read Only (16 B) | 300 MB/s (`53.3 ns/op`) | **460 MB/s** (`34.8 ns/op`) | **+53.4%** |
+| TLS Read Only (1 KiB) | 1275 MB/s (`803 ns/op`) | 1266 MB/s (`809 ns/op`) | -0.7% |
+| TLS Write Only (512 KiB) | 1271 MB/s (`412.7 µs/op`) | **1586 MB/s** (`330.5 µs/op`) | **+24.9%** |
+| TLS Full Duplex (1 MiB) | 1344 MB/s (`780.3 µs/op`) | 1276 MB/s (`821.9 µs/op`) | -5.1% |
+| HTTP/1.1 GET 1 KiB (1 worker) | 69.7 µs/op (69 allocs) | 71.6 µs/op (69 allocs) | -2.7% |
+| HTTP/1.1 GET 1 KiB (4 workers) | 20.2 µs/op (69 allocs) | 21.5 µs/op (69 allocs) | -6.0% |
+| HTTP/1.1 GET 1 MiB (1 worker) | 1035 MB/s (69 allocs) | 1031 MB/s (69 allocs) | -0.4% |
+| HTTP/1.1 GET 1 MiB (4 workers) | 2661 MB/s (70 allocs) | **2680 MB/s** (69 allocs) | **+0.7%** |
+| HTTP/2 GET 1 KiB (1 worker, stdlib server) | 111.6 µs/op (54 allocs) | 116.2 µs/op (54 allocs) | -4.0% |
+| HTTP/2 GET 1 KiB (4 workers, stdlib server) | 41.7 µs/op (53 allocs) | 42.4 µs/op (53 allocs) | -1.7% |
+| HTTP/2 GET 1 MiB (1 worker, stdlib server) | 575 MB/s (255 allocs) | 542 MB/s (254 allocs) | -5.8% |
+| HTTP/2 GET 1 MiB (4 workers, stdlib server) | 715 MB/s (252 allocs) | 709 MB/s (252 allocs) | -0.9% |
+
+> Note: `chrometls.Dialer` enables `TCPDialerControl` (`TCP_MAXSEG=1460`,
+> `TCP_WINDOW_CLAMP`) by default even on Linux loopback (`lo` MTU 65536). On
+> localhost, those socket options account for ~25–29 µs/op in `TLS Full Duplex`;
+> with `DisableTCPFingerprint: true` (matching `crypto/tls`'s loopback socket
+> defaults, or on a standard 1500-MTU network), `TLS Full Duplex` matches
+> `crypto/tls`, and when both client and server use `chrometls` it reaches
+> ~1697 MB/s.
 
 ---
 
@@ -193,7 +250,7 @@ embedded BoringSSL library) with `go test -run=^$ -bench=... -benchmem -benchtim
 |---|---|
 | `CHROMIUM_VERSION` | Canonical 4-part Chromium release tag (`major.minor.build.patch`). |
 | `boringssl/`, `brotli/` | Git submodules pinned to the exact commits referenced by `CHROMIUM_VERSION`. |
-| `libchrometls/chrome_tls.cc` | C ABI wrapper over BoringSSL + Brotli; mirrors Chromium's `SSL_CTX`/`SSL` setup and direct-I/O `bssl::tls_seal_record()` fast path. Contains the `Last audited snapshot` header. |
+| `libchrometls/chrome_tls.cc` | C ABI wrapper over BoringSSL + Brotli; mirrors Chromium's `SSL_CTX`/`SSL` setup and direct-I/O TLS 1.3 `EVP_AEAD_CTX_sealv()` / `EVP_AEAD_CTX_openv_detached()` & `bssl::tls_seal_record()` fast paths. Contains the `Last audited snapshot` header. |
 | `libchrometls/build.zig` | Zig cross-build for all 7 native libraries. |
 | `libchrometls/sync_chromium.py` | Upstream Chromium pin checker, audit differ, Root Store generator, and offline consistency verifier (`--verify`). |
 | `chrome_defaults.go`, `chrome_trust_anchors.go` | **Generated** by `sync_chromium.py` from upstream Chrome Root Store (`root_store.textproto` + `additional.certs`). Do not hand-edit. |
