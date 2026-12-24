@@ -31,6 +31,7 @@ extern "C" {
 #define CHROME_TLS_FLAG_SKIP_VERIFY      (1u << 4)
 #define CHROME_TLS_FLAG_TLS13_ONLY       (1u << 5)
 #define CHROME_TLS_FLAG_USE_OLD_ALPS     (1u << 6)
+#define CHROME_TLS_FLAG_NO_SESSIONS      (1u << 7)
 
 // Packed option bits for chrome_tls_conn_set_server_params (params[0]).
 //   bits  0..15: min_version (0 = default TLS 1.2)

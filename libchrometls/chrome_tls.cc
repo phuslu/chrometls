@@ -10,10 +10,12 @@
 #include <vector>
 
 #include <brotli/decode.h>
+#include <openssl/aead.h>
 #include <openssl/bio.h>
 #include <openssl/bytestring.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hkdf.h>
 #include <openssl/mem.h>
 #include <openssl/pool.h>
 #include <openssl/ssl.h>
@@ -57,9 +59,11 @@
 //   7. Rebuild every embedded target (`cd libchrometls && zig build embed`)
 //      and run `python3 libchrometls/sync_chromium.py --verify`,
 //      TestChromiumVersionSync, and TestClientHelloChromeFingerprint.
-//   8. Revalidate the internal SSLImpl record-state fields,
-//      bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(), and
-//      bssl::tls_open_app_data() used by chrome_tls_conn_open_app_data(),
+//   8. Revalidate the internal SSLImpl record-state fields (including
+//      read_traffic_secret/write_traffic_secret and read_sequence/write_sequence),
+//      the direct TLS 1.3 EVP_AEAD_CTX_sealv()/EVP_AEAD_CTX_openv_detached()
+//      paths, bssl::tls_seal_record() used by chrome_tls_conn_seal_app_data(),
+//      and bssl::tls_open_app_data() used by chrome_tls_conn_open_app_data(),
 //      including TLS 1.2/1.3 round trips and fallback after post-handshake
 //      state changes.
 //
@@ -179,6 +183,7 @@ struct ChromeTLSConn {
   VerifyState cert_state = VerifyState::kPending;
   uint8_t verify_alert = SSL_AD_BAD_CERTIFICATE;
   bool skip_verify = false;
+  bool capture_sessions = true;
   std::deque<std::vector<uint8_t>> pending_sessions;
   std::vector<uint8_t> client_hello_raw;
   uint8_t* ch_direct_out = nullptr;
@@ -192,19 +197,146 @@ struct ChromeTLSConn {
 
   // Read-side cached AEAD metadata & deferred alert state (touched only by the
   // serialized read path or under exclusive sslMu).
+  uint8_t read_pad_[64] = {0};
   const bssl::SSLAEADContext* cached_read_aead = nullptr;
   size_t cached_read_min_overhead = 0;
+  size_t cached_read_tag_len = 0;
   uint16_t cached_read_expected_ver = 0;
   bool cached_read_is_tls13 = false;
+  bool cached_read_direct_aead = false;
   uint8_t fast_open_alert = 0;
   uint8_t fast_open_peer_alert[2] = {0, 0};
   bool has_fast_open_peer_alert = false;
+  uint8_t cached_read_iv[12] = {0};
+  uint64_t cached_read_secret_tag = 0;
+  bssl::ScopedEVP_AEAD_CTX direct_read_aead_ctx;
 
   // Write-side cached AEAD metadata (touched only by the serialized write path
-  // or under exclusive sslMu).
+  // or under exclusive sslMu), separated onto its own cache line.
+  uint8_t write_pad_[64] = {0};
   const bssl::SSLAEADContext* cached_write_aead = nullptr;
   size_t cached_seal_overhead = 0;
+  size_t cached_write_tag_len = 0;
+  bool cached_write_direct_aead = false;
+  uint8_t cached_write_iv[12] = {0};
+  uint64_t cached_write_secret_tag = 0;
+  bssl::ScopedEVP_AEAD_CTX direct_write_aead_ctx;
+
+  ~ChromeTLSConn() {
+    OPENSSL_cleanse(cached_read_iv, sizeof(cached_read_iv));
+    OPENSSL_cleanse(cached_write_iv, sizeof(cached_write_iv));
+    OPENSSL_cleanse(&cached_read_secret_tag, sizeof(cached_read_secret_tag));
+    OPENSSL_cleanse(&cached_write_secret_tag, sizeof(cached_write_secret_tag));
+  }
 };
+
+inline uint64_t LoadSecretTag(bssl::Span<const uint8_t> secret) {
+  if (secret.size() < sizeof(uint64_t)) {
+    return 0;
+  }
+  uint64_t tag = 0;
+  std::memcpy(&tag, secret.data(), sizeof(tag));
+  return tag;
+}
+
+inline void MakeTLS13Nonce(uint8_t nonce[12],
+                           const uint8_t iv[12],
+                           uint64_t seq) {
+  std::memcpy(nonce, iv, 12);
+  nonce[4] ^= static_cast<uint8_t>(seq >> 56);
+  nonce[5] ^= static_cast<uint8_t>(seq >> 48);
+  nonce[6] ^= static_cast<uint8_t>(seq >> 40);
+  nonce[7] ^= static_cast<uint8_t>(seq >> 32);
+  nonce[8] ^= static_cast<uint8_t>(seq >> 24);
+  nonce[9] ^= static_cast<uint8_t>(seq >> 16);
+  nonce[10] ^= static_cast<uint8_t>(seq >> 8);
+  nonce[11] ^= static_cast<uint8_t>(seq);
+}
+
+// Derives a direct EVP_AEAD_CTX and 12-byte static IV from BoringSSL's current
+// TLS 1.3 traffic secret so the application-data fast path can decrypt directly
+// into plain_out (EVP_AEAD_CTX_openv_detached) and seal directly into wire_out
+// (EVP_AEAD_CTX_sealv) without intermediate in-place copies.
+bool DeriveTLS13DirectAEAD(const bssl::SSLImpl* impl,
+                           const bssl::SSLAEADContext* aead,
+                           enum evp_aead_direction_t direction,
+                           bssl::Span<const uint8_t> traffic_secret,
+                           bssl::ScopedEVP_AEAD_CTX* out_ctx,
+                           uint8_t out_iv[12],
+                           size_t* out_tag_len) {
+  out_ctx->Reset();
+  *out_tag_len = 0;
+  if (!impl || !aead || !aead->cipher() || traffic_secret.empty() ||
+      bssl::CRYPTO_fuzzer_mode_enabled()) {
+    return false;
+  }
+  const bssl::SSLSession* session = bssl::ssl_get_session(impl);
+  if (!session) {
+    return false;
+  }
+  const EVP_MD* digest = bssl::ssl_session_get_digest(session);
+  if (!digest || traffic_secret.size() != EVP_MD_size(digest)) {
+    return false;
+  }
+  const EVP_AEAD* evp_aead = nullptr;
+  switch (SSL_CIPHER_get_protocol_id(aead->cipher())) {
+    case SSL_CIPHER_AES_128_GCM_SHA256:
+      evp_aead = EVP_aead_aes_128_gcm();
+      break;
+    case SSL_CIPHER_AES_256_GCM_SHA384:
+      evp_aead = EVP_aead_aes_256_gcm();
+      break;
+    case SSL_CIPHER_CHACHA20_POLY1305_SHA256:
+      evp_aead = EVP_aead_chacha20_poly1305();
+      break;
+    default:
+      return false;
+  }
+  if (!evp_aead || EVP_AEAD_nonce_length(evp_aead) != 12) {
+    return false;
+  }
+  const size_t key_len = EVP_AEAD_key_length(evp_aead);
+  const size_t tag_len = EVP_AEAD_max_overhead(evp_aead);
+  if (key_len == 0 || key_len > EVP_AEAD_MAX_KEY_LENGTH || tag_len == 0) {
+    return false;
+  }
+
+  // RFC 8446 Section 7.1 & 7.3: HKDF-Expand-Label(Secret, "key"/"iv", "", L).
+  const uint8_t key_info[13] = {
+      static_cast<uint8_t>((key_len >> 8) & 0xffu),
+      static_cast<uint8_t>(key_len & 0xffu),
+      9,
+      't', 'l', 's', '1', '3', ' ', 'k', 'e', 'y',
+      0,
+  };
+  const uint8_t iv_info[12] = {
+      0, 12,
+      8,
+      't', 'l', 's', '1', '3', ' ', 'i', 'v',
+      0,
+  };
+
+  uint8_t key[EVP_AEAD_MAX_KEY_LENGTH];
+  uint8_t iv[12];
+  bool ok =
+      HKDF_expand(key, key_len, digest, traffic_secret.data(),
+                  traffic_secret.size(), key_info, sizeof(key_info)) == 1 &&
+      HKDF_expand(iv, sizeof(iv), digest, traffic_secret.data(),
+                  traffic_secret.size(), iv_info, sizeof(iv_info)) == 1 &&
+      EVP_AEAD_CTX_init_with_direction(out_ctx->get(), evp_aead, key, key_len,
+                                       EVP_AEAD_DEFAULT_TAG_LENGTH,
+                                       direction) == 1;
+  OPENSSL_cleanse(key, sizeof(key));
+  if (!ok) {
+    out_ctx->Reset();
+    OPENSSL_cleanse(iv, sizeof(iv));
+    return false;
+  }
+  std::memcpy(out_iv, iv, sizeof(iv));
+  OPENSSL_cleanse(iv, sizeof(iv));
+  *out_tag_len = tag_len;
+  return true;
+}
 
 int DirectReadBioCreate(BIO* bio) {
   BIO_set_data(bio, nullptr);
@@ -489,7 +621,7 @@ enum ssl_verify_result_t CustomVerifyCallback(SSL* ssl, uint8_t* out_alert) {
 
 int NewSessionCallback(SSL* ssl, SSL_SESSION* session) {
   ChromeTLSConn* conn = GetConn(ssl);
-  if (!conn || !session) {
+  if (!conn || !session || !conn->capture_sessions) {
     return 0;
   }
   uint8_t* out_data = nullptr;
@@ -837,6 +969,7 @@ uintptr_t chrome_tls_conn_new(uintptr_t ctx_handle,
 
   auto conn = std::make_unique<ChromeTLSConn>();
   conn->skip_verify = (flags & CHROME_TLS_FLAG_SKIP_VERIFY) != 0;
+  conn->capture_sessions = (flags & CHROME_TLS_FLAG_NO_SESSIONS) == 0;
   conn->ssl.reset(SSL_new(ctx->ssl_ctx.get()));
   if (!conn->ssl) {
     return 0;
@@ -1164,16 +1297,105 @@ uint64_t chrome_tls_conn_seal_app_data(uintptr_t conn_handle,
   }
 
   const bssl::SSLAEADContext* write_aead = impl->s3->aead_write_ctx.get();
-  if (conn->cached_write_aead != write_aead) {
+  const uint64_t write_secret_tag = LoadSecretTag(impl->s3->write_traffic_secret);
+  if (conn->cached_write_aead != write_aead ||
+      (conn->cached_write_direct_aead &&
+       conn->cached_write_secret_tag != write_secret_tag)) {
     conn->cached_seal_overhead = SSL_max_seal_overhead(conn->ssl.get());
+    const bool is_tls13 = bssl::ssl_protocol_version(impl) >= TLS1_3_VERSION;
+    if (is_tls13) {
+      conn->cached_write_direct_aead = DeriveTLS13DirectAEAD(
+          impl, write_aead, evp_aead_seal, impl->s3->write_traffic_secret,
+          &conn->direct_write_aead_ctx, conn->cached_write_iv,
+          &conn->cached_write_tag_len);
+      conn->cached_write_secret_tag = write_secret_tag;
+    } else {
+      conn->direct_write_aead_ctx.Reset();
+      conn->cached_write_direct_aead = false;
+      conn->cached_write_tag_len = 0;
+      conn->cached_write_secret_tag = 0;
+    }
     conn->cached_write_aead = write_aead;
   }
   const size_t seal_overhead = conn->cached_seal_overhead;
+  const bool buffers_disjoint =
+      (plain_in + static_cast<size_t>(len) <= wire_out) ||
+      (wire_out + static_cast<size_t>(wire_cap) <= plain_in);
+  // Let BoringSSL's own aead_write_ctx seal sequence 0 of each key epoch so
+  // EVP_aead_aes_*_gcm_tls13 initializes its internal IV mask correctly in case
+  // a later control record (alert, KeyUpdate, close_notify) uses SSL_write.
+  const bool use_direct_write =
+      conn->cached_write_direct_aead && !impl->msg_callback &&
+      buffers_disjoint && impl->s3->write_sequence > 0;
 
   const uint8_t* input = plain_in;
   size_t input_left = static_cast<size_t>(len);
   size_t output_off = 0;
   size_t plain_written = 0;
+  if (use_direct_write) {
+    const size_t tag_len = conn->cached_write_tag_len;
+    uint64_t write_seq = impl->s3->write_sequence;
+    while (input_left > 0) {
+      size_t fragment = std::min(input_left, max_fragment);
+      size_t output_cap = static_cast<size_t>(wire_cap) - output_off;
+      const size_t record_body_len = fragment + 1 + tag_len;
+      const size_t record_len = SSL3_RT_HEADER_LENGTH + record_body_len;
+      if (record_len > output_cap) {
+        if (plain_written == 0) {
+          impl->s3->write_sequence = write_seq;
+          return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+        }
+        break;
+      }
+      if (write_seq + 1 == 0) {
+        impl->s3->write_sequence = write_seq;
+        if (plain_written == 0) {
+          return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+        }
+        return static_cast<uint32_t>(CHROME_TLS_ERR) |
+               (static_cast<uint64_t>(output_off) << 32);
+      }
+
+      uint8_t* out_rec = wire_out + output_off;
+      out_rec[0] = SSL3_RT_APPLICATION_DATA;
+      out_rec[1] = static_cast<uint8_t>(TLS1_2_VERSION >> 8);
+      out_rec[2] = static_cast<uint8_t>(TLS1_2_VERSION & 0xffu);
+      out_rec[3] = static_cast<uint8_t>(record_body_len >> 8);
+      out_rec[4] = static_cast<uint8_t>(record_body_len & 0xffu);
+
+      uint8_t nonce[12];
+      MakeTLS13Nonce(nonce, conn->cached_write_iv, write_seq);
+      const uint8_t content_type = SSL3_RT_APPLICATION_DATA;
+      const CRYPTO_IOVEC iov[2] = {
+          {out_rec + SSL3_RT_HEADER_LENGTH, input, fragment},
+          {out_rec + SSL3_RT_HEADER_LENGTH + fragment, &content_type, 1},
+      };
+      const CRYPTO_IVEC aad = {out_rec, SSL3_RT_HEADER_LENGTH};
+      size_t out_tag_len = 0;
+      if (!EVP_AEAD_CTX_sealv(conn->direct_write_aead_ctx.get(), iov, 2,
+                              out_rec + SSL3_RT_HEADER_LENGTH + fragment + 1,
+                              &out_tag_len, tag_len, nonce, sizeof(nonce), &aad,
+                              1) ||
+          out_tag_len != tag_len) {
+        ERR_clear_error();
+        impl->s3->write_sequence = write_seq;
+        if (plain_written == 0) {
+          return static_cast<uint32_t>(CHROME_TLS_UNAVAILABLE);
+        }
+        return static_cast<uint32_t>(CHROME_TLS_ERR) |
+               (static_cast<uint64_t>(output_off) << 32);
+      }
+      write_seq++;
+      input += fragment;
+      input_left -= fragment;
+      output_off += record_len;
+      plain_written += fragment;
+    }
+    impl->s3->write_sequence = write_seq;
+    return static_cast<uint32_t>(plain_written) |
+           (static_cast<uint64_t>(output_off) << 32);
+  }
+
   while (input_left > 0) {
     size_t fragment = std::min(input_left, max_fragment);
     size_t output_cap = static_cast<size_t>(wire_cap) - output_off;
@@ -1903,7 +2125,10 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
   }
 
   bssl::SSLAEADContext* aead = impl->s3->aead_read_ctx.get();
-  if (conn->cached_read_aead != aead) {
+  const uint64_t read_secret_tag = LoadSecretTag(impl->s3->read_traffic_secret);
+  if (conn->cached_read_aead != aead ||
+      (conn->cached_read_direct_aead &&
+       conn->cached_read_secret_tag != read_secret_tag)) {
     const bool is_block = SSL_CIPHER_is_block_cipher(aead->cipher());
     const bool is_tls13 = bssl::ssl_protocol_version(impl) >= TLS1_3_VERSION;
     conn->cached_read_is_tls13 = is_tls13;
@@ -1911,6 +2136,18 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
         is_tls13 ? TLS1_2_VERSION : impl->s3->version;
     conn->cached_read_min_overhead =
         is_block ? 0 : (aead->MaxOverhead() + (is_tls13 ? 1 : 0));
+    if (is_tls13) {
+      conn->cached_read_direct_aead = DeriveTLS13DirectAEAD(
+          impl, aead, evp_aead_open, impl->s3->read_traffic_secret,
+          &conn->direct_read_aead_ctx, conn->cached_read_iv,
+          &conn->cached_read_tag_len);
+      conn->cached_read_secret_tag = read_secret_tag;
+    } else {
+      conn->direct_read_aead_ctx.Reset();
+      conn->cached_read_direct_aead = false;
+      conn->cached_read_tag_len = 0;
+      conn->cached_read_secret_tag = 0;
+    }
     conn->cached_read_aead = aead;
   }
 
@@ -1919,11 +2156,18 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
   const size_t min_overhead = conn->cached_read_min_overhead;
   const size_t plaintext_limit =
       is_tls13 ? (SSL3_RT_MAX_PLAIN_LENGTH + 1) : SSL3_RT_MAX_PLAIN_LENGTH;
+  const bool buffers_disjoint =
+      (plain_out + static_cast<size_t>(plain_cap) <= wire_in) ||
+      (wire_in + static_cast<size_t>(wire_len) <= plain_out);
+  const bool use_direct_open =
+      conn->cached_read_direct_aead && !impl->msg_callback && buffers_disjoint;
+  const size_t direct_tag_len = conn->cached_read_tag_len;
 
   size_t off = 0;
   const size_t total_in = static_cast<size_t>(wire_len);
   int32_t plain_total = 0;
   bool need_slow = false;
+  uint64_t read_seq = impl->s3->read_sequence;
 
   while (plain_total < plain_cap && total_in - off >= SSL3_RT_HEADER_LENGTH) {
     const uint8_t rec_type = wire_in[off];
@@ -1941,25 +2185,153 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
     if (total_rec > total_in - off) {
       break;  // Incomplete record; leave untouched for next network read.
     }
+    const size_t rem_cap = static_cast<size_t>(plain_cap - plain_total);
+    if (read_seq + 1 == 0) {
+      need_slow = true;
+      break;
+    }
+
+    // Zero-copy TLS 1.3 AEAD decrypt directly from wire_in into plain_out.
+    if (use_direct_open && rec_len >= direct_tag_len + 1) {
+      const size_t raw_plain_len =
+          static_cast<size_t>(rec_len) - direct_tag_len;
+      const size_t body_cap = raw_plain_len - 1;
+      if (raw_plain_len <= plaintext_limit && body_cap <= rem_cap) {
+        uint8_t nonce[12];
+        MakeTLS13Nonce(nonce, conn->cached_read_iv, read_seq);
+        uint8_t inner_type = 0;
+        uint8_t* dst = plain_out + plain_total;
+        const uint8_t* ct = wire_in + off + SSL3_RT_HEADER_LENGTH;
+        const CRYPTO_IVEC aad = {wire_in + off, SSL3_RT_HEADER_LENGTH};
+        CRYPTO_IOVEC iov[2];
+        size_t num_iov = 0;
+        if (body_cap > 0) {
+          iov[num_iov++] = {dst, ct, body_cap};
+        }
+        iov[num_iov++] = {&inner_type, ct + body_cap, 1};
+        if (!EVP_AEAD_CTX_openv_detached(
+                conn->direct_read_aead_ctx.get(), iov, num_iov, nonce,
+                sizeof(nonce), ct + raw_plain_len, direct_tag_len, &aad, 1)) {
+          ERR_clear_error();
+          off += total_rec;
+          conn->fast_open_alert = SSL_AD_BAD_RECORD_MAC;
+          need_slow = true;
+          break;
+        }
+        read_seq++;
+        off += total_rec;
+
+        size_t body_len = body_cap;
+        while (inner_type == 0) {
+          if (body_len == 0) {
+            conn->fast_open_alert = SSL_AD_DECRYPT_ERROR;
+            need_slow = true;
+            break;
+          }
+          body_len--;
+          inner_type = dst[body_len];
+        }
+        if (need_slow) {
+          if (body_cap > 0) {
+            OPENSSL_cleanse(dst, body_cap);
+          }
+          break;
+        }
+
+        if (inner_type == SSL3_RT_APPLICATION_DATA) {
+          if (body_len < body_cap) {
+            dst[body_len] = 0;
+          }
+          if (body_len == 0) {
+            impl->s3->empty_record_count++;
+            if (impl->s3->empty_record_count > 32) {
+              conn->fast_open_alert = SSL_AD_UNEXPECTED_MESSAGE;
+              need_slow = true;
+              break;
+            }
+            continue;
+          }
+          if (impl->s3->empty_record_count != 0) {
+            impl->s3->empty_record_count = 0;
+          }
+          if (impl->s3->warning_alert_count != 0) {
+            impl->s3->warning_alert_count = 0;
+          }
+          if (impl->s3->key_update_count != 0) {
+            impl->s3->key_update_count = 0;
+          }
+          plain_total += static_cast<int32_t>(body_len);
+          continue;
+        }
+
+        if (inner_type == SSL3_RT_HANDSHAKE) {
+          if (body_len == 0) {
+            if (body_cap > 0) {
+              OPENSSL_cleanse(dst, body_cap);
+            }
+            impl->s3->empty_record_count++;
+            if (impl->s3->empty_record_count > 32) {
+              conn->fast_open_alert = SSL_AD_UNEXPECTED_MESSAGE;
+              need_slow = true;
+              break;
+            }
+            continue;
+          }
+          if (impl->s3->empty_record_count != 0) {
+            impl->s3->empty_record_count = 0;
+          }
+          if (impl->s3->warning_alert_count != 0) {
+            impl->s3->warning_alert_count = 0;
+          }
+          if (!bssl::tls_append_handshake_data(
+                  impl, bssl::Span<const uint8_t>(dst, body_len))) {
+            conn->fast_open_alert = SSL_AD_INTERNAL_ERROR;
+          }
+          if (body_cap > 0) {
+            OPENSSL_cleanse(dst, body_cap);
+          }
+          need_slow = true;
+          break;
+        }
+
+        if (inner_type == SSL3_RT_ALERT) {
+          if (body_len == 2) {
+            conn->fast_open_peer_alert[0] = dst[0];
+            conn->fast_open_peer_alert[1] = dst[1];
+            conn->has_fast_open_peer_alert = true;
+          } else {
+            conn->fast_open_alert = SSL_AD_DECODE_ERROR;
+          }
+          if (body_cap > 0) {
+            OPENSSL_cleanse(dst, body_cap);
+          }
+          need_slow = true;
+          break;
+        }
+
+        if (body_cap > 0) {
+          OPENSSL_cleanse(dst, body_cap);
+        }
+        conn->fast_open_alert = SSL_AD_UNEXPECTED_MESSAGE;
+        need_slow = true;
+        break;
+      }
+    }
+
     const size_t max_plain =
         rec_len > min_overhead
             ? std::min<size_t>(rec_len - min_overhead, SSL3_RT_MAX_PLAIN_LENGTH)
             : 0;
-    const size_t rem_cap = static_cast<size_t>(plain_cap - plain_total);
     if (max_plain > rem_cap) {
       if (plain_total == 0) {
         need_slow = true;
       }
       break;
     }
-    if (impl->s3->read_sequence + 1 == 0) {
-      need_slow = true;
-      break;
-    }
 
     bssl::Span<uint8_t> body;
     if (!aead->Open(
-            &body, rec_type, rec_ver, impl->s3->read_sequence,
+            &body, rec_type, rec_ver, read_seq,
             bssl::Span<const uint8_t>(wire_in + off, SSL3_RT_HEADER_LENGTH),
             bssl::Span<uint8_t>(wire_in + off + SSL3_RT_HEADER_LENGTH,
                                 rec_len))) {
@@ -1969,7 +2341,7 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
       need_slow = true;
       break;
     }
-    impl->s3->read_sequence++;
+    read_seq++;
     off += total_rec;
 
     if (body.size() > plaintext_limit) {
@@ -2004,9 +2376,15 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
         }
         continue;
       }
-      impl->s3->empty_record_count = 0;
-      impl->s3->warning_alert_count = 0;
-      impl->s3->key_update_count = 0;
+      if (impl->s3->empty_record_count != 0) {
+        impl->s3->empty_record_count = 0;
+      }
+      if (impl->s3->warning_alert_count != 0) {
+        impl->s3->warning_alert_count = 0;
+      }
+      if (impl->s3->key_update_count != 0) {
+        impl->s3->key_update_count = 0;
+      }
       std::memcpy(plain_out + plain_total, body.data(), body.size());
       plain_total += static_cast<int32_t>(body.size());
       continue;
@@ -2022,8 +2400,12 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
         }
         continue;
       }
-      impl->s3->empty_record_count = 0;
-      impl->s3->warning_alert_count = 0;
+      if (impl->s3->empty_record_count != 0) {
+        impl->s3->empty_record_count = 0;
+      }
+      if (impl->s3->warning_alert_count != 0) {
+        impl->s3->warning_alert_count = 0;
+      }
       if (impl->server && !is_tls13) {
         conn->fast_open_alert = SSL_AD_NO_RENEGOTIATION;
         need_slow = true;
@@ -2054,6 +2436,8 @@ uint64_t chrome_tls_conn_open_app_data_fast(uintptr_t conn_handle,
     need_slow = true;
     break;
   }
+
+  impl->s3->read_sequence = read_seq;
 
   if (plain_total > 0) {
     uint64_t packed = static_cast<uint32_t>(plain_total) |

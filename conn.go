@@ -40,9 +40,8 @@ const (
 	plaintextBufSize     = 128 * 1024
 	smallReadCacheCutoff = 16 * 1024
 
-	tlsRecordHeaderLen     = 5
-	tlsMaxRecordCipherLen  = 16384 + 256 + 64 // SSL3_RT_MAX_ENCRYPTED_LENGTH
-	rawInCompactTailCutoff = 32 * 1024
+	tlsRecordHeaderLen    = 5
+	tlsMaxRecordCipherLen = 16384 + 256 + 64 // SSL3_RT_MAX_ENCRYPTED_LENGTH
 )
 
 var (
@@ -237,6 +236,9 @@ func newConn(rawConn net.Conn, lib *bsslLib, ctxHandle uintptr, cfg *Config, ses
 	}
 	if cfgCopy.TLS13Only {
 		flags |= bsslFlagTLS13Only
+	}
+	if cfgCopy.ClientSessionCache == nil || sessionKey == "" {
+		flags |= bsslFlagNoSessions
 	}
 
 	sni := cfgCopy.ServerName
@@ -1882,26 +1884,11 @@ func (c *Conn) copyBufferedPlaintext(p []byte) int {
 func (c *Conn) readRawInput() (int, error) {
 	if c.rawInOff > 0 {
 		rem := len(c.rawInBuf) - c.rawInOff
-		if rem == 0 {
-			c.rawInBuf = c.rawInBuf[:0]
-			c.rawInOff = 0
-		} else {
-			tail := cap(c.rawInBuf) - len(c.rawInBuf)
-			need := rawInCompactTailCutoff
-			if rem >= tlsRecordHeaderLen {
-				recLen := int(c.rawInBuf[c.rawInOff+3])<<8 | int(c.rawInBuf[c.rawInOff+4])
-				if recLen <= tlsMaxRecordCipherLen {
-					if missing := tlsRecordHeaderLen + recLen - rem; missing > need {
-						need = missing
-					}
-				}
-			}
-			if tail < need {
-				copy(c.rawInBuf, c.rawInBuf[c.rawInOff:])
-				c.rawInBuf = c.rawInBuf[:rem]
-				c.rawInOff = 0
-			}
+		if rem > 0 {
+			copy(c.rawInBuf, c.rawInBuf[c.rawInOff:])
 		}
+		c.rawInBuf = c.rawInBuf[:rem]
+		c.rawInOff = 0
 	}
 	if cap(c.rawInBuf) == 0 {
 		ptr := rawInBufPool.Get().(*[networkReadBufSize]byte)

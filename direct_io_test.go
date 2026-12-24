@@ -337,3 +337,136 @@ func TestOpenAppDataFastWithoutSessionCache(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTLS13DirectAEADCiphersAndBoundaries(t *testing.T) {
+	pki := newTestPKI(t, "direct-aead.example")
+	for _, tc := range []struct {
+		name           string
+		preferChaCha20 bool
+	}{
+		{"AESGCM", false},
+		{"ChaCha20", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := Listen("tcp", "127.0.0.1:0", &ServerConfig{
+				Certificates:   []tls.Certificate{pki.serverCert},
+				MinVersion:     tls.VersionTLS13,
+				MaxVersion:     tls.VersionTLS13,
+				PreferChaCha20: tc.preferChaCha20,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			// Exercise exact 16 KiB record boundary (rem_cap == body_cap),
+			// multi-record bursts (> 32 KiB), and CloseWrite (SSL_shutdown)
+			// after direct_write_aead_ctx has advanced write_sequence > 0.
+			const payloadLen = 128 * 1024
+			clientMsg := make([]byte, payloadLen)
+			serverMsg := make([]byte, payloadLen)
+			for i := range payloadLen {
+				clientMsg[i] = byte(i*13 + 5)
+				serverMsg[i] = byte(i*29 + 11)
+			}
+
+			srvErrCh := make(chan error, 1)
+			go func() {
+				sc, err := ln.Accept()
+				if err != nil {
+					srvErrCh <- err
+					return
+				}
+				defer sc.Close()
+				var wg sync.WaitGroup
+				var rErr, wErr error
+				got := make([]byte, payloadLen)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					// Read in exact 16 KiB chunks to exercise exact-fit zero-copy iovec.
+					for off := 0; off < len(got); off += 16 * 1024 {
+						if _, rErr = io.ReadFull(sc, got[off:off+16*1024]); rErr != nil {
+							return
+						}
+					}
+					var eofBuf [1]byte
+					if _, err := sc.Read(eofBuf[:]); err != io.EOF {
+						rErr = io.ErrUnexpectedEOF
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					if _, wErr = sc.Write(serverMsg); wErr != nil {
+						return
+					}
+					wErr = sc.(*Conn).CloseWrite()
+				}()
+				wg.Wait()
+				if rErr != nil {
+					srvErrCh <- rErr
+					return
+				}
+				if wErr != nil {
+					srvErrCh <- wErr
+					return
+				}
+				if !bytes.Equal(got, clientMsg) {
+					srvErrCh <- io.ErrUnexpectedEOF
+					return
+				}
+				srvErrCh <- nil
+			}()
+
+			dialer := Dialer{Config: &Config{
+				ServerName: "direct-aead.example",
+				RootCAs:    pki.caPool,
+				NextProtos: []string{"http/1.1"},
+			}}
+			defer dialer.Close()
+			cc, err := dialer.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cc.Close()
+
+			var wg sync.WaitGroup
+			var cReadErr, cWriteErr error
+			got := make([]byte, payloadLen)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for off := 0; off < len(got); off += 16 * 1024 {
+					if _, cReadErr = io.ReadFull(cc, got[off:off+16*1024]); cReadErr != nil {
+						return
+					}
+				}
+				var eofBuf [1]byte
+				if _, err := cc.Read(eofBuf[:]); err != io.EOF {
+					cReadErr = io.ErrUnexpectedEOF
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if _, cWriteErr = cc.Write(clientMsg); cWriteErr != nil {
+					return
+				}
+				cWriteErr = cc.(*Conn).CloseWrite()
+			}()
+			wg.Wait()
+
+			if cReadErr != nil {
+				t.Fatalf("client read: %v", cReadErr)
+			}
+			if cWriteErr != nil {
+				t.Fatalf("client write: %v", cWriteErr)
+			}
+			if err := <-srvErrCh; err != nil {
+				t.Fatalf("server: %v", err)
+			}
+			if !bytes.Equal(got, serverMsg) {
+				t.Fatal("server payload mismatch")
+			}
+		})
+	}
+}

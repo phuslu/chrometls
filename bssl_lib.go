@@ -54,6 +54,7 @@ const (
 	bsslFlagSkipVerify    uint32 = 1 << 4
 	bsslFlagTLS13Only     uint32 = 1 << 5
 	bsslFlagUseOldALPS    uint32 = 1 << 6
+	bsslFlagNoSessions    uint32 = 1 << 7
 )
 
 // Server option flags mirroring CHROME_TLS_SERVER_OPT_* in chrome_tls.h.
